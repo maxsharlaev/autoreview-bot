@@ -134,7 +134,7 @@ def run_review_job(
 
         job_dir = prompt.parent
         meta = read_job_meta(job_dir)
-        model = str(meta.get("model") or os.environ.get("OPR_DEFAULT_MODEL") or "gpt-5.6-sol")
+        model = str(meta.get("model") or os.environ.get("OPR_DEFAULT_MODEL") or "gpt-6.2-sol")
         timeout_seconds = int(meta.get("timeout_seconds") or 600)
         max_timeout = max_review_timeout_seconds()
         if timeout_seconds > max_timeout:

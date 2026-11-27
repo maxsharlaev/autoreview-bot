@@ -133,7 +133,7 @@ class ProgressStatusYaml(BaseModel):
 
 
 class CodexYaml(BaseModel):
-    model: str = "gpt-5.6-sol"
+    model: str = "gpt-6.2-sol"
     prompt_file: str = ""
     reasoning_effort: str = "medium"
     sandbox: str = "read-only"

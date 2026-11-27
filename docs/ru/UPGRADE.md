@@ -16,6 +16,13 @@
 
 Конфигурация остаётся совместимой: у новых ключей есть значения по умолчанию, сохраняющие прежнее поведение, а неизвестные ключи верхнего уровня YAML игнорируются. После изменения `config.yaml` или `.env` перезапустите API и worker.
 
+<!-- section: gpt-6-2-sol -->
+## Модель ревью `gpt-6.2-sol`
+
+Значение по умолчанию `codex.model` — `gpt-6.2-sol`. GPT-5.6 Sol уходит из ChatGPT Work и Codex 23 декабря 2026, а промо-цена API заканчивается 30 ноября 2026. Уже записанный в `config.yaml` `gpt-5.6-sol` остаётся, пока строку не изменить.
+
+Образ review и образ worker фиксируют `@openai/codex@0.172.0`. Для GPT-6.2 нужен CLI 0.166.0 или новее, поэтому эти образы надо пересобрать (`./scripts/stack.sh up` / `.\scripts\stack.ps1 up` пересобирает `review-image`). `reasoning_effort: medium` по-прежнему подходит.
+
 <!-- section: shell-scripts-lf-on-windows -->
 ## Shell-скрипты должны оставаться LF (checkout на Windows)
 

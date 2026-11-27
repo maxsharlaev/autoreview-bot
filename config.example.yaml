@@ -76,7 +76,7 @@ codex:
   # container (default; needs launcher overlay + LAUNCHER_TOKEN + model-proxy)
   # or in_process (explicit fallback; stack up -InProcess / --in-process)
   runner_backend: container
-  model: gpt-5.6-sol
+  model: gpt-6.2-sol
   prompt_file: "" # optional: prompts/local/review.md (relative to the service working directory)
   reasoning_effort: medium
   sandbox: read-only
@@ -131,7 +131,7 @@ codex:
 #     # Model per owner; other codex fields stay global. Key: api_key_env (required
 #     # when set), else OWNER_<ID>_OPENAI_API_KEY, else the shared OPENAI_API_KEY.
 #     codex:
-#       model: gpt-5.6-sol
+#       model: gpt-6.2-sol
 #       reasoning_effort: high
 #       api_key_env: OWNER_EXAMPLE_ORG_MODEL_KEY
 #

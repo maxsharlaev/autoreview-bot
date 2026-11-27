@@ -16,12 +16,13 @@ def model_proxy_base_url() -> str:
 def render_opr_proxy_config(*, base_url: str | None = None) -> str:
     """Return config.toml text: custom ``opr_proxy`` provider + sandbox shell policy.
 
-    Codex 0.164.0: custom ``model_providers`` with ``wire_api = "responses"`` and
-    ``supports_websockets = false`` routes ``POST /v1/responses`` SSE to the proxy
-    (see ``scripts/spike_m3_proxy/FINDINGS.md``). No separate reliable knob was
-    found to disable the built-in chatgpt.com model-catalog fetch; the custom
-    provider avoided that path in the spike. Defense in depth: review containers
-    use the internal-only ``review_egress`` network (no internet).
+    Custom ``model_providers`` with ``wire_api = "responses"`` and
+    ``supports_websockets = false`` route ``POST /v1/responses`` SSE to the proxy.
+    That path was checked on Codex 0.164.0 (see ``scripts/spike_m3_proxy/FINDINGS.md``).
+    The review image is now 0.172.0 so it can select ``gpt-6.2-sol``. No separate
+    reliable knob was found to disable the built-in chatgpt.com model-catalog
+    fetch; the custom provider avoided that path in the spike. Defense in depth:
+    review containers use the internal-only ``review_egress`` network (no internet).
     """
     url = (base_url if base_url is not None else model_proxy_base_url()).rstrip("/")
     # Keep shell_environment_policy aligned with docker/review/policy/config.toml.

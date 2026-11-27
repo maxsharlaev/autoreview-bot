@@ -141,7 +141,7 @@ Check run или commit status на head PR. Подробнее: [PROGRESS_STATU
 
 | Ключ | Тип | По умолчанию | Owner | Описание |
 | --- | --- | --- | --- | --- |
-| `codex.model` | string | `gpt-5.6-sol` | да | Модель, передаваемая Codex CLI. |
+| `codex.model` | string | `gpt-6.2-sol` | да | Модель, передаваемая Codex CLI. Нужен Codex CLI 0.166.0 или новее; образ review зафиксирован на 0.172.0. |
 | `codex.reasoning_effort` | string | `medium` | да | Reasoning effort Codex. |
 | `codex.api_key_env` | имя переменной | — | **только owner** | Переменная с ключом модели для этого owner'а (если задан — обязательна и в API, и в worker'е). Без него: `OWNER_<ID>_OPENAI_API_KEY`, иначе общий `OPENAI_API_KEY`. |
 | `codex.prompt_file` | путь | `""` | — | Замена промпта ревью, например `prompts/local/review.md`. Пусто — используется [`prompts/review.md`](../../prompts/review.md). Относительно рабочего каталога (`/app` в Docker). Отсутствующий файл проваливает ревью. Подставляются `{{summary_language}}` и `{{details_language}}`. |
