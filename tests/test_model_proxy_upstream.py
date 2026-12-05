@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import json
 import logging
 import ssl
@@ -74,13 +75,22 @@ class _Raise(httpx.AsyncBaseTransport):
 
 
 class _Status(httpx.AsyncBaseTransport):
-    def __init__(self, status: int, body: bytes, *, content_type: str = "application/json") -> None:
+    def __init__(
+        self,
+        status: int,
+        body: bytes,
+        *,
+        content_type: str = "application/json",
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self._status = status
         self._body = body
-        self._content_type = content_type
+        self._headers = {"content-type": content_type}
+        if headers:
+            self._headers.update(headers)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        return httpx.Response(self._status, content=self._body, headers={"content-type": self._content_type})
+        return httpx.Response(self._status, content=self._body, headers=self._headers)
 
 
 class _BrokenStream(httpx.AsyncByteStream):
@@ -138,6 +148,15 @@ def test_classify_timeout_and_transport_subtypes() -> None:
 def test_classify_status_keeps_auth_quota_and_rate_limit_apart() -> None:
     assert classify_upstream_status(200, b"{}") == ("ok", "ok")
     assert classify_upstream_status(204, b"") == ("ok", "ok")
+    assert classify_upstream_status(200, b'{"status":"completed"}') == ("ok", "ok")
+    assert classify_upstream_status(200, b'{"status":"incomplete"}') == (
+        "response_incomplete",
+        "incomplete",
+    )
+    assert classify_upstream_status(200, b'{"status":"failed"}') == (
+        "response_failed",
+        "response_failed",
+    )
     assert classify_upstream_status(307, b"") == ("upstream_redirect", "client_error")
     assert classify_upstream_status(302, b"") == ("upstream_redirect", "client_error")
     assert classify_upstream_status(401, b"nope") == ("upstream_auth", "upstream_auth")
@@ -435,6 +454,76 @@ def test_proxy_5xx_is_a_connectivity_failure_with_a_stable_token(monkeypatch: py
     assert b"overloaded" not in body
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") == before + 1
     assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 1
+
+
+def test_proxy_5xx_keeps_retry_and_request_id_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-030: replaced 5xx body still forwards Retry-After and request ids."""
+    with _open_proxy(monkeypatch) as client:
+        assert isinstance(client, TestClient)
+        old = _rebind_upstream(
+            client,
+            http=httpx.AsyncClient(
+                transport=_Status(
+                    503,
+                    b'{"error":"overloaded"}',
+                    headers={
+                        "Retry-After": "7",
+                        "x-request-id": "req_abc",
+                        "x-openai-request-id": "oai_1",
+                        "x-secret-internal": "drop-me",
+                    },
+                ),
+                http2=False,
+                follow_redirects=False,
+            ),
+        )
+        token = _issue(client, "a" * 32)
+        try:
+            response = client.post(
+                "/v1/responses",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                content=b'{"model":"x"}',
+            )
+            assert response.status_code == 503
+            assert response.headers.get("retry-after") == "7"
+            assert response.headers.get("x-request-id") == "req_abc"
+            assert response.headers.get("x-openai-request-id") == "oai_1"
+            assert "x-secret-internal" not in {k.lower() for k in response.headers}
+            assert response.json()["error"] == "upstream_5xx"
+        finally:
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
+            client.app.state.http = old
+
+
+@pytest.mark.parametrize(
+    ("body", "result", "outcome"),
+    [
+        (b'{"status":"incomplete","id":"resp_1"}', "response_incomplete", "incomplete"),
+        (b'{"status":"failed","id":"resp_2"}', "response_failed", "response_failed"),
+    ],
+)
+def test_nonstream_incomplete_or_failed_does_not_advance_last_success(
+    monkeypatch: pytest.MonkeyPatch,
+    body: bytes,
+    result: str,
+    outcome: str,
+) -> None:
+    """AR51-029: HTTP 200 with model status incomplete/failed is not a success."""
+    metrics.reset_model_health_for_tests()
+    last_success = _sample(metrics.LAST_UPSTREAM_SUCCESS)
+    before_attempts = _sample(metrics.MODEL_ATTEMPTS, outcome=outcome)
+    before_result = _sample(metrics.REQUESTS, result=result)
+    # Distinct job ids per case so token issuance never collides inside one process.
+    jid = {"response_incomplete": "c", "response_failed": "d"}[result] * 32
+    status, got = _post(monkeypatch, _Status(200, body), jid=jid)
+    assert status == 200
+    assert got == body
+    assert _sample(metrics.REQUESTS, result=result) == before_result + 1
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome=outcome) == before_attempts + 1
+    assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
 
 
 def test_stream_break_after_headers_is_not_ok(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1228,30 +1317,57 @@ def test_event_name_without_data_is_not_a_terminal_success() -> None:
     assert _frame_terminal(b'event: response.completed\ndata: {"type":"response.completed"}\n\n') == (
         "response.completed"
     )
+    # Empty / malformed / conflicting payloads are not successes.
+    assert _frame_terminal(b"event: response.completed\ndata:\n\n") == ""
+    assert _frame_terminal(b"event: response.completed\ndata: \n\n") == ""
+    assert _frame_terminal(b"event: response.completed\ndata: not-json\n\n") == ""
+    assert _frame_terminal(b'event: response.completed\ndata: {"type":"response.failed"}\n\n') == ""
+    assert _frame_terminal(b'data: {"type":"response.completed"}\n\n') == "response.completed"
 
 
 def test_unterminated_sse_scan_advances_without_rescan() -> None:
-    """Already-scanned prefixes must not be revisited as a near-cap frame grows."""
+    """Cursor only advances as a near-cap frame grows; no quadratic rescan."""
     from app.model_proxy.proxy import _MAX_SSE_FRAME_BYTES, _find_sse_frame
 
     seen = _SseTerminals()
     chunk = b"x" * 256
+    last_cursor = -1
     for _ in range(8):
         seen.feed(chunk)
-        assert seen._scan_from == max(0, len(seen._buf) - 3)
-        assert _find_sse_frame(seen._buf, start=seen._scan_from) is None
+        assert seen._cursor >= last_cursor
+        last_cursor = seen._cursor
+        assert _find_sse_frame(seen._buf) is None
     assert not seen.overflow
     assert len(seen._buf) == 8 * len(chunk)
     # Cap still trips when the unfinished frame grows without a delimiter.
     while not seen.overflow:
         seen.feed(chunk)
     assert seen._buf == bytearray()
-    assert seen._scan_from == 0
+    assert seen._cursor == 0
+    assert seen._line_start == 0
     # Sanity: a complete frame after a cleared overflow stays rejected.
-    seen.feed(b"event: response.completed\ndata: {}\n\n")
+    seen.feed(b'event: response.completed\ndata: {"type":"response.completed"}\n\n')
     assert seen.overflow
     assert seen.terminal == ""
     _ = _MAX_SSE_FRAME_BYTES
+
+
+def test_sse_mixed_line_endings_still_terminate() -> None:
+    """AR51-027: LF data line + CRLF blank line (and the reverse) close a frame."""
+    mixed = _SseTerminals()
+    mixed.feed(b'event: response.completed\ndata: {"type":"response.completed"}\n\r\n')
+    assert mixed.terminal == "response.completed"
+
+    reverse = _SseTerminals()
+    reverse.feed(b'event: response.completed\r\ndata: {"type":"response.completed"}\r\n\n')
+    assert reverse.terminal == "response.completed"
+
+    # Split across chunks: LF ends the data line; CRLF blank line arrives later.
+    split = _SseTerminals()
+    split.feed(b'event: response.completed\ndata: {"type":"response.completed"}\n')
+    assert split.terminal == ""
+    split.feed(b"\r\n")
+    assert split.terminal == "response.completed"
 
 
 def test_attempt_metrics_labels_exist_after_init() -> None:
@@ -1284,10 +1400,15 @@ def test_model_proxy_configures_application_logging(
 async def test_cancel_during_upstream_close_still_releases_slot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AR51-019: CancelledError while closing upstream must not skip end_request/lease.release."""
+    """AR51-019/026: CancelledError while closing upstream must not skip end_request/lease.release.
+
+    The generator ``finally`` closes upstream before the ASGI final body send, so
+    cancellation must come from the outer test after ``close_started`` — not from
+    ``send`` — or the suite deadlocks waiting on ``allow_close``.
+    """
     close_started = asyncio.Event()
     allow_close = asyncio.Event()
-    calls = {"release": 0}
+    calls = {"end_request": 0, "lease_release": 0}
 
     class _HangClose(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -1320,10 +1441,21 @@ async def test_cancel_during_upstream_close_still_releases_slot(
         real_end = store.end_request
 
         def counting_end(record, refund_request: bool = False) -> None:
-            calls["release"] += 1
+            calls["end_request"] += 1
             real_end(record, refund_request=refund_request)
 
         monkeypatch.setattr(store, "end_request", counting_end)
+
+        from app.model_proxy.upstream_client import UpstreamLease
+
+        real_lease_release = UpstreamLease.release
+
+        async def counting_lease_release(self) -> None:
+            if not self._released and self.counted:
+                calls["lease_release"] += 1
+            await real_lease_release(self)
+
+        monkeypatch.setattr(UpstreamLease, "release", counting_lease_release)
 
         body = b'{"model":"x","stream":true}'
         scope = {
@@ -1357,27 +1489,21 @@ async def test_cancel_during_upstream_close_still_releases_slot(
 
         async def send(message):
             sent.append(message)
-            # After the body finishes, OwnedStreamingResponse.finally closes upstream.
-            # Cancel while that aclose is suspended.
-            if message.get("type") == "http.response.body" and not message.get("more_body", True):
-                for _ in range(100):
-                    if close_started.is_set():
-                        break
-                    await asyncio.sleep(0.01)
-                assert close_started.is_set()
-                raise asyncio.CancelledError()
 
         task = asyncio.create_task(client.app(scope, receive, send))
         try:
+            await asyncio.wait_for(close_started.wait(), timeout=5)
+            task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            assert calls["release"] >= 1
+            assert calls["end_request"] == 1
+            assert calls["lease_release"] == 1
             assert store.active_stream_count(rec) == 0
         finally:
             allow_close.set()
             if not task.done():
                 task.cancel()
-                with pytest.raises(asyncio.CancelledError):
+                with contextlib.suppress(asyncio.CancelledError):
                     await task
             await client.app.state.http.aclose()
             client.app.state.http = old

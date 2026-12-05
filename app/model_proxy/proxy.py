@@ -71,25 +71,52 @@ _SSE_TERMINAL_RANK = {"response.completed": 3, "response.failed": 2, "response.i
 _MAX_SSE_FRAME_BYTES = 1024 * 1024
 
 
-def _find_sse_frame(buf: bytearray, *, start: int = 0) -> tuple[int, int] | None:
-    """Return ``(separator index, index after separator)`` for one complete frame.
-
-    ``start`` is the earliest buffer index that has not yet been scanned. The
-    search looks back a few bytes so a multi-byte delimiter split across chunks
-    is still recognized without rescanning the whole frame.
-    """
-    search_from = max(0, start - 3)
-    found: tuple[int, int] | None = None
-    for sep in (b"\r\n\r\n", b"\n\n", b"\r\r"):
-        idx = buf.find(sep, search_from)
-        if idx == -1:
-            continue
-        if found is None or idx < found[0] or (idx == found[0] and len(sep) > found[1]):
-            found = (idx, len(sep))
-    if found is None:
+def _sse_line_end(buf: bytearray | bytes, at: int) -> int | None:
+    """Index after the line terminator at ``at``, or ``None`` if incomplete."""
+    if at >= len(buf):
         return None
-    sep_at, sep_len = found
-    return sep_at, sep_at + sep_len
+    if buf[at] == 0x0A:  # LF
+        return at + 1
+    if buf[at] == 0x0D:  # CR or CRLF
+        if at + 1 < len(buf) and buf[at + 1] == 0x0A:
+            return at + 2
+        if at + 1 == len(buf):
+            # Final CR may still become CRLF when the next chunk arrives.
+            return None
+        return at + 1
+    return None
+
+
+def _find_sse_frame(buf: bytearray, *, start: int = 0) -> tuple[int, int] | None:
+    """Return ``(empty-line index, index after empty line)`` for one complete frame.
+
+    SSE ends a frame on an empty line. Line endings may be LF, CR, or CRLF, and
+    consecutive lines may mix them (``data…\\n`` + blank ``\\r\\n`` → ``\\n\\r\\n``).
+    ``start`` is ignored: the unfinished-frame buffer always begins at index 0.
+    A trailing CR waits for a possible LF before it is treated as a bare CR.
+    """
+    del start
+    line_start = 0
+    i = 0
+    while i < len(buf):
+        end = _sse_line_end(buf, i)
+        if end is None:
+            if buf[i] in (0x0A, 0x0D):
+                return None
+            next_break = len(buf)
+            for needle in (b"\n", b"\r"):
+                idx = buf.find(needle, i + 1)
+                if idx != -1 and idx < next_break:
+                    next_break = idx
+            if next_break >= len(buf):
+                return None
+            i = next_break
+            continue
+        if i == line_start:
+            return i, end
+        line_start = end
+        i = end
+    return None
 
 
 def _sse_field(line: bytes, name: bytes) -> bytes | None:
@@ -103,7 +130,12 @@ def _sse_field(line: bytes, name: bytes) -> bytes | None:
 
 
 def _frame_terminal(frame: bytes) -> str:
-    """Terminal Responses event name, or empty. Needs a dispatchable data payload."""
+    """Terminal Responses event name, or empty.
+
+    Requires a JSON ``data`` payload whose ``type`` is a known terminal event.
+    An ``event:`` field, when present, must agree with that ``type``. Empty or
+    malformed data does not count as a finished model call.
+    """
     event_name = ""
     data_parts: list[bytes] = []
     normalized = frame.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
@@ -117,20 +149,20 @@ def _frame_terminal(frame: bytes) -> str:
         data_value = _sse_field(line, b"data")
         if data_value is not None:
             data_parts.append(data_value)
-    # An event name alone is not a completed Responses frame for Codex.
     if not data_parts:
         return ""
-    if event_name in _SSE_TERMINAL_RANK:
-        return event_name
     try:
         payload = json.loads(b"\n".join(data_parts))
     except (json.JSONDecodeError, UnicodeError):
         return ""
-    if isinstance(payload, dict):
-        kind = payload.get("type")
-        if isinstance(kind, str) and kind in _SSE_TERMINAL_RANK:
-            return kind
-    return ""
+    if not isinstance(payload, dict):
+        return ""
+    kind = payload.get("type")
+    if not isinstance(kind, str) or kind not in _SSE_TERMINAL_RANK:
+        return ""
+    if event_name and event_name != kind:
+        return ""
+    return kind
 
 
 class _SseTerminals:
@@ -139,42 +171,60 @@ class _SseTerminals:
     The unfinished frame lives in one ``bytearray``. An event that passes
     ``_MAX_SSE_FRAME_BYTES`` without a blank line is discarded and ``overflow``
     is set, so a provider that never sends a delimiter cannot pin the process.
-    Already-scanned prefixes are not revisited on each chunk.
+    Line parsing is incremental: ``_cursor`` only advances, including across
+    mixed LF/CRLF endings split between HTTP chunks.
     """
 
     def __init__(self) -> None:
         self._buf = bytearray()
-        self._scan_from = 0
+        self._line_start = 0
+        self._cursor = 0
         self.terminal = ""
         self.overflow = False
+
+    def _reset_scan(self) -> None:
+        self._line_start = 0
+        self._cursor = 0
 
     def feed(self, piece: bytes) -> None:
         if self.overflow or not piece:
             return
         self._buf.extend(piece)
         while True:
-            found = _find_sse_frame(self._buf, start=self._scan_from)
-            if found is None:
-                if len(self._buf) > _MAX_SSE_FRAME_BYTES:
-                    self.overflow = True
-                    self._buf.clear()
-                    self._scan_from = 0
-                    return
-                # Keep a short overlap so a delimiter split across chunks still matches.
-                self._scan_from = max(0, len(self._buf) - 3)
-                return
-            sep_at, after = found
-            if sep_at > _MAX_SSE_FRAME_BYTES:
+            if self._line_start > _MAX_SSE_FRAME_BYTES:
                 self.overflow = True
                 self._buf.clear()
-                self._scan_from = 0
+                self._reset_scan()
                 return
-            frame = bytes(self._buf[:sep_at])
-            del self._buf[:after]
-            self._scan_from = 0
-            name = _frame_terminal(frame)
-            if _SSE_TERMINAL_RANK.get(name, 0) > _SSE_TERMINAL_RANK.get(self.terminal, 0):
-                self.terminal = name
+            if self._cursor >= len(self._buf):
+                return
+            end = _sse_line_end(self._buf, self._cursor)
+            if end is None:
+                if self._buf[self._cursor] in (0x0A, 0x0D):
+                    return  # trailing CR may still become CRLF
+                next_break = len(self._buf)
+                for needle in (b"\n", b"\r"):
+                    idx = self._buf.find(needle, self._cursor + 1)
+                    if idx != -1 and idx < next_break:
+                        next_break = idx
+                if next_break >= len(self._buf):
+                    if len(self._buf) > _MAX_SSE_FRAME_BYTES:
+                        self.overflow = True
+                        self._buf.clear()
+                        self._reset_scan()
+                    return
+                self._cursor = next_break
+                continue
+            if self._cursor == self._line_start:
+                frame = bytes(self._buf[: self._line_start])
+                del self._buf[:end]
+                self._reset_scan()
+                name = _frame_terminal(frame)
+                if _SSE_TERMINAL_RANK.get(name, 0) > _SSE_TERMINAL_RANK.get(self.terminal, 0):
+                    self.terminal = name
+                continue
+            self._line_start = end
+            self._cursor = end
 
 
 def allowlist_check(request: Request) -> str | None:
@@ -437,6 +487,29 @@ def _forward_response_headers(response: httpx.Response) -> dict[str, str]:
         if low == "authorization":
             continue
         out[key] = value
+    return out
+
+
+# Safe to keep when replacing a 5xx body with the stable upstream_5xx token.
+# Retry guidance and provider correlation ids help clients and operators; body
+# descriptors (content-length / encoding) are regenerated by Response.
+_SAFE_5XX_HEADERS = frozenset(
+    {
+        "retry-after",
+        "x-request-id",
+        "x-openai-request-id",
+        "openai-request-id",
+        "cf-ray",
+    }
+)
+
+
+def _5xx_forward_headers(response: httpx.Response) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for key, value in response.headers.items():
+        low = key.lower()
+        if low in _SAFE_5XX_HEADERS or low.endswith("-request-id"):
+            out[key] = value
     return out
 
 
@@ -747,12 +820,15 @@ async def forward_responses(
     if response.status_code >= 500:
         # Codex only classifies the body it can log. Keep the status, replace the body
         # with the stable token so the review becomes CODEX_UPSTREAM_UNAVAILABLE.
+        # Preserve retry/correlation headers; drop everything that described the
+        # original body (content-length / encoding are set for the new JSON).
         await _close_upstream()
         _finish("upstream_5xx")
         return Response(
             status_code=response.status_code,
             content=error_body("upstream_5xx", "upstream_5xx"),
             media_type="application/json",
+            headers=_5xx_forward_headers(response),
         )
 
     if is_stream:

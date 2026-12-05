@@ -240,6 +240,8 @@ To serve another GitHub organization from the same deployment, add an `owners:` 
 
 Happy-path check that a review through the **container** backend + **model-proxy** completes with a real upstream model. Skipped unless you set `OPR_REAL_MODEL_E2E=1`. **Never runs in CI** (forced skip when a standard CI indicator is set — `CI`, `GITHUB_ACTIONS`, `JENKINS_URL`, `TF_BUILD`, `TEAMCITY_VERSION`, `GITLAB_CI`, `BUILDKITE`, `CIRCLECI` — even with the flag; CI stays green without any model key).
 
+Before relying on a production cutover to Codex **0.172.0** + default `gpt-6.2-sol` through the isolated proxy network, run this E2E **once with the defaults** (no `OPR_REAL_MODEL` override) against a rebuilt `review-image` and keep the log. A cheaper `OPR_REAL_MODEL` override does not record that gate.
+
 <!-- section: real-model-e2e-prerequisites -->
 ### Prerequisites
 

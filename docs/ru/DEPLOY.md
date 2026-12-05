@@ -240,6 +240,8 @@ API `202`, но комментария нет: [TROUBLESHOOTING.md](TROUBLESHOOT
 
 Happy-path проверка, что ревью через backend **container** + **model-proxy** завершается с реальной upstream-моделью. Skipped unless you set `OPR_REAL_MODEL_E2E=1`. **Never runs in CI** (forced skip when a standard CI indicator is set — `CI`, `GITHUB_ACTIONS`, `JENKINS_URL`, `TF_BUILD`, `TEAMCITY_VERSION`, `GITLAB_CI`, `BUILDKITE`, `CIRCLECI` — even with the flag; CI stays green without any model key).
 
+Перед production cutover на Codex **0.172.0** + default `gpt-6.2-sol` через isolated proxy network один раз прогоните этот E2E **с дефолтами** (без `OPR_REAL_MODEL`) на пересобранном `review-image` и сохраните лог. Дешёвый override `OPR_REAL_MODEL` этот gate не закрывает.
+
 <!-- section: real-model-e2e-prerequisites -->
 ### Prerequisites
 
