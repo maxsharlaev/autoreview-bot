@@ -283,18 +283,15 @@ def test_output_cap_stream(monkeypatch: pytest.MonkeyPatch) -> None:
             ) as resp:
                 assert resp.status_code == 200
                 received = b"".join(resp.iter_bytes())
-            # Job-budgeted payload stops under the cap; a closed SSE frame +
-            # byte_limit trailer is appended so Codex can classify the local cut.
+            # Incomplete upstream frame is dropped; a standalone byte_limit SSE
+            # frame is charged (may pass the cap only by that trailer) (AR51-046/051).
+            assert received.startswith(b"event: error\n")
             assert b'"code":"byte_limit"' in received
-            assert b"\n\nevent: error\n" in received or received.startswith(b"\n\nevent: error\n")
-            payload, sep, trailer = received.partition(b"\n\nevent: error\n")
-            assert sep
-            assert len(payload) <= 100 - len(body)
-            assert len(payload) < 500
-            assert b"byte_limit" in trailer
+            assert b"data: z" not in received
             rec = client.app.state.store.resolve(tok)
             assert rec is not None
-            assert client.app.state.store.bytes_used(rec) <= 100
+            assert client.app.state.store.bytes_used(rec) == len(body) + len(received)
+            assert client.app.state.store.bytes_used(rec) <= 100 + len(received)
         finally:
             import anyio
 

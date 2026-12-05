@@ -18,7 +18,7 @@
 
 Направьте scrape job'ы на API и worker. Не публикуйте `/metrics` в интернет.
 
-Влейте [observability/prometheus-scrape.yml](../../observability/prometheus-scrape.yml) в конфиг вашего Prometheus (или Alloy). Для `codex.runner_backend=container` также влейте [prometheus-scrape-model-proxy.yml](../../observability/prometheus-scrape-model-proxy.yml) и загрузите [alerts-model-proxy.yml](../../observability/alerts-model-proxy.yml). Имена хостов:
+Влейте [observability/prometheus-scrape.yml](../../observability/prometheus-scrape.yml) в конфиг вашего Prometheus (или Alloy). Для `codex.runner_backend=container` также влейте [prometheus-scrape-model-proxy.yml](../../observability/prometheus-scrape-model-proxy.yml) и загрузите [alerts-model-proxy.yml](../../observability/alerts-model-proxy.yml). Для `in_process` эти два файла не подключайте. Имена хостов:
 
 - Та же Docker-сеть: `api:8000`, `worker:9100`
 - Опубликованные порты хоста: `localhost:8000` только для API. `:9100` worker'а открыт только в Docker-сети, поэтому Prometheus должен подключиться к этой сети (или работать в ней). Поставляемый job worker'а использует `dns_sd_configs` по имени сервиса `worker`, который возвращает по адресу на каждую реплику, так что скрейпятся все масштабированные worker'ы (Swarm: `tasks.worker`). Статическая цель `worker:9100` скрейпила бы только одну реплику.
@@ -42,7 +42,7 @@
 <!-- section: dev-prometheus -->
 ### Prometheus
 
-[observability/dev/prometheus.yml](../../observability/dev/prometheus.yml) подключает те же scrape jobs (`prometheus-scrape.yml` плюс `prometheus-scrape-model-proxy.yml`) и правила алертов (`alerts.yml` плюс `alerts-model-proxy.yml`), что и выше. UI доступен только на `http://127.0.0.1:9090`: цели на `/targets`, алерты на `/alerts`. После правки alert-файлов перезапустите контейнер, чтобы перечитать правила. CI запускает `promtool check config` на этом собранном конфиге (тот же образ и те же mounts, что в overlay) и `promtool check rules` на обоих alert-файлах.
+[observability/dev/prometheus.yml](../../observability/dev/prometheus.yml) загружает `prometheus-scrape.yml` и `alerts.yml` для `./scripts/stack.sh --observability --in-process`. С container-backend helpers также подключают [docker-compose.observability-model-proxy.yml](../../docker-compose.observability-model-proxy.yml) и переключают на [prometheus-model-proxy.yml](../../observability/dev/prometheus-model-proxy.yml) (`prometheus-scrape-model-proxy.yml` плюс `alerts-model-proxy.yml`). UI доступен только на `http://127.0.0.1:9090`: цели на `/targets`, алерты на `/alerts`. После правки alert-файлов перезапустите контейнер, чтобы перечитать правила. CI запускает `promtool check config` на обоих собранных конфигах и `promtool check rules` на обоих alert-файлах.
 
 <!-- section: dev-grafana -->
 ### Grafana

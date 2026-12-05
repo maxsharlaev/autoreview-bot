@@ -1,0 +1,9 @@
+# Applied by stack helpers when both --observability and the container-runner
+# overlay are enabled. Switches Prometheus to the model-proxy scrape/rules.
+# Do not load with --in-process (AR51-012).
+services:
+  prometheus:
+    volumes:
+      - ./observability/dev/prometheus-model-proxy.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/prometheus-scrape-model-proxy.yml:/etc/prometheus/scrape-model-proxy.yml:ro
+      - ./observability/alerts-model-proxy.yml:/etc/prometheus/alerts-model-proxy.yml:ro

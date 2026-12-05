@@ -1,0 +1,13 @@
+# Dev Prometheus when observability runs with the container-runner overlay.
+# Adds model-proxy scrape + OpenPrReviewModelProxyDown (AR51-012 / AR51-040).
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+  - /etc/prometheus/alerts-model-proxy.yml
+
+scrape_config_files:
+  - /etc/prometheus/scrape.yml
+  - /etc/prometheus/scrape-model-proxy.yml

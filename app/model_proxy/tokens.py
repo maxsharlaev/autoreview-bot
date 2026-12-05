@@ -200,16 +200,13 @@ class TokenStore:
             live.bytes_in += inbound
             return None
 
-    def consume_bytes_out(self, rec: JobTokenRecord, n: int, *, reserve: int = 0) -> int:
+    def consume_bytes_out(self, rec: JobTokenRecord, n: int) -> int:
         """Atomically account for up to ``n`` outbound bytes.
 
         Returns how many bytes were accepted (0..n). Concurrent callers for the
-        same job cannot jointly exceed ``max_bytes_per_job``. ``reserve`` keeps
-        that many bytes free for a trailing local signal (for example the
-        streaming byte-limit SSE frame).
+        same job cannot jointly exceed ``max_bytes_per_job``.
         """
         want = max(0, int(n))
-        hold = max(0, int(reserve))
         if want == 0:
             return 0
         with self._lock:
@@ -217,10 +214,55 @@ class TokenStore:
             if live is None:
                 return 0
             used = live.bytes_in + live.bytes_out
-            remaining = max(0, int(self._settings.max_bytes_per_job) - used - hold)
+            remaining = max(0, int(self._settings.max_bytes_per_job) - used)
             take = min(want, remaining)
             live.bytes_out += take
             return take
+
+    def refund_bytes_out(self, rec: JobTokenRecord, n: int) -> int:
+        """Give back up to ``n`` previously consumed outbound bytes (AR51-051)."""
+        give = max(0, int(n))
+        if give == 0:
+            return 0
+        with self._lock:
+            live = self._by_hash.get(rec.token_hash)
+            if live is None:
+                return 0
+            take = min(give, max(0, int(live.bytes_out)))
+            live.bytes_out -= take
+            return take
+
+    def try_consume_bytes_out(self, rec: JobTokenRecord, n: int) -> bool:
+        """Consume exactly ``n`` outbound bytes, or leave the counter unchanged."""
+        want = max(0, int(n))
+        if want == 0:
+            return True
+        with self._lock:
+            live = self._by_hash.get(rec.token_hash)
+            if live is None:
+                return False
+            used = live.bytes_in + live.bytes_out
+            remaining = max(0, int(self._settings.max_bytes_per_job) - used)
+            if want > remaining:
+                return False
+            live.bytes_out += want
+            return True
+
+    def force_consume_bytes_out(self, rec: JobTokenRecord, n: int) -> int:
+        """Charge ``n`` outbound bytes even when that passes the job cap.
+
+        Used only for the local byte-limit SSE trailer after incomplete upstream
+        bytes were refunded, so the launcher still sees a trusted signal.
+        """
+        want = max(0, int(n))
+        if want == 0:
+            return 0
+        with self._lock:
+            live = self._by_hash.get(rec.token_hash)
+            if live is None:
+                return 0
+            live.bytes_out += want
+            return want
 
     def end_request(self, rec: JobTokenRecord, *, refund_request: bool = False) -> None:
         """Release one concurrent slot; optionally refund request count (upload abort).

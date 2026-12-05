@@ -94,17 +94,12 @@ _SSE_TERMINAL_RANK = {
 _MAX_SSE_FRAME_BYTES = DEFAULT_MAX_BYTES_PER_JOB
 _UTF8_BOM = b"\xef\xbb\xbf"
 # Emitted when a streaming response hits the job byte budget so Codex logs a
-# stable local token instead of only "stream disconnected" (AR51-046).
+# stable local token instead of only "stream disconnected" (AR51-046/051).
+# Complete SSE frame only — never glued onto a truncated upstream event.
 _BYTE_LIMIT_SSE = (
     b"event: error\n"
-    b'data: {"type":"error","error":{"type":"byte_limit","code":"byte_limit",'
-    b'"message":"job byte budget exhausted"}}\n\n'
+    b'data: {"type":"error","error":{"type":"byte_limit","code":"byte_limit"}}\n\n'
 )
-# Close any open SSE line/frame, then emit a dispatchable local-limit event
-# (AR51-046). Reserved inside the job byte budget before upstream bytes.
-_BYTE_LIMIT_CLOSE = b"\n\n"
-_BYTE_LIMIT_TRAILER = _BYTE_LIMIT_CLOSE + _BYTE_LIMIT_SSE
-_BYTE_LIMIT_RESERVE = len(_BYTE_LIMIT_TRAILER)
 
 # Test hook: number of bytes examined by ``_next_line_break`` (AR51-018).
 _line_break_scan_bytes = 0
@@ -144,19 +139,24 @@ def _next_line_break(buf: bytearray | bytes, start: int) -> int:
     return -1
 
 
-def _find_sse_frame(buf: bytearray, *, start: int = 0) -> tuple[int, int] | None:
+def _find_sse_frame(
+    buf: bytearray,
+    *,
+    start: int = 0,
+    eof: bool = True,
+) -> tuple[int, int] | None:
     """Return ``(empty-line index, index after empty line)`` for one complete frame.
 
     SSE ends a frame on an empty line. Line endings may be LF, CR, or CRLF, and
     consecutive lines may mix them (``data…\\n`` + blank ``\\r\\n`` → ``\\n\\r\\n``).
     ``start`` is ignored: the unfinished-frame buffer always begins at index 0.
-    Trailing bare CR is accepted (complete-buffer helper / EOF).
+    Trailing bare CR is accepted only when ``eof`` is true.
     """
     del start
     line_start = 0
     i = 0
     while i < len(buf):
-        end = _sse_line_end(buf, i, eof=True)
+        end = _sse_line_end(buf, i, eof=eof)
         if end is None:
             next_break = _next_line_break(buf, i + 1)
             if next_break < 0:
@@ -836,6 +836,8 @@ async def forward_responses(
         # forwarding continues until the job byte budget stops it (AR51-034).
         seen = _SseTerminals(max_frame_bytes=int(settings.max_bytes_per_job))
         stream_open = 200 <= response.status_code < 300
+        # Incomplete SSE frame held until its blank line arrives (AR51-046/051).
+        hold = bytearray()
 
         def _see(piece: bytes) -> None:
             seen.feed(piece)
@@ -865,6 +867,40 @@ async def forward_responses(
                     "upstream_5xx",
                 }
             return False
+
+        def _drain_complete_frames() -> tuple[bytes, bool]:
+            """Return ``(forwardable frames, terminal_committed)`` from ``hold``."""
+            out = bytearray()
+            terminal = False
+            while True:
+                found = _find_sse_frame(hold, eof=False)
+                if found is None:
+                    break
+                _empty, after = found
+                frame = bytes(hold[:after])
+                del hold[:after]
+                _see(frame)
+                out.extend(frame)
+                if _keep_terminal():
+                    terminal = True
+                    break
+            return bytes(out), terminal
+
+        def _charge_byte_limit_trailer() -> bytes:
+            """Refund unyielded hold, then charge a standalone trailer (AR51-051).
+
+            Prefer staying under the job cap. If the compact local-limit frame
+            still cannot fit after the refund, charge it past the cap so the
+            launcher receives a trusted signal instead of a bare disconnect.
+            """
+            if hold:
+                store.refund_bytes_out(rec, len(hold))
+                hold.clear()
+            n = len(_BYTE_LIMIT_SSE)
+            if not store.try_consume_bytes_out(rec, n):
+                store.force_consume_bytes_out(rec, n)
+            metrics.BYTES.labels(direction="out").inc(n)
+            return _BYTE_LIMIT_SSE
 
         try:
             while True:
@@ -909,36 +945,33 @@ async def forward_responses(
                     return
                 if not chunk:
                     continue
-                # Keep room for a complete local-limit trailer inside the job budget.
-                accepted = store.consume_bytes_out(rec, len(chunk), reserve=_BYTE_LIMIT_RESERVE)
-                if accepted <= 0:
-                    await _close_upstream()
-                    store.consume_bytes_out(rec, _BYTE_LIMIT_RESERVE)
-                    # Close any open line/frame, then a dispatchable error event (AR51-046).
-                    yield _BYTE_LIMIT_TRAILER
-                    result_label = "byte_limit"
-                    return
-                piece = chunk[:accepted]
-                _see(piece)
-                # Commit before yielding. The client can disconnect while this
-                # generator is suspended at the yield, and the lines below it
-                # then never run. Forward the accepted bytes even when the
-                # unfinished-frame inspector overflows — the job byte budget is
-                # the real forwarding limit (AR51-034).
-                if accepted == len(chunk):
-                    _keep_terminal()
-                metrics.BYTES.labels(direction="out").inc(accepted)
-                yield piece
-                if accepted < len(chunk):
-                    await _close_upstream()
-                    store.consume_bytes_out(rec, _BYTE_LIMIT_RESERVE)
-                    yield _BYTE_LIMIT_TRAILER
-                    result_label = "byte_limit"
-                    return
-                if _keep_terminal():
+                # Charge the full job budget for upstream bytes — do not reserve a
+                # trailer that would truncate a response that still fits (AR51-051).
+                accepted = store.consume_bytes_out(rec, len(chunk))
+                if accepted > 0:
+                    hold.extend(chunk[:accepted])
+                emitted, terminal_done = _drain_complete_frames()
+                if emitted:
+                    # Commit before yielding. The client can disconnect while this
+                    # generator is suspended at the yield, and the lines below it
+                    # then never run. Forward complete frames even when the
+                    # unfinished-frame inspector overflows — the job byte budget is
+                    # the real forwarding limit (AR51-034).
+                    metrics.BYTES.labels(direction="out").inc(len(emitted))
+                    yield emitted
+                if terminal_done:
                     # The full terminal event, including its blank line, has been forwarded.
                     # A later idle or reset must not replace this outcome.
                     await _close_upstream()
+                    return
+                if accepted < len(chunk):
+                    # Stop at the last valid SSE frame; drop the incomplete hold
+                    # and emit a standalone byte_limit event when it fits (AR51-046).
+                    await _close_upstream()
+                    trailer = _charge_byte_limit_trailer()
+                    if trailer:
+                        yield trailer
+                    result_label = "byte_limit"
                     return
         except (asyncio.CancelledError, GeneratorExit):
             # Client gone after headers. A frame already recognized as terminal

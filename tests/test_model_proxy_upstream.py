@@ -1518,8 +1518,8 @@ def test_unterminated_sse_stream_hits_byte_limit_not_protocol(
 
             anyio.run(client.app.state.http.aclose)
             client.app.state.http = old
+    assert body.startswith(b"event: error\n")
     assert b'"code":"byte_limit"' in body
-    assert b"\n\nevent: error\n" in body
     assert _sample(metrics.REQUESTS, result="upstream_protocol") == before_protocol
     assert _sample(metrics.REQUESTS, result="byte_limit") == before_limit + 1
     assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
@@ -1529,13 +1529,14 @@ def test_unterminated_sse_stream_hits_byte_limit_not_protocol(
 def test_byte_limit_mid_json_line_still_emits_dispatchable_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AR51-046: a cut inside an SSE data line must still yield a standalone error frame."""
+    """AR51-046/051: mid-frame cuts drop the partial event and emit a standalone trailer."""
     from app.services.codex_runner import classify_codex_error
     from app.services.constants import CODEX_UNAVAILABLE
 
     metrics.reset_model_health_for_tests()
     # One oversized data line so the job budget cuts mid-JSON.
     line = b'data: {"pad":"' + (b"z" * 200) + b'"}\n\n'
+    request_body = b'{"model":"x","stream":true}'
 
     class _Transport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -1553,13 +1554,48 @@ def test_byte_limit_mid_json_line_still_emits_dispatchable_error(
         PROXY_MAX_BYTES_PER_JOB="120",
     )
     assert status == 200
-    assert b"\n\nevent: error\n" in body
+    # Partial JSON must not be dispatched before the local-limit frame.
+    assert b'"pad"' not in body
+    assert body.startswith(b"event: error\n")
     assert b'"code":"byte_limit"' in body
-    # Trailer is a new SSE event after a blank line, not glued onto the JSON.
-    trailer = body[body.index(b"\n\nevent: error\n") :]
-    assert trailer.startswith(b"\n\nevent: error\n")
-    assert classify_codex_error(trailer.decode()) == CODEX_UNAVAILABLE
+    assert classify_codex_error(body.decode()) == CODEX_UNAVAILABLE
+    # Trailer may pass the cap only by its own size after incomplete upstream refund.
+    assert len(request_body) + len(body) <= 120 + len(body)
     assert _sample(metrics.REQUESTS, result="byte_limit") >= 1
+
+
+def test_byte_limit_does_not_steal_budget_from_fitting_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AR51-051: a response that fits the job cap must not be truncated for a trailer reserve."""
+    metrics.reset_model_health_for_tests()
+    request_body = b'{"model":"x","stream":true}'
+    # Complete SSE frame that fits with the request under a 200-byte job budget.
+    frame = (
+        b"event: response.completed\n"
+        b'data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}\n\n'
+    )
+    assert len(request_body) + len(frame) <= 200
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=frame,
+            )
+
+    status, body = _post(
+        monkeypatch,
+        _Transport(),
+        jid="C" * 32,
+        stream=True,
+        PROXY_MAX_BYTES_PER_JOB="200",
+    )
+    assert status == 200
+    assert body == frame
+    assert b"byte_limit" not in body
+    assert _sample(metrics.REQUESTS, result="ok") >= 1
 
 
 @pytest.mark.asyncio

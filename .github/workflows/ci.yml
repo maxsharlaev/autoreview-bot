@@ -86,11 +86,19 @@ jobs:
       PROMETHEUS_IMAGE: prom/prometheus:v3.7.2
     steps:
       - uses: actions/checkout@v4
-      - name: Check dev Prometheus config
-        # Same mounts as docker-compose.observability.yml.
+      - name: Check in-process Prometheus config
+        # Same mounts as docker-compose.observability.yml alone (no model-proxy).
         run: |
           docker run --rm --entrypoint promtool \
             -v "$PWD/observability/dev/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+            -v "$PWD/observability/prometheus-scrape.yml:/etc/prometheus/scrape.yml:ro" \
+            -v "$PWD/observability/alerts.yml:/etc/prometheus/alerts.yml:ro" \
+            "$PROMETHEUS_IMAGE" check config /etc/prometheus/prometheus.yml
+      - name: Check container Prometheus config
+        # Same mounts as observability + observability-model-proxy overlays.
+        run: |
+          docker run --rm --entrypoint promtool \
+            -v "$PWD/observability/dev/prometheus-model-proxy.yml:/etc/prometheus/prometheus.yml:ro" \
             -v "$PWD/observability/prometheus-scrape.yml:/etc/prometheus/scrape.yml:ro" \
             -v "$PWD/observability/prometheus-scrape-model-proxy.yml:/etc/prometheus/scrape-model-proxy.yml:ro" \
             -v "$PWD/observability/alerts.yml:/etc/prometheus/alerts.yml:ro" \

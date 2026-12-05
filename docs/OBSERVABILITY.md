@@ -18,7 +18,7 @@ No observability URLs in `.env`. The platform scraper connects inbound.
 
 Point scrape jobs at the API and worker. Do not publish `/metrics` to the internet.
 
-Merge [observability/prometheus-scrape.yml](../observability/prometheus-scrape.yml) into your Prometheus (or Alloy) config. For `codex.runner_backend=container`, also merge [prometheus-scrape-model-proxy.yml](../observability/prometheus-scrape-model-proxy.yml) and load [alerts-model-proxy.yml](../observability/alerts-model-proxy.yml). Hostnames:
+Merge [observability/prometheus-scrape.yml](../observability/prometheus-scrape.yml) into your Prometheus (or Alloy) config. For `codex.runner_backend=container`, also merge [prometheus-scrape-model-proxy.yml](../observability/prometheus-scrape-model-proxy.yml) and load [alerts-model-proxy.yml](../observability/alerts-model-proxy.yml). For `in_process`, omit those two files. Hostnames:
 
 - Same Docker network: `api:8000`, `worker:9100`
 - Published host ports: `localhost:8000` for the API only. The worker's `:9100` is exposed only on the Docker network, so Prometheus must join that network (or run in it). The bundled worker job uses `dns_sd_configs` on the `worker` service name, which returns one address per replica, so scaled workers are all scraped (Swarm: `tasks.worker`). A static `worker:9100` target would scrape only one replica.
@@ -42,7 +42,7 @@ For local checks only, [docker-compose.observability.yml](../docker-compose.obse
 <!-- section: dev-prometheus -->
 ### Prometheus
 
-[observability/dev/prometheus.yml](../observability/dev/prometheus.yml) pulls in the same scrape jobs (`prometheus-scrape.yml` plus `prometheus-scrape-model-proxy.yml`) and alert rules (`alerts.yml` plus `alerts-model-proxy.yml`) as above. The UI is on `http://127.0.0.1:9090` only: targets at `/targets`, alerts at `/alerts`. Reload rules after editing alert files by restarting the container. CI runs `promtool check config` on this assembled config (same image and mounts as the overlay) and `promtool check rules` on both alert files.
+[observability/dev/prometheus.yml](../observability/dev/prometheus.yml) loads `prometheus-scrape.yml` and `alerts.yml` for `./scripts/stack.sh --observability --in-process`. With the container backend, stack helpers also apply [docker-compose.observability-model-proxy.yml](../docker-compose.observability-model-proxy.yml), which switches to [prometheus-model-proxy.yml](../observability/dev/prometheus-model-proxy.yml) (`prometheus-scrape-model-proxy.yml` plus `alerts-model-proxy.yml`). The UI is on `http://127.0.0.1:9090` only: targets at `/targets`, alerts at `/alerts`. Reload rules after editing alert files by restarting the container. CI runs `promtool check config` on both assembled configs and `promtool check rules` on both alert files.
 
 <!-- section: dev-grafana -->
 ### Grafana

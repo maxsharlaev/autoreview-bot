@@ -198,6 +198,10 @@ function Get-ComposeArgs {
     $composeArgs = @("-f", "docker-compose.yml")
     if ($Observability) {
         $composeArgs += @("-f", "docker-compose.observability.yml")
+        # Proxy down-alert/scrape only with the container backend (AR51-012).
+        if ($UseContainerOverlay) {
+            $composeArgs += @("-f", "docker-compose.observability-model-proxy.yml")
+        }
     }
     if ($UseContainerOverlay) {
         $composeArgs += @("-f", "docker-compose.container-runner.yml")

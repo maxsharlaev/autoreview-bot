@@ -76,6 +76,7 @@ def _prepare_stack_home(tmp_path: Path) -> tuple[Path, Path]:
     home.mkdir()
     (home / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
     (home / "docker-compose.observability.yml").write_text("services: {}\n", encoding="utf-8")
+    (home / "docker-compose.observability-model-proxy.yml").write_text("services: {}\n", encoding="utf-8")
     (home / "docker-compose.container-runner.yml").write_text(
         "\n".join(
             [
@@ -836,6 +837,11 @@ def test_stack_sh_helper_options_before_or_after_command(
         assert "docker-compose.observability.yml" in recorded
     else:
         assert "docker-compose.observability.yml" not in recorded
+    # Model-proxy scrape/rules only when observability runs with container (AR51-012).
+    if expect_obs and expect_overlay:
+        assert "docker-compose.observability-model-proxy.yml" in recorded
+    else:
+        assert "docker-compose.observability-model-proxy.yml" not in recorded
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
@@ -922,6 +928,10 @@ def test_stack_ps1_helper_options_before_or_after_command(
         assert "docker-compose.observability.yml" in recorded
     else:
         assert "docker-compose.observability.yml" not in recorded
+    if expect_obs and expect_overlay:
+        assert "docker-compose.observability-model-proxy.yml" in recorded
+    else:
+        assert "docker-compose.observability-model-proxy.yml" not in recorded
 
 
 @pytest.mark.skipif(not IS_WINDOWS, reason="stack.ps1 behavioral tests need Windows PowerShell")
@@ -939,6 +949,7 @@ def test_stack_ps1_observability_and_inprocess_both_applied(tmp_path: Path) -> N
     assert completed.returncode == 0, completed.stdout + completed.stderr
     recorded = log.read_text(encoding="utf-8")
     assert "docker-compose.observability.yml" in recorded
+    assert "docker-compose.observability-model-proxy.yml" not in recorded
     assert "docker-compose.container-runner.yml" not in recorded
     assert "build-review" not in recorded
     assert "up -d --build" in recorded

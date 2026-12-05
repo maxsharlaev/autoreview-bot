@@ -177,6 +177,10 @@ EOF
 compose_args=(-f docker-compose.yml)
 if [[ "$OBSERVABILITY" -eq 1 ]]; then
   compose_args+=(-f docker-compose.observability.yml)
+  # Proxy down-alert/scrape only with the container backend (AR51-012).
+  if [[ "$CONTAINER" -eq 1 ]]; then
+    compose_args+=(-f docker-compose.observability-model-proxy.yml)
+  fi
 fi
 if [[ "$CONTAINER" -eq 1 ]]; then
   compose_args+=(-f docker-compose.container-runner.yml)

@@ -13,9 +13,9 @@ services:
     volumes:
       - ./observability/dev/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./observability/prometheus-scrape.yml:/etc/prometheus/scrape.yml:ro
-      - ./observability/prometheus-scrape-model-proxy.yml:/etc/prometheus/scrape-model-proxy.yml:ro
       - ./observability/alerts.yml:/etc/prometheus/alerts.yml:ro
-      - ./observability/alerts-model-proxy.yml:/etc/prometheus/alerts-model-proxy.yml:ro
+      # model-proxy scrape/rules: docker-compose.observability-model-proxy.yml
+      # when stack helpers enable observability with the container backend.
     tmpfs:
       - /prometheus:mode=1777 # Prometheus runs as nobody
     ports:
