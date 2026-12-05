@@ -34,20 +34,29 @@ class CodexRunnerError(RuntimeError):
 
 
 def _picked_diagnostic_lines(message: str) -> str:
-    """Error / SSE / proxy lines from a session log (AR51-053)."""
+    """Error / SSE / proxy lines from a session log (AR51-053).
+
+    ``data:`` lines are kept only when they carry a trusted proxy token — raw
+    provider fixtures in tool output must not enter this set.
+    """
     picked: list[str] = []
     for ln in message.splitlines():
         if not ln.strip():
             continue
         low = ln.lower()
+        stripped = low.lstrip()
+        if stripped.startswith("data:"):
+            if '"error":"upstream_' in low or '"error":"byte_limit"' in low or '"kind":"upstream_' in low:
+                picked.append(ln)
+            continue
         if (
-            low.lstrip().startswith("error")
+            stripped.startswith("error")
             or " error:" in low
-            or low.lstrip().startswith("warning:")
-            or low.lstrip().startswith("event:")
-            or low.lstrip().startswith("data:")
-            or "upstream_" in low
-            or "byte_limit" in low
+            or stripped.startswith("warning:")
+            or stripped.startswith("event:")
+            or '"error":"upstream_' in low
+            or '"error":"byte_limit"' in low
+            or '"kind":"upstream_' in low
             or "stream disconnect" in low
         ):
             picked.append(ln)
@@ -87,9 +96,46 @@ def classify_codex_error(message: str) -> str:
         )
     ):
         return CODEX_AUTH
+    # Trusted proxy JSON tokens and gateway phrases only — never bare
+    # api_error / server_error / internal_error from fixtures (AR51-053 / security).
     if any(
         needle in text
         for needle in (
+            '"error":"upstream_connect_timeout"',
+            '"error":"upstream_pool_timeout"',
+            '"error":"upstream_read_timeout"',
+            '"error":"upstream_write_timeout"',
+            '"error":"upstream_timeout"',
+            '"error":"upstream_dns"',
+            '"error":"upstream_tls"',
+            '"error":"upstream_connect"',
+            '"error":"upstream_reset"',
+            '"error":"upstream_protocol"',
+            '"error":"upstream_error"',
+            '"error":"upstream_5xx"',
+            '"error":"upstream_rate_limit"',
+            '"kind":"upstream_connect_timeout"',
+            '"kind":"upstream_pool_timeout"',
+            '"kind":"upstream_read_timeout"',
+            '"kind":"upstream_write_timeout"',
+            '"kind":"upstream_timeout"',
+            '"kind":"upstream_dns"',
+            '"kind":"upstream_tls"',
+            '"kind":"upstream_connect"',
+            '"kind":"upstream_reset"',
+            '"kind":"upstream_protocol"',
+            '"kind":"upstream_error"',
+            '"kind":"upstream_5xx"',
+            '"kind":"upstream_rate_limit"',
+            "504 gateway timeout",
+            "gateway timeout",
+        )
+    ):
+        return CODEX_UPSTREAM_UNAVAILABLE
+    # Exact proxy result tokens on their own diagnostic line (non-stream JSON).
+    for ln in (picked or tail).splitlines():
+        token = ln.strip().lower().removeprefix("error:").strip().strip('"')
+        if token in {
             "upstream_connect_timeout",
             "upstream_pool_timeout",
             "upstream_read_timeout",
@@ -102,25 +148,10 @@ def classify_codex_error(message: str) -> str:
             "upstream_protocol",
             "upstream_error",
             "upstream_5xx",
-            '"error":"upstream_5xx"',
-            '"error":"upstream_rate_limit"',
-            "504 gateway timeout",
-            "gateway timeout",
-        )
-    ):
-        return CODEX_UPSTREAM_UNAVAILABLE
-    # Codex-rendered provider codes only on picked diagnostic lines (AR51-041).
-    # Do not scan the raw tail for these — reviewed JSON fixtures live there.
-    picked_low = picked.lower()
-    if picked_low and any(
-        needle in picked_low
-        for needle in (
-            "api_error",
-            "server_error",
-            "internal_error",
-        )
-    ):
-        return CODEX_UPSTREAM_UNAVAILABLE
+            "idle_timeout",
+            "stream_disconnect",
+        }:
+            return CODEX_UPSTREAM_UNAVAILABLE
     # Trusted local job-budget signal from the proxy trailer only (AR51-046/049).
     if any(
         needle in text

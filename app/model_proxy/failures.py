@@ -116,14 +116,31 @@ def classify_structured_error(payload: dict) -> str:
     Used for standalone SSE ``error`` events and for nested ``error`` fields on
     failed Responses bodies. ``server_error`` (and close cousins) are connectivity
     evidence; quota / rate-limit / auth stay non-connectivity.
+
+    Empty / field-less error objects return ``""`` so a 2xx stream is not ended
+    on a malformed frame (AR51-057).
     """
     err = payload.get("error")
-    if isinstance(err, dict):
+    if isinstance(err, str) and err.strip():
+        token = err.strip().lower()
+        if token in {
+            "upstream_quota",
+            "upstream_rate_limit",
+            "upstream_auth",
+            "upstream_5xx",
+            "upstream_status",
+            "byte_limit",
+        }:
+            return token
+        code, message = token, ""
+    elif isinstance(err, dict):
         code = str(err.get("code") or err.get("type") or "").lower()
         message = str(err.get("message") or "").lower()
     else:
         code = str(payload.get("code") or "").lower()
         message = str(payload.get("message") or "").lower()
+    if not code and not message:
+        return ""
     blob = f"{code} {message}"
     if "insufficient_quota" in blob or "exceeded your current quota" in blob:
         return "upstream_quota"

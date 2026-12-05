@@ -90,21 +90,22 @@ def test_classify_codex_upstream_unavailable() -> None:
     assert classify_codex_error("stream disconnected before completion") == CODEX_UPSTREAM_UNAVAILABLE
     assert classify_codex_error("Error: 504 Gateway Timeout") == CODEX_UPSTREAM_UNAVAILABLE
     assert classify_codex_error("unexpected status 504 Gateway Timeout") == CODEX_UPSTREAM_UNAVAILABLE
+    # Raw provider SSE fixtures are not trusted without a proxy token (AR51-053).
     assert (
         classify_codex_error(
             'data: {"type":"error","error":{"type":"server_error","code":"server_error","message":"boom"}}'
         )
-        == CODEX_UPSTREAM_UNAVAILABLE
+        == CODEX_UNAVAILABLE
     )
     assert (
         classify_codex_error(
             'data: {"type":"error","error":{"type":"api_error","code":"api_error","message":"temporary"}}'
         )
-        == CODEX_UPSTREAM_UNAVAILABLE
+        == CODEX_UNAVAILABLE
     )
     assert (
         classify_codex_error('error: {"type": "internal_error", "code": "internal_error", "message":"boom"}')
-        == CODEX_UPSTREAM_UNAVAILABLE
+        == CODEX_UNAVAILABLE
     )
     assert classify_codex_error('{"error":"byte_limit","kind":"byte_limit"}') == CODEX_UNAVAILABLE
     assert classify_codex_error('event: error\ndata: {"error":"byte_limit"}\n\n') == CODEX_UNAVAILABLE
@@ -129,9 +130,23 @@ def test_classify_codex_upstream_unavailable() -> None:
         )
         == CODEX_UNAVAILABLE
     )
-    # Codex-rendered provider code on an Error line stays upstream (AR51-041).
-    assert classify_codex_error("Error: api_error: temporary failure") == CODEX_UPSTREAM_UNAVAILABLE
+    # SSE-looking tool output then a local write failure stays local (AR51-053).
+    assert (
+        classify_codex_error(
+            'data: {"type":"error","error":{"type":"internal_error","code":"internal_error","message":"boom"}}\n'
+            "Error: failed to write review result"
+        )
+        == CODEX_UNAVAILABLE
+    )
+    # Bare provider codes on an Error line are not enough; trust the proxy token (AR51-041).
+    assert classify_codex_error("Error: api_error: temporary failure") == CODEX_UNAVAILABLE
     assert classify_codex_error('data: {"error":"upstream_5xx","kind":"upstream_5xx"}') == CODEX_UPSTREAM_UNAVAILABLE
+    assert (
+        classify_codex_error(
+            'event: error\ndata: {"error":"upstream_5xx"}\nError: stream disconnected before completion'
+        )
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
     # Trusted byte_limit wins over a later disconnect phrase in the session log (AR51-046).
     assert (
         classify_codex_error('event: error\ndata: {"error":"byte_limit"}\nError: stream disconnected before completion')

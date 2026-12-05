@@ -1144,7 +1144,9 @@ def test_sse_rate_limit_error_event_is_not_a_connectivity_failure(
         stream=True,
     )
     assert status == 200
-    assert b"rate_limit_exceeded" in body
+    # Classification is in the trusted frame Codex consumes (AR51-041).
+    assert b'"error":"upstream_rate_limit"' in body
+    assert b"rate_limit_exceeded" not in body
     assert _sample(metrics.REQUESTS, result="upstream_rate_limit") == before_result + 1
     assert _sample(metrics.REQUESTS, result="stream_disconnect") == before_disconnect
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="rate_limit") == before_rate + 1
@@ -1153,7 +1155,10 @@ def test_sse_rate_limit_error_event_is_not_a_connectivity_failure(
 
 
 def test_sse_server_error_event_counts_as_upstream_5xx(monkeypatch: pytest.MonkeyPatch) -> None:
-    """AR51-036: structured SSE server_error is connectivity evidence, not client_error."""
+    """AR51-036/041: structured SSE server_error becomes a trusted upstream_5xx frame."""
+    from app.services.codex_runner import classify_codex_error
+    from app.services.constants import CODEX_UPSTREAM_UNAVAILABLE
+
     metrics.reset_model_health_for_tests()
     before_5xx = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx")
     before_client = _sample(metrics.MODEL_ATTEMPTS, outcome="client_error")
@@ -1169,7 +1174,10 @@ def test_sse_server_error_event_counts_as_upstream_5xx(monkeypatch: pytest.Monke
         stream=True,
     )
     assert status == 200
-    assert b"server_error" in body
+    assert b'"error":"upstream_5xx"' in body
+    assert b"server_error" not in body
+    # Launcher path: the event Codex consumes carries the trusted token (AR51-041).
+    assert classify_codex_error(body.decode()) == CODEX_UPSTREAM_UNAVAILABLE
     assert _sample(metrics.REQUESTS, result="upstream_5xx") >= 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") == before_5xx + 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="client_error") == before_client
@@ -1200,7 +1208,7 @@ def test_sse_response_failed_server_error_counts_as_upstream_5xx(
         stream=True,
     )
     assert status == 200
-    assert b"server_error" in body
+    assert b'"error":"upstream_5xx"' in body
     assert _sample(metrics.REQUESTS, result="upstream_5xx") >= 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") == before_5xx + 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="response_failed") == before_failed
@@ -1557,7 +1565,9 @@ def test_byte_limit_mid_json_line_still_emits_dispatchable_error(
     assert b'"pad"' not in body
     assert body.startswith(b"event: error\n")
     assert b'"error":"byte_limit"' in body
-    # Simulate the launcher session-log path (SSE lines Codex may echo).
+    # The trailer itself is the event Codex would consume; a later disconnect
+    # phrase must not flip the launcher to a provider outage (AR51-046).
+    assert classify_codex_error(body.decode()) == CODEX_UNAVAILABLE
     session_log = body.decode() + "\nError: stream disconnected before completion\n"
     assert classify_codex_error(session_log) == CODEX_UNAVAILABLE
     assert _sample(metrics.REQUESTS, result="byte_limit") >= 1
@@ -1586,8 +1596,8 @@ def test_sse_429_quota_body_is_not_counted_as_rate_limit(
 
     status, body = _post(monkeypatch, _Transport(), jid="Q" * 32, stream=True)
     assert status == 429
-    assert b"insufficient_quota" in body
     assert b'"error":"upstream_quota"' in body
+    assert b"insufficient_quota" not in body
     assert _sample(metrics.REQUESTS, result="upstream_quota") >= 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="quota") == before_quota + 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="rate_limit") == before_rate
@@ -1734,6 +1744,33 @@ def test_event_name_without_data_is_not_a_terminal_success() -> None:
         "response.completed",
         "",
     )
+    # Empty / field-less error objects are not terminal (AR51-057).
+    assert _frame_terminal(b'event: error\ndata: {"type":"error","error":{}}\n\n') == ("", "")
+    assert _frame_terminal(b'event: error\ndata: {"type":"error"}\n\n') == ("", "")
+    assert _frame_terminal(b"event: error\ndata: {}\n\n") == ("", "")
+
+
+def test_empty_sse_error_does_not_cut_off_completion(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-057: malformed empty error must not end a 2xx stream before completion."""
+    metrics.reset_model_health_for_tests()
+    before_ok = _sample(metrics.REQUESTS, result="ok")
+    before_5xx = _sample(metrics.REQUESTS, result="upstream_5xx")
+    before_status = _sample(metrics.REQUESTS, result="upstream_status")
+    empty_error = b'event: error\ndata: {"type":"error","error":{}}\n\n'
+    payload = _PARTIAL_SSE + empty_error + _terminal_frame("response.completed")
+    status, body = _post(
+        monkeypatch,
+        _Status(200, payload, content_type="text/event-stream"),
+        jid="e" * 32,
+        stream=True,
+    )
+    assert status == 200
+    assert b"response.completed" in body
+    assert b'"error":"upstream_' not in body
+    assert _sample(metrics.REQUESTS, result="ok") == before_ok + 1
+    assert _sample(metrics.REQUESTS, result="upstream_5xx") == before_5xx
+    assert _sample(metrics.REQUESTS, result="upstream_status") == before_status
+    assert _sample(metrics.LAST_UPSTREAM_SUCCESS) > 0
 
 
 def test_unterminated_sse_scan_advances_without_rescan() -> None:

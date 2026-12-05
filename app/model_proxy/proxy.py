@@ -101,7 +101,11 @@ _BYTE_LIMIT_SSE = b'event: error\ndata: {"error":"byte_limit"}\n\n'
 
 
 def _trusted_outcome_sse(label: str) -> bytes:
-    """Stable launcher token appended after a classified provider SSE error (AR51-041)."""
+    """Trusted SSE error frame Codex consumes for a classified provider failure.
+
+    Replaces the original terminal event so classification is not stuck on a
+    trailing marker Codex may never read (AR51-041).
+    """
     if label in {
         "upstream_5xx",
         "upstream_quota",
@@ -296,7 +300,11 @@ def _frame_terminal(frame: bytes) -> tuple[str, str]:
     if event_name and kind and event_name != kind:
         return "", ""
     if kind == "error" or event_name == "error":
-        return "error", classify_structured_error(payload)
+        label = classify_structured_error(payload)
+        # Empty / field-less error objects are not terminal (AR51-057).
+        if not label:
+            return "", ""
+        return "error", label
     if kind not in _SSE_TERMINAL_RANK:
         return "", ""
     response_obj = payload.get("response")
@@ -918,12 +926,12 @@ async def forward_responses(
 
             Structured SSE ``error`` events apply even on non-2xx statuses so a
             429 quota body is not stuck as rate_limit (AR51-054). Completions
-            only count on 2xx streams.
+            only count on 2xx streams. Empty error labels never commit (AR51-057).
             """
             nonlocal result_label
             terminal = seen.terminal
             if terminal == "error":
-                label = seen.error_result or "upstream_status"
+                label = seen.error_result
                 if label in {
                     "upstream_rate_limit",
                     "upstream_quota",
@@ -952,7 +960,8 @@ async def forward_responses(
 
             When ``eof`` is set, flush inspector bare-CR state before committing
             the outcome so cancel mid-send cannot drop a completed attempt
-            (AR51-016 / AR51-027).
+            (AR51-016 / AR51-027). Classified provider errors are replaced with a
+            single trusted SSE frame (AR51-041); never forward unmetered bytes.
             """
             out = bytearray()
             terminal = False
@@ -960,17 +969,27 @@ async def forward_responses(
                 _see(frame)
                 if eof:
                     seen.flush_eof()
+                if _apply_terminal():
+                    terminal = True
+                    marker = _trusted_outcome_sse(result_label)
+                    if marker:
+                        # Swap the provider frame for the trusted token so Codex
+                        # consumes the classification itself (AR51-041 / security).
+                        if store.refund_and_try_consume_out(rec, len(frame), len(marker)):
+                            out.extend(marker)
+                        # else: no room — drop the raw provider error rather than
+                        # leaking untrusted codes without a launcher token.
+                    else:
+                        out.extend(frame)
+                    break
                 out.extend(frame)
+            if eof and not terminal:
+                seen.flush_eof()
                 if _apply_terminal():
                     terminal = True
                     marker = _trusted_outcome_sse(result_label)
                     if marker and store.try_consume_bytes_out(rec, len(marker)):
                         out.extend(marker)
-                    break
-            if eof and not terminal:
-                seen.flush_eof()
-                if _apply_terminal():
-                    terminal = True
             return bytes(out), terminal
 
         def _byte_limit_trailer() -> bytes:
@@ -1050,13 +1069,15 @@ async def forward_responses(
                     return
                 if not chunk:
                     continue
-                # Charge the full job budget for upstream bytes — do not reserve a
-                # trailer that would truncate a response that still fits (AR51-051).
+                # Enforce the job byte budget before buffering. Only metered bytes
+                # enter hold; never forward uncharged upstream payload (security).
+                # Do not reserve trailer space that would truncate a fitting
+                # response (AR51-051).
                 accepted = store.consume_bytes_out(rec, len(chunk))
                 if accepted > 0:
                     hold.extend(chunk[:accepted])
                 emitted, terminal_done = _drain_complete_frames()
-                # Mark before yield so a disconnect mid-send keeps the outcome
+                # Commit before yield so a disconnect mid-send keeps the outcome
                 # without treating an unsent hold inspection as success (security).
                 if terminal_done:
                     terminal_forwarded = True
@@ -1064,6 +1085,7 @@ async def forward_responses(
                     metrics.BYTES.labels(direction="out").inc(len(emitted))
                     yield emitted
                 if terminal_done:
+                    hold.clear()
                     await _close_upstream()
                     return
                 if accepted < len(chunk):
