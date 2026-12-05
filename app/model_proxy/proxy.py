@@ -91,6 +91,14 @@ _SSE_TERMINAL_RANK = {
 # byte budget. Forwarding still follows ``max_bytes_per_job``; overflow stops
 # inspection only and does not truncate the stream early.
 _MAX_SSE_FRAME_BYTES = DEFAULT_MAX_BYTES_PER_JOB
+_UTF8_BOM = b"\xef\xbb\xbf"
+# Emitted when a streaming response hits the job byte budget so Codex logs a
+# stable local token instead of only "stream disconnected" (AR51-046).
+_BYTE_LIMIT_SSE = (
+    b"event: error\n"
+    b'data: {"type":"error","error":{"type":"byte_limit","code":"byte_limit",'
+    b'"message":"job byte budget exhausted"}}\n\n'
+)
 
 # Test hook: number of bytes examined by ``_next_line_break`` (AR51-018).
 _line_break_scan_bytes = 0
@@ -166,6 +174,13 @@ def _sse_field(line: bytes, name: bytes) -> bytes | None:
     return value
 
 
+def _strip_leading_utf8_bom(data: bytes) -> bytes:
+    """Drop one leading UTF-8 BOM for inspection only (AR51-047)."""
+    if data.startswith(_UTF8_BOM):
+        return data[len(_UTF8_BOM) :]
+    return data
+
+
 def _frame_terminal(frame: bytes) -> tuple[str, str]:
     """Return ``(terminal_name, error_result)`` for a finished SSE frame.
 
@@ -174,14 +189,17 @@ def _frame_terminal(frame: bytes) -> tuple[str, str]:
     ``error`` events need a decodeable payload; ``error_result`` carries the
     classified label. ``response.failed`` with a nested ``server_error`` also
     sets ``error_result`` to ``upstream_5xx``. Empty or malformed data is not
-    terminal. Decoder-limit failures are inspection misses, not crashes.
+    terminal. Decoder-limit failures are inspection misses, not crashes. A
+    leading UTF-8 BOM is ignored for field matching only.
     """
     event_name = ""
     data_parts: list[bytes] = []
-    normalized = frame.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    normalized = _strip_leading_utf8_bom(frame.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
     for line in normalized.split(b"\n"):
         if not line or line.startswith(b":"):
             continue
+        # BOM may sit only on the first field line when split across chunks.
+        line = _strip_leading_utf8_bom(line)
         event_value = _sse_field(line, b"event")
         if event_value is not None:
             event_name = event_value.decode("utf-8", "replace")
@@ -236,6 +254,7 @@ class _SseTerminals:
         self._buf = bytearray()
         self._line_start = 0
         self._cursor = 0
+        self._bom_pending = True
         self.terminal = ""
         self.error_result = ""
         self.overflow = False
@@ -243,6 +262,20 @@ class _SseTerminals:
     def _reset_scan(self) -> None:
         self._line_start = 0
         self._cursor = 0
+
+    def _drop_leading_bom(self) -> None:
+        """Ignore one UTF-8 BOM at the start of the inspected stream (AR51-047)."""
+        if not self._bom_pending:
+            return
+        if len(self._buf) < len(_UTF8_BOM):
+            # Incomplete prefix: wait unless it already cannot be a BOM.
+            if self._buf and not _UTF8_BOM.startswith(bytes(self._buf)):
+                self._bom_pending = False
+            return
+        if self._buf.startswith(_UTF8_BOM):
+            del self._buf[: len(_UTF8_BOM)]
+            self._reset_scan()
+        self._bom_pending = False
 
     def _commit_frame(self, frame: bytes) -> None:
         name, error_result = _frame_terminal(frame)
@@ -264,6 +297,9 @@ class _SseTerminals:
         if self.overflow or not piece:
             return
         self._buf.extend(piece)
+        self._drop_leading_bom()
+        if self._bom_pending:
+            return
         while True:
             if self._line_start > self._max_frame_bytes:
                 self.overflow = True
@@ -868,6 +904,8 @@ async def forward_responses(
                 accepted = store.consume_bytes_out(rec, len(chunk))
                 if accepted <= 0:
                     await _close_upstream()
+                    # Stable local token for the launcher/Codex log (AR51-046).
+                    yield _BYTE_LIMIT_SSE
                     result_label = "byte_limit"
                     return
                 piece = chunk[:accepted]
@@ -883,6 +921,7 @@ async def forward_responses(
                 yield piece
                 if accepted < len(chunk):
                     await _close_upstream()
+                    yield _BYTE_LIMIT_SSE
                     result_label = "byte_limit"
                     return
                 if _keep_terminal():

@@ -192,7 +192,6 @@ def test_health_gauges_count_only_connectivity_failures() -> None:
         "upstream_redirect",
         "response_incomplete",
         "response_failed",
-        "upstream_pool_timeout",
     ):
         metrics.note_model_attempt(result, 0.1)
         assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
@@ -203,14 +202,21 @@ def test_health_gauges_count_only_connectivity_failures() -> None:
 
 
 def test_pool_timeouts_do_not_advance_provider_failure_streak() -> None:
-    """AR51-043: local pool saturation is not a provider outage."""
+    """AR51-043/044: local pool saturation is not a provider outage and does not clear one."""
     metrics.reset_model_health_for_tests()
     before_pool = _sample(metrics.MODEL_ATTEMPTS, outcome="pool_timeout")
-    for _ in range(3):
-        metrics.note_model_attempt("upstream_pool_timeout", 0.01)
-    assert _sample(metrics.MODEL_ATTEMPTS, outcome="pool_timeout") == before_pool + 3
-    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
-    assert _sample(metrics.LAST_UPSTREAM_FAILURE) == 0
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 2
+    failure_ts = _sample(metrics.LAST_UPSTREAM_FAILURE)
+    assert failure_ts > 0
+    metrics.note_model_attempt("upstream_pool_timeout", 0.01)
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="pool_timeout") == before_pool + 1
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 2
+    assert _sample(metrics.LAST_UPSTREAM_FAILURE) == failure_ts
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 3
+    assert _sample(metrics.LAST_UPSTREAM_FAILURE) >= failure_ts
 
 
 @pytest.mark.parametrize(
@@ -1506,7 +1512,8 @@ def test_unterminated_sse_stream_hits_byte_limit_not_protocol(
             client.app.state.http = old
     # Inbound request body shares the job byte budget, so outbound stops a few
     # dozen bytes under the configured cap.
-    assert 1_000_000 <= len(body) <= 1_048_576
+    assert 1_000_000 <= len(body) <= 1_048_576 + 200
+    assert b"byte_limit" in body
     assert _sample(metrics.REQUESTS, result="upstream_protocol") == before_protocol
     assert _sample(metrics.REQUESTS, result="byte_limit") == before_limit + 1
     assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
@@ -1707,6 +1714,27 @@ def test_sse_mixed_line_endings_still_terminate() -> None:
     assert crlf_split.terminal == ""
     crlf_split.feed(b"\n")
     assert crlf_split.terminal == "response.completed"
+
+
+def test_sse_leading_utf8_bom_is_ignored_for_inspection() -> None:
+    """AR51-047: one leading UTF-8 BOM must not hide a data-only completion."""
+    from app.model_proxy.proxy import _UTF8_BOM, _frame_terminal
+
+    payload = {
+        "type": "response.completed",
+        "response": {"id": "resp_bom", "status": "completed"},
+    }
+    data = json.dumps(payload, separators=(",", ":")).encode()
+    frame = b"data: " + data + b"\n\n"
+    assert _frame_terminal(_UTF8_BOM + frame)[0] == "response.completed"
+
+    seen = _SseTerminals()
+    seen.feed(_UTF8_BOM[:2])
+    assert seen.terminal == ""
+    seen.feed(_UTF8_BOM[2:] + frame[:8])
+    assert seen.terminal == ""
+    seen.feed(frame[8:])
+    assert seen.terminal == "response.completed"
 
 
 def test_attempt_metrics_labels_exist_after_init() -> None:

@@ -128,6 +128,10 @@ def note_model_attempt(result: str, duration_s: float) -> None:
     if outcome in _FAILURE_OUTCOMES:
         _consecutive += 1
         LAST_UPSTREAM_FAILURE.set(time.time())
+    elif outcome == "pool_timeout":
+        # Local saturation before any provider exchange. Count the attempt, but
+        # do not erase or advance the provider outage streak (AR51-044).
+        pass
     else:
         # Auth, quota, rate limit, other 4xx, and a finished incomplete or failed
         # response prove the provider answered. That ends the outage streak.

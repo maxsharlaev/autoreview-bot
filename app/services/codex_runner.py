@@ -59,6 +59,10 @@ def classify_codex_error(message: str) -> str:
         )
     ):
         return CODEX_AUTH
+    # Local proxy job budget — not a provider outage (AR51-046). Check before
+    # stream-disconnect wording that Codex may also log when the proxy stops.
+    if "byte_limit" in text:
+        return CODEX_UNAVAILABLE
     if any(
         needle in text
         for needle in (
@@ -81,6 +85,7 @@ def classify_codex_error(message: str) -> str:
             # Structured SSE / Responses provider faults forwarded as-is (AR51-041).
             "server_error",
             "internal_error",
+            "api_error",
         )
     ):
         return CODEX_UPSTREAM_UNAVAILABLE

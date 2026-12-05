@@ -97,6 +97,14 @@ def test_classify_codex_upstream_unavailable() -> None:
         == CODEX_UPSTREAM_UNAVAILABLE
     )
     assert classify_codex_error("internal_error from provider") == CODEX_UPSTREAM_UNAVAILABLE
+    assert (
+        classify_codex_error(
+            'data: {"type":"error","error":{"type":"api_error","code":"api_error","message":"temporary"}}'
+        )
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    assert classify_codex_error("stream disconnected before completion\nbyte_limit") == CODEX_UNAVAILABLE
+    assert classify_codex_error('{"error":"byte_limit","kind":"byte_limit"}') == CODEX_UNAVAILABLE
     assert classify_codex_error("insufficient_quota upstream_timeout") == CODEX_QUOTA
 
 
