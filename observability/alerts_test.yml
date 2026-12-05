@@ -128,9 +128,9 @@ tests:
     input_series:
       - series: 'model_proxy_consecutive_upstream_failures{job="open-pr-review-model-proxy"}'
         values: '3x10'
-      # Fresh failure evidence within the 10-minute window (eval_time 1m → age ~1m).
+      # Fresh failure evidence (timestamp must be > 0; eval 1m → age ~30s).
       - series: 'model_proxy_last_upstream_failure_timestamp_seconds{job="open-pr-review-model-proxy"}'
-        values: '0x10'
+        values: '30x10'
     alert_rule_test:
       # for: 0m — pages as soon as the third failure is confirmed.
       - eval_time: 1m

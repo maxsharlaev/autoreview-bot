@@ -160,8 +160,7 @@ def test_classify_status_keeps_auth_quota_and_rate_limit_apart() -> None:
         "response_failed",
     )
     failed_server = (
-        b'{"status":"failed","error":{"type":"server_error","code":"server_error",'
-        b'"message":"provider boom"}}'
+        b'{"status":"failed","error":{"type":"server_error","code":"server_error","message":"provider boom"}}'
     )
     assert classify_upstream_status(200, failed_server) == ("upstream_5xx", "upstream_5xx")
     assert classify_upstream_status(307, b"") == ("upstream_redirect", "client_error")
@@ -1220,10 +1219,7 @@ def test_sse_decoder_limit_error_does_not_record_success(monkeypatch: pytest.Mon
 def test_nonstream_failed_server_error_is_upstream_5xx(monkeypatch: pytest.MonkeyPatch) -> None:
     """AR51-039: non-stream failed + server_error advances the connectivity streak."""
     metrics.reset_model_health_for_tests()
-    body = (
-        b'{"status":"failed","error":{"type":"server_error","code":"server_error",'
-        b'"message":"boom"}}'
-    )
+    body = b'{"status":"failed","error":{"type":"server_error","code":"server_error","message":"boom"}}'
     status, got = _post(monkeypatch, _Status(200, body), jid="f" * 32)
     assert status == 200
     assert got == body
