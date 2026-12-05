@@ -82,12 +82,13 @@ tests:
               description: Prometheus has no model-proxy target or every known target is down. Load this rule only for container deployments that run model-proxy; in_process must omit alerts-model-proxy.yml. This is process liveness, not model health. An HTTP 401 from the provider only shows that the network path works. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
 
   # Sustained outage well beyond any former lookback window still pages.
-  - interval: 1h
+  # Dense 1m samples keep up==0 inside the 5m lookback for the whole for: 2m window.
+  - interval: 1m
     input_series:
       - series: 'up{job="open-pr-review-model-proxy",instance="model-proxy:8081"}'
-        values: '0x30'
+        values: '0x1505'
     alert_rule_test:
-      - eval_time: 25h
+      - eval_time: 25h2m
         alertname: OpenPrReviewModelProxyDown
         exp_alerts:
           - exp_labels:
