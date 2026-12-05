@@ -54,7 +54,8 @@ MODEL_ATTEMPTS = Counter(
 CONSECUTIVE_UPSTREAM_FAILURES = Gauge(
     "model_proxy_consecutive_upstream_failures",
     "Consecutive timeout, transport, 5xx, or broken-stream attempts. "
-    "Resets when a completed attempt is not one of those, and on process restart.",
+    "Local pool_timeout does not count. Resets when a completed attempt is not "
+    "one of those, and on process restart.",
 )
 LAST_UPSTREAM_SUCCESS = Gauge(
     "model_proxy_last_upstream_success_timestamp_seconds",
@@ -65,13 +66,14 @@ LAST_UPSTREAM_FAILURE = Gauge(
     "Unix time of the last connectivity failure attempt. Stays 0 until one is observed.",
 )
 
-# outcome label -> counts toward the connectivity-failure streak
+# outcome label -> counts toward the connectivity-failure streak / provider-outage alerts.
+# pool_timeout is local saturation before any provider exchange (AR51-043).
 _FAILURE_OUTCOMES = frozenset({"timeout", "transport", "upstream_5xx", "stream_failed"})
 _ATTEMPT_OUTCOME = {
     "ok": "ok",
     "upstream_timeout": "timeout",
     "upstream_connect_timeout": "timeout",
-    "upstream_pool_timeout": "timeout",
+    "upstream_pool_timeout": "pool_timeout",
     "upstream_read_timeout": "timeout",
     "upstream_write_timeout": "timeout",
     "idle_timeout": "timeout",

@@ -159,6 +159,11 @@ def test_classify_status_keeps_auth_quota_and_rate_limit_apart() -> None:
         "response_failed",
         "response_failed",
     )
+    failed_server = (
+        b'{"status":"failed","error":{"type":"server_error","code":"server_error",'
+        b'"message":"provider boom"}}'
+    )
+    assert classify_upstream_status(200, failed_server) == ("upstream_5xx", "upstream_5xx")
     assert classify_upstream_status(307, b"") == ("upstream_redirect", "client_error")
     assert classify_upstream_status(302, b"") == ("upstream_redirect", "client_error")
     assert classify_upstream_status(401, b"nope") == ("upstream_auth", "upstream_auth")
@@ -188,6 +193,7 @@ def test_health_gauges_count_only_connectivity_failures() -> None:
         "upstream_redirect",
         "response_incomplete",
         "response_failed",
+        "upstream_pool_timeout",
     ):
         metrics.note_model_attempt(result, 0.1)
         assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
@@ -197,14 +203,25 @@ def test_health_gauges_count_only_connectivity_failures() -> None:
     assert _sample(metrics.LAST_UPSTREAM_SUCCESS) > 0
 
 
+def test_pool_timeouts_do_not_advance_provider_failure_streak() -> None:
+    """AR51-043: local pool saturation is not a provider outage."""
+    metrics.reset_model_health_for_tests()
+    before_pool = _sample(metrics.MODEL_ATTEMPTS, outcome="pool_timeout")
+    for _ in range(3):
+        metrics.note_model_attempt("upstream_pool_timeout", 0.01)
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="pool_timeout") == before_pool + 3
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+    assert _sample(metrics.LAST_UPSTREAM_FAILURE) == 0
+
+
 @pytest.mark.parametrize(
-    ("exc", "error", "kind", "status"),
+    ("exc", "error", "kind", "status", "outcome"),
     [
-        (httpx.ConnectTimeout("connect"), "upstream_connect_timeout", "connect_timeout", 504),
-        (httpx.PoolTimeout("pool"), "upstream_pool_timeout", "pool_timeout", 504),
-        (httpx.ReadTimeout("read"), "upstream_read_timeout", "read_timeout", 504),
-        (httpx.WriteTimeout("write"), "upstream_write_timeout", "write_timeout", 504),
-        (httpx.TimeoutException("overall"), "upstream_timeout", "timeout", 504),
+        (httpx.ConnectTimeout("connect"), "upstream_connect_timeout", "connect_timeout", 504, "timeout"),
+        (httpx.PoolTimeout("pool"), "upstream_pool_timeout", "pool_timeout", 504, "pool_timeout"),
+        (httpx.ReadTimeout("read"), "upstream_read_timeout", "read_timeout", 504, "timeout"),
+        (httpx.WriteTimeout("write"), "upstream_write_timeout", "write_timeout", 504, "timeout"),
+        (httpx.TimeoutException("overall"), "upstream_timeout", "timeout", 504, "timeout"),
     ],
 )
 def test_proxy_timeout_subtype_is_one_attempt(
@@ -214,17 +231,18 @@ def test_proxy_timeout_subtype_is_one_attempt(
     error: str,
     kind: str,
     status: int,
+    outcome: str,
 ) -> None:
     caplog.set_level(logging.INFO)
     before = _sample(metrics.REQUESTS, result=error)
-    attempts = _sample(metrics.MODEL_ATTEMPTS, outcome="timeout")
+    attempts = _sample(metrics.MODEL_ATTEMPTS, outcome=outcome)
     got_status, body = _post(monkeypatch, _Raise(exc), jid=("a" * 31) + error[-1])
     assert got_status == status
     payload = json.loads(body)
     assert payload["error"] == error
     assert payload["kind"] == kind
     assert _sample(metrics.REQUESTS, result=error) == before + 1
-    assert _sample(metrics.MODEL_ATTEMPTS, outcome="timeout") == attempts + 1
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome=outcome) == attempts + 1
     assert "model_proxy outcome" in caplog.text
     assert error in caplog.text
 
@@ -1146,8 +1164,77 @@ def test_sse_server_error_event_counts_as_upstream_5xx(monkeypatch: pytest.Monke
     assert _sample(metrics.LAST_UPSTREAM_FAILURE) > 0
 
 
+def test_sse_response_failed_server_error_counts_as_upstream_5xx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AR51-039: nested server_error on response.failed must not clear the outage streak."""
+    metrics.reset_model_health_for_tests()
+    before_5xx = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx")
+    before_failed = _sample(metrics.MODEL_ATTEMPTS, outcome="response_failed")
+    payload = {
+        "type": "response.failed",
+        "response": {
+            "id": "resp_fail",
+            "status": "failed",
+            "error": {"type": "server_error", "code": "server_error", "message": "boom"},
+        },
+    }
+    frame = b"event: response.failed\ndata: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n"
+    status, body = _post(
+        monkeypatch,
+        _Status(200, _PARTIAL_SSE + frame, content_type="text/event-stream"),
+        jid="Q" * 32,
+        stream=True,
+    )
+    assert status == 200
+    assert b"server_error" in body
+    assert _sample(metrics.REQUESTS, result="upstream_5xx") >= 1
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") == before_5xx + 1
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="response_failed") == before_failed
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 1
+
+
+def test_sse_decoder_limit_error_does_not_record_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-042: json decoder-limit failures are inspection misses, not model success."""
+    metrics.reset_model_health_for_tests()
+    last_success = _sample(metrics.LAST_UPSTREAM_SUCCESS)
+    before_ok = _sample(metrics.REQUESTS, result="ok")
+    before_disconnect = _sample(metrics.REQUESTS, result="stream_disconnect")
+    # Deeply nested JSON trips RecursionError inside json.loads.
+    deep = "[" * 200000 + "]" * 200000
+    frame = b"event: response.completed\ndata: " + deep.encode() + b"\n\n"
+    status, body = _post(
+        monkeypatch,
+        _Status(200, frame, content_type="text/event-stream"),
+        jid="D" * 32,
+        stream=True,
+        PROXY_MAX_BYTES_PER_JOB=str(len(frame) + 1024),
+    )
+    assert status == 200
+    assert body == frame
+    assert _sample(metrics.REQUESTS, result="ok") == before_ok
+    assert _sample(metrics.REQUESTS, result="stream_disconnect") == before_disconnect + 1
+    assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
+
+
+def test_nonstream_failed_server_error_is_upstream_5xx(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-039: non-stream failed + server_error advances the connectivity streak."""
+    metrics.reset_model_health_for_tests()
+    body = (
+        b'{"status":"failed","error":{"type":"server_error","code":"server_error",'
+        b'"message":"boom"}}'
+    )
+    status, got = _post(monkeypatch, _Status(200, body), jid="f" * 32)
+    assert status == 200
+    assert got == body
+    assert _sample(metrics.REQUESTS, result="upstream_5xx") >= 1
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") >= 1
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 1
+    assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == 0
+
+
 def test_large_sse_terminal_within_job_budget_is_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    """AR51-034: a valid terminal above the old 1 MiB inspector limit still succeeds."""
+    """AR51-034: a valid terminal above the default 16 MiB? No — above old 1 MiB, within job budget."""
     metrics.reset_model_health_for_tests()
     before_ok = _sample(metrics.REQUESTS, result="ok")
     pad = "x" * (2 * 1024 * 1024)
@@ -1166,6 +1253,34 @@ def test_large_sse_terminal_within_job_budget_is_success(monkeypatch: pytest.Mon
     )
     assert status == 200
     assert b"resp_big" in body
+    assert _sample(metrics.REQUESTS, result="ok") == before_ok + 1
+    assert _sample(metrics.LAST_UPSTREAM_SUCCESS) > 0
+
+
+def test_sse_terminal_above_default_inspector_cap_uses_job_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AR51-034: raise job budget past 16 MiB and forward a split terminal in that range."""
+    metrics.reset_model_health_for_tests()
+    before_ok = _sample(metrics.REQUESTS, result="ok")
+    pad = "y" * (17 * 1024 * 1024)
+    payload = {
+        "type": "response.completed",
+        "response": {"id": "resp_huge", "status": "completed", "pad": pad},
+    }
+    frame = b"event: response.completed\ndata: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n"
+    assert len(frame) > 16 * 1024 * 1024
+    mid = len(frame) // 2
+    status, body = _post(
+        monkeypatch,
+        _ChunksThenIdleTransport([frame[:mid], frame[mid:]]),
+        jid="R" * 32,
+        stream=True,
+        PROXY_MAX_BYTES_PER_JOB=str(20 * 1024 * 1024),
+        PROXY_STREAM_IDLE_TIMEOUT_SECONDS="0.4",
+    )
+    assert status == 200
+    assert b"resp_huge" in body
     assert _sample(metrics.REQUESTS, result="ok") == before_ok + 1
     assert _sample(metrics.LAST_UPSTREAM_SUCCESS) > 0
 
@@ -1332,19 +1447,27 @@ def test_cancelled_request_is_not_classified(monkeypatch: pytest.MonkeyPatch) ->
 
 
 class _Unterminated(httpx.AsyncByteStream):
+    def __init__(self, chunks: int) -> None:
+        self._chunks = chunks
+
     async def __aiter__(self):
-        # Exceed the unfinished-frame inspector (16 MiB) without a blank line.
+        # No blank line: inspector may overflow, but forwarding continues to the
+        # job byte budget (AR51-034).
         chunk = b"x" * 65536
-        for _ in range(260):
+        for _ in range(self._chunks):
             yield chunk
 
     async def aclose(self) -> None:
         return None
 
 
-def test_unterminated_sse_stream_is_a_protocol_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unterminated_sse_stream_hits_byte_limit_not_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AR51-034: overflow/unterminated does not abort as protocol; job budget stops it."""
     metrics.reset_model_health_for_tests()
-    before = _sample(metrics.REQUESTS, result="upstream_protocol")
+    before_protocol = _sample(metrics.REQUESTS, result="upstream_protocol")
+    before_limit = _sample(metrics.REQUESTS, result="byte_limit")
     last_success = _sample(metrics.LAST_UPSTREAM_SUCCESS)
 
     class _Transport(httpx.AsyncBaseTransport):
@@ -1352,12 +1475,13 @@ def test_unterminated_sse_stream_is_a_protocol_failure(monkeypatch: pytest.Monke
             return httpx.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
-                stream=_Unterminated(),
+                # 2 MiB of unterminated bytes against a 1 MiB job budget.
+                stream=_Unterminated(chunks=32),
             )
 
     with _open_proxy(
         monkeypatch,
-        PROXY_MAX_BYTES_PER_JOB="20000000",
+        PROXY_MAX_BYTES_PER_JOB="1048576",
         PROXY_STREAM_IDLE_TIMEOUT_SECONDS="5",
     ) as client:
         assert isinstance(client, TestClient)
@@ -1378,15 +1502,19 @@ def test_unterminated_sse_stream_is_a_protocol_failure(monkeypatch: pytest.Monke
                 content=b'{"model":"x","stream":true}',
             ) as response:
                 assert response.status_code == 200
-                b"".join(response.iter_bytes())
+                body = b"".join(response.iter_bytes())
         finally:
             import anyio
 
             anyio.run(client.app.state.http.aclose)
             client.app.state.http = old
-    assert _sample(metrics.REQUESTS, result="upstream_protocol") == before + 1
+    # Inbound request body shares the job byte budget, so outbound stops a few
+    # dozen bytes under the configured cap.
+    assert 1_000_000 <= len(body) <= 1_048_576
+    assert _sample(metrics.REQUESTS, result="upstream_protocol") == before_protocol
+    assert _sample(metrics.REQUESTS, result="byte_limit") == before_limit + 1
     assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
-    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 1
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
 
 
 @pytest.mark.asyncio
@@ -1500,6 +1628,7 @@ def test_event_name_without_data_is_not_a_terminal_success() -> None:
 
 def test_unterminated_sse_scan_advances_without_rescan() -> None:
     """Cursor advances to the searched end; small chunks stay linear."""
+    import app.model_proxy.proxy as proxy_mod
     from app.model_proxy.proxy import _MAX_SSE_FRAME_BYTES, _find_sse_frame, _next_line_break
 
     seen = _SseTerminals()
@@ -1525,15 +1654,18 @@ def test_unterminated_sse_scan_advances_without_rescan() -> None:
     assert seen.terminal == ""
     _ = _MAX_SSE_FRAME_BYTES
 
-    # Many short LF-only lines in one chunk: a single forward search per line.
+    # Many short LF-only lines in one chunk: scanned work stays linear (AR51-018).
     busy = _SseTerminals()
     many = b"".join(f"data: {i}\n\n".encode() for i in range(2000))
     before = many.find(b"\n")
     assert before != -1
     assert _next_line_break(many, 0) == before
+    proxy_mod._line_break_scan_bytes = 0
     busy.feed(many)
     assert not busy.overflow
     assert busy.terminal == ""
+    # One forward pass over the chunk (plus a small constant of re-reads at CR/LF).
+    assert proxy_mod._line_break_scan_bytes <= len(many) * 3
 
 
 def test_sse_mixed_line_endings_still_terminate() -> None:

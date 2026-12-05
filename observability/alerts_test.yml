@@ -53,7 +53,7 @@ tests:
               severity: page
             exp_annotations:
               summary: model-proxy is not being scraped
-              description: This deployment expects model-proxy, and Prometheus has no target or every known target is down. An in-process deployment sets open_pr_review_model_proxy_expected to 0 and does not page. This is process liveness, not model health. An HTTP 401 from the provider only shows that the network path works. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
+              description: Prometheus has no model-proxy target or every known target is down, and the last known open_pr_review_model_proxy_expected value was not 0. An in-process deployment sets that gauge to 0 (API and worker) and does not page. This is process liveness, not model health. An HTTP 401 from the provider only shows that the network path works. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
 
   - interval: 1m
     input_series:
@@ -80,7 +80,7 @@ tests:
               job: open-pr-review-model-proxy
             exp_annotations:
               summary: model-proxy is not being scraped
-              description: This deployment expects model-proxy, and Prometheus has no target or every known target is down. An in-process deployment sets open_pr_review_model_proxy_expected to 0 and does not page. This is process liveness, not model health. An HTTP 401 from the provider only shows that the network path works. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
+              description: Prometheus has no model-proxy target or every known target is down, and the last known open_pr_review_model_proxy_expected value was not 0. An in-process deployment sets that gauge to 0 (API and worker) and does not page. This is process liveness, not model health. An HTTP 401 from the provider only shows that the network path works. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
 
   # in_process: model-proxy is not part of the deployment. No scrape series, no page.
   - interval: 1m
@@ -106,22 +106,50 @@ tests:
         alertname: OpenPrReviewModelProxyDown
         exp_alerts: []
 
+  # AR51-040: worker scrape gone (no live expected) but last_over_time still saw 1,
+  # and model-proxy is also down — still page.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="open-pr-review-model-proxy",instance="model-proxy:8081"}'
+        values: '0x10'
+      - series: 'open_pr_review_model_proxy_expected{job="open-pr-review-worker"}'
+        values: '1 1 1 _x7'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: OpenPrReviewModelProxyDown
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: model-proxy is not being scraped
+              description: Prometheus has no model-proxy target or every known target is down, and the last known open_pr_review_model_proxy_expected value was not 0. An in-process deployment sets that gauge to 0 (API and worker) and does not page. This is process liveness, not model health. An HTTP 401 from the provider only shows that the network path works. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
+
   - interval: 1m
     input_series:
       - series: 'model_proxy_consecutive_upstream_failures{job="open-pr-review-model-proxy"}'
         values: '3x10'
-      # Fresh failure evidence within the 10-minute window (eval_time 6m → ~now-1m).
+      # Fresh failure evidence within the 10-minute window (eval_time 1m → age ~1m).
       - series: 'model_proxy_last_upstream_failure_timestamp_seconds{job="open-pr-review-model-proxy"}'
-        values: '300x10'
+        values: '0x10'
     alert_rule_test:
-      - eval_time: 6m
+      # for: 0m — pages as soon as the third failure is confirmed.
+      - eval_time: 1m
         alertname: OpenPrReviewModelProxyConsecutiveFailures
         exp_alerts:
           - exp_labels:
               severity: page
             exp_annotations:
               summary: Model provider connection is failing
-              description: Three or more real model attempts in a row failed on timeout, transport, upstream 5xx, or a broken stream, and at least one such failure was observed in the last 10 minutes. A completed provider response that is not one of those resets the streak, including auth, quota, rate limit, other 4xx, and a finished incomplete or failed response. That reset is not a successful model call. The gauges also reset to 0 when model-proxy restarts. Idle traffic after a recovered streak does not page. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
+              description: Three or more real model attempts in a row failed on timeout, transport, upstream 5xx, or a broken stream, and at least one such failure was observed in the last 10 minutes. A completed provider response that is not one of those resets the streak, including auth, quota, rate limit, other 4xx, and a finished incomplete or failed response. That reset is not a successful model call. Local connection-pool saturation is a separate pool_timeout outcome and does not advance this streak. The gauges also reset to 0 when model-proxy restarts. Idle traffic after the failure evidence ages past 10 minutes does not page. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
+      # Still firing two minutes later while evidence is fresh (within 10m).
+      - eval_time: 3m
+        alertname: OpenPrReviewModelProxyConsecutiveFailures
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: Model provider connection is failing
+              description: Three or more real model attempts in a row failed on timeout, transport, upstream 5xx, or a broken stream, and at least one such failure was observed in the last 10 minutes. A completed provider response that is not one of those resets the streak, including auth, quota, rate limit, other 4xx, and a finished incomplete or failed response. That reset is not a successful model call. Local connection-pool saturation is a separate pool_timeout outcome and does not advance this streak. The gauges also reset to 0 when model-proxy restarts. Idle traffic after the failure evidence ages past 10 minutes does not page. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
 
   - interval: 1m
     input_series:
@@ -154,6 +182,16 @@ tests:
       - series: 'model_proxy_last_upstream_failure_timestamp_seconds{job="open-pr-review-model-proxy"}'
         values: '60x20'
     alert_rule_test:
+      # Firing boundary with fresh-enough evidence (eval 5m, stamp 60 → age 4m).
+      - eval_time: 5m
+        alertname: OpenPrReviewModelProxyConsecutiveFailures
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: Model provider connection is failing
+              description: Three or more real model attempts in a row failed on timeout, transport, upstream 5xx, or a broken stream, and at least one such failure was observed in the last 10 minutes. A completed provider response that is not one of those resets the streak, including auth, quota, rate limit, other 4xx, and a finished incomplete or failed response. That reset is not a successful model call. Local connection-pool saturation is a separate pool_timeout outcome and does not advance this streak. The gauges also reset to 0 when model-proxy restarts. Idle traffic after the failure evidence ages past 10 minutes does not page. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
+      # Expiry: evidence older than 10 minutes.
       - eval_time: 16m
         alertname: OpenPrReviewModelProxyConsecutiveFailures
         exp_alerts: []

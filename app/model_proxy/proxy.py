@@ -14,9 +14,15 @@ from fastapi import Request, Response
 from fastapi.responses import StreamingResponse
 
 from app.model_proxy import metrics
-from app.model_proxy.failures import classify_transport, classify_upstream_status, error_body
+from app.model_proxy.failures import (
+    classify_failed_response,
+    classify_structured_error,
+    classify_transport,
+    classify_upstream_status,
+    error_body,
+)
 from app.model_proxy.providers.base import Provider
-from app.model_proxy.settings import ProxySettings
+from app.model_proxy.settings import DEFAULT_MAX_BYTES_PER_JOB, ProxySettings
 from app.model_proxy.tokens import JobTokenRecord, TokenStore
 from app.model_proxy.upstream_client import UpstreamLease
 
@@ -81,10 +87,13 @@ _SSE_TERMINAL_RANK = {
     "response.incomplete": 1,
     "error": 2,
 }
-# Cap one unfinished SSE frame. Match the default per-job byte budget so a valid
-# terminal event inside that budget is forwarded and classified, not cut as a
-# protocol error. A frame above this is abusive relative to the job limit.
-_MAX_SSE_FRAME_BYTES = 16 * 1024 * 1024
+# Default unfinished-frame inspector cap when a caller does not pass the job
+# byte budget. Forwarding still follows ``max_bytes_per_job``; overflow stops
+# inspection only and does not truncate the stream early.
+_MAX_SSE_FRAME_BYTES = DEFAULT_MAX_BYTES_PER_JOB
+
+# Test hook: number of bytes examined by ``_next_line_break`` (AR51-018).
+_line_break_scan_bytes = 0
 
 
 def _sse_line_end(buf: bytearray | bytes, at: int, *, eof: bool = False) -> int | None:
@@ -104,14 +113,21 @@ def _sse_line_end(buf: bytearray | bytes, at: int, *, eof: bool = False) -> int 
 
 
 def _next_line_break(buf: bytearray | bytes, start: int) -> int:
-    """Index of the next CR or LF at or after ``start``, or ``-1``."""
-    n = buf.find(b"\n", start)
-    r = buf.find(b"\r", start)
-    if n == -1:
-        return r
-    if r == -1:
-        return n
-    return n if n < r else r
+    """Index of the next CR or LF at or after ``start``, or ``-1``.
+
+    Single forward scan so an LF-only chunk does not re-walk the suffix for CR
+    on every line (AR51-018).
+    """
+    global _line_break_scan_bytes
+    n = len(buf)
+    i = max(0, int(start))
+    while i < n:
+        _line_break_scan_bytes += 1
+        b = buf[i]
+        if b == 0x0A or b == 0x0D:
+            return i
+        i += 1
+    return -1
 
 
 def _find_sse_frame(buf: bytearray, *, start: int = 0) -> tuple[int, int] | None:
@@ -150,36 +166,15 @@ def _sse_field(line: bytes, name: bytes) -> bytes | None:
     return value
 
 
-def _classify_sse_error(payload: dict) -> str:
-    """Map a structured SSE error payload to a non-connectivity result label."""
-    err = payload.get("error")
-    if isinstance(err, dict):
-        code = str(err.get("code") or err.get("type") or "").lower()
-        message = str(err.get("message") or "").lower()
-    else:
-        code = str(payload.get("code") or "").lower()
-        message = str(payload.get("message") or "").lower()
-    blob = f"{code} {message}"
-    if "insufficient_quota" in blob or "exceeded your current quota" in blob:
-        return "upstream_quota"
-    if "rate_limit" in blob or code in {"rate_limit_exceeded", "rate_limit_error"}:
-        return "upstream_rate_limit"
-    if any(
-        needle in blob for needle in ("invalid_api_key", "authentication", "unauthorized", "invalid_auth")
-    ) or code in {"invalid_api_key", "unauthorized"}:
-        return "upstream_auth"
-    if "server_error" in blob or code in {"server_error", "internal_error", "api_error"}:
-        return "upstream_5xx"
-    return "upstream_status"
-
-
 def _frame_terminal(frame: bytes) -> tuple[str, str]:
     """Return ``(terminal_name, error_result)`` for a finished SSE frame.
 
     Terminal Responses events need a JSON ``data`` object with matching ``type``,
     a ``response`` object, and a ``status`` consistent with the event. Structured
     ``error`` events need a decodeable payload; ``error_result`` carries the
-    classified non-connectivity label. Empty or malformed data is not terminal.
+    classified label. ``response.failed`` with a nested ``server_error`` also
+    sets ``error_result`` to ``upstream_5xx``. Empty or malformed data is not
+    terminal. Decoder-limit failures are inspection misses, not crashes.
     """
     event_name = ""
     data_parts: list[bytes] = []
@@ -198,7 +193,7 @@ def _frame_terminal(frame: bytes) -> tuple[str, str]:
         return "", ""
     try:
         payload = json.loads(b"\n".join(data_parts))
-    except (json.JSONDecodeError, UnicodeError):
+    except (json.JSONDecodeError, UnicodeError, ValueError, RecursionError):
         return "", ""
     if not isinstance(payload, dict):
         return "", ""
@@ -208,7 +203,7 @@ def _frame_terminal(frame: bytes) -> tuple[str, str]:
     if event_name and kind and event_name != kind:
         return "", ""
     if kind == "error" or event_name == "error":
-        return "error", _classify_sse_error(payload)
+        return "error", classify_structured_error(payload)
     if kind not in _SSE_TERMINAL_RANK:
         return "", ""
     response_obj = payload.get("response")
@@ -217,6 +212,9 @@ def _frame_terminal(frame: bytes) -> tuple[str, str]:
     expected_status = kind.removeprefix("response.")
     if response_obj.get("status") != expected_status:
         return "", ""
+    if kind == "response.failed":
+        label, _outcome = classify_failed_response(payload)
+        return kind, label if label == "upstream_5xx" else ""
     return kind, ""
 
 
@@ -224,15 +222,17 @@ class _SseTerminals:
     """Highest-ranked terminal event whose full SSE frame has arrived.
 
     The unfinished frame lives in one ``bytearray``. An event that passes
-    ``_MAX_SSE_FRAME_BYTES`` without a blank line is discarded and ``overflow``
-    is set, so a provider that never sends a delimiter cannot pin the process.
-    Line parsing is incremental: ``_cursor`` only advances across new bytes,
-    including mixed LF/CRLF endings split between HTTP chunks. Call
-    ``flush_eof`` when the upstream stream ends so a trailing bare CR can close
-    the frame.
+    ``max_frame_bytes`` without a blank line sets ``overflow`` and drops the
+    inspector buffer so a provider that never sends a delimiter cannot pin the
+    process. Forwarding continues within the job byte budget; overflow only
+    disables further classification. Line parsing is incremental: ``_cursor``
+    only advances across new bytes, including mixed LF/CRLF endings split
+    between HTTP chunks. Call ``flush_eof`` when the upstream stream ends so a
+    trailing bare CR can close the frame.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, max_frame_bytes: int = _MAX_SSE_FRAME_BYTES) -> None:
+        self._max_frame_bytes = max(1, int(max_frame_bytes))
         self._buf = bytearray()
         self._line_start = 0
         self._cursor = 0
@@ -248,7 +248,7 @@ class _SseTerminals:
         name, error_result = _frame_terminal(frame)
         if _SSE_TERMINAL_RANK.get(name, 0) > _SSE_TERMINAL_RANK.get(self.terminal, 0):
             self.terminal = name
-            self.error_result = error_result if name == "error" else ""
+            self.error_result = error_result
 
     def _accept_line_end(self, end: int) -> None:
         if self._cursor == self._line_start:
@@ -265,7 +265,7 @@ class _SseTerminals:
             return
         self._buf.extend(piece)
         while True:
-            if self._line_start > _MAX_SSE_FRAME_BYTES:
+            if self._line_start > self._max_frame_bytes:
                 self.overflow = True
                 self._buf.clear()
                 self._reset_scan()
@@ -278,7 +278,7 @@ class _SseTerminals:
                     return  # trailing CR may still become CRLF
                 next_break = _next_line_break(self._buf, self._cursor + 1)
                 if next_break < 0:
-                    if len(self._buf) > _MAX_SSE_FRAME_BYTES:
+                    if len(self._buf) > self._max_frame_bytes:
                         self.overflow = True
                         self._buf.clear()
                         self._reset_scan()
@@ -779,15 +779,19 @@ async def forward_responses(
 
     async def stream_body() -> AsyncIterator[bytes]:
         aiter = response.aiter_bytes()
-        # HTTP 200 only means the stream opened. Model success is decided by SSE
-        # terminal frames (or EOF without one). Do not classify an empty 2xx body
-        # here — that path is for non-streaming Responses JSON.
+        # HTTP 200 only means the stream opened. Success requires a committed
+        # terminal completion frame — never the default for a 2xx stream
+        # (AR51-042). Non-2xx streams take the status classifier immediately.
         if 200 <= response.status_code < 300:
-            result_label = "ok"
+            result_label = "stream_disconnect"
         else:
             result_label, _outcome = classify_upstream_status(response.status_code)
         cancelled = False
-        seen = _SseTerminals()
+        # Inspector cap follows the job byte budget so a valid terminal inside
+        # that budget is classified. Overflow only disables further inspection;
+        # forwarding continues until the job byte budget stops it (AR51-034).
+        seen = _SseTerminals(max_frame_bytes=int(settings.max_bytes_per_job))
+        stream_open = 200 <= response.status_code < 300
 
         def _see(piece: bytes) -> None:
             seen.feed(piece)
@@ -795,20 +799,20 @@ async def forward_responses(
         def _keep_terminal() -> bool:
             """Commit a finished terminal frame. Safe to call again after it is committed."""
             nonlocal result_label
+            if not stream_open:
+                return False
             terminal = seen.terminal
             if terminal == "response.completed":
-                return result_label == "ok"
+                result_label = "ok"
+                return True
             if terminal == "response.incomplete":
-                if result_label == "ok":
-                    result_label = "response_incomplete"
-                return result_label == "response_incomplete"
+                result_label = "response_incomplete"
+                return True
             if terminal == "response.failed":
-                if result_label == "ok":
-                    result_label = "response_failed"
-                return result_label == "response_failed"
+                result_label = seen.error_result or "response_failed"
+                return True
             if terminal == "error":
-                if result_label == "ok":
-                    result_label = seen.error_result or "upstream_status"
+                result_label = seen.error_result or "upstream_status"
                 return result_label in {
                     "upstream_rate_limit",
                     "upstream_quota",
@@ -855,9 +859,9 @@ async def forward_responses(
                     seen.flush_eof()
                     if not store.still_valid(rec):
                         result_label = "expired"
-                    elif not _keep_terminal() and result_label == "ok":
-                        metrics.UPSTREAM_ERRORS.labels(kind="stream_disconnect").inc()
-                        result_label = "stream_disconnect"
+                    elif not _keep_terminal():
+                        if result_label == "stream_disconnect":
+                            metrics.UPSTREAM_ERRORS.labels(kind="stream_disconnect").inc()
                     return
                 if not chunk:
                     continue
@@ -872,16 +876,11 @@ async def forward_responses(
                 # generator is suspended at the yield, and the lines below it
                 # then never run. Forward the accepted bytes even when the
                 # unfinished-frame inspector overflows — the job byte budget is
-                # the real forwarding limit.
+                # the real forwarding limit (AR51-034).
                 if accepted == len(chunk):
                     _keep_terminal()
                 metrics.BYTES.labels(direction="out").inc(accepted)
                 yield piece
-                if seen.overflow:
-                    await _close_upstream()
-                    metrics.UPSTREAM_ERRORS.labels(kind="protocol").inc()
-                    result_label = "upstream_protocol"
-                    return
                 if accepted < len(chunk):
                     await _close_upstream()
                     result_label = "byte_limit"

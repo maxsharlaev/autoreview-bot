@@ -90,6 +90,13 @@ def test_classify_codex_upstream_unavailable() -> None:
     assert classify_codex_error("stream disconnected before completion") == CODEX_UPSTREAM_UNAVAILABLE
     assert classify_codex_error("Error: 504 Gateway Timeout") == CODEX_UPSTREAM_UNAVAILABLE
     assert classify_codex_error("unexpected status 504 Gateway Timeout") == CODEX_UPSTREAM_UNAVAILABLE
+    assert (
+        classify_codex_error(
+            'data: {"type":"error","error":{"type":"server_error","code":"server_error","message":"boom"}}'
+        )
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    assert classify_codex_error("internal_error from provider") == CODEX_UPSTREAM_UNAVAILABLE
     assert classify_codex_error("insufficient_quota upstream_timeout") == CODEX_QUOTA
 
 

@@ -110,23 +110,70 @@ def classify_transport(exc: BaseException) -> tuple[str, str, int, str]:
     return ERROR_TRANSPORT, "unknown_transport", 502, "http_error"
 
 
+def classify_structured_error(payload: dict) -> str:
+    """Map a structured provider error object to a proxy result label.
+
+    Used for standalone SSE ``error`` events and for nested ``error`` fields on
+    failed Responses bodies. ``server_error`` (and close cousins) are connectivity
+    evidence; quota / rate-limit / auth stay non-connectivity.
+    """
+    err = payload.get("error")
+    if isinstance(err, dict):
+        code = str(err.get("code") or err.get("type") or "").lower()
+        message = str(err.get("message") or "").lower()
+    else:
+        code = str(payload.get("code") or "").lower()
+        message = str(payload.get("message") or "").lower()
+    blob = f"{code} {message}"
+    if "insufficient_quota" in blob or "exceeded your current quota" in blob:
+        return "upstream_quota"
+    if "rate_limit" in blob or code in {"rate_limit_exceeded", "rate_limit_error"}:
+        return "upstream_rate_limit"
+    if any(
+        needle in blob for needle in ("invalid_api_key", "authentication", "unauthorized", "invalid_auth")
+    ) or code in {"invalid_api_key", "unauthorized"}:
+        return "upstream_auth"
+    if "server_error" in blob or code in {"server_error", "internal_error", "api_error"}:
+        return "upstream_5xx"
+    return "upstream_status"
+
+
+def classify_failed_response(payload: dict) -> tuple[str, str]:
+    """Classify a Responses body (or SSE response object) with ``status: failed``."""
+    checks: list[dict] = [payload]
+    err = payload.get("error")
+    if isinstance(err, dict):
+        checks.append({"error": err})
+    response_obj = payload.get("response")
+    if isinstance(response_obj, dict):
+        checks.append(response_obj)
+        nested = response_obj.get("error")
+        if isinstance(nested, dict):
+            checks.append({"error": nested})
+    for item in checks:
+        if classify_structured_error(item) == "upstream_5xx":
+            return "upstream_5xx", "upstream_5xx"
+    return "response_failed", "response_failed"
+
+
 def classify_upstream_status(status: int, body: bytes = b"") -> tuple[str, str]:
     """Return ``(result_label, attempt_outcome)`` for a completed upstream HTTP status.
 
     Only a Responses JSON body with ``status: completed`` is ``ok``. Queued /
     in-progress / missing status, malformed JSON, and empty 2xx bodies are not
     successful model calls. ``incomplete`` / ``failed`` match the SSE outcomes
-    and do not advance last-success. 3xx is not followed (the client disables
-    redirects) and is ``client_error``. 401 and 403 are connectivity evidence.
-    Other completed 4xx responses are ``client_error`` so they stay in the
-    attempt denominator without counting as a connectivity failure.
+    and do not advance last-success. A ``failed`` body whose nested error is a
+    provider ``server_error`` is ``upstream_5xx``. 3xx is not followed (the client
+    disables redirects) and is ``client_error``. 401 and 403 are connectivity
+    evidence. Other completed 4xx responses are ``client_error`` so they stay in
+    the attempt denominator without counting as a connectivity failure.
     """
     if 200 <= status < 300:
         if not body:
             return "upstream_status", "client_error"
         try:
             payload = json.loads(body)
-        except (json.JSONDecodeError, UnicodeError):
+        except (json.JSONDecodeError, UnicodeError, ValueError, RecursionError):
             return "upstream_status", "client_error"
         if not isinstance(payload, dict):
             return "upstream_status", "client_error"
@@ -136,7 +183,7 @@ def classify_upstream_status(status: int, body: bytes = b"") -> tuple[str, str]:
         if model_status == "incomplete":
             return "response_incomplete", "incomplete"
         if model_status == "failed":
-            return "response_failed", "response_failed"
+            return classify_failed_response(payload)
         return "upstream_status", "client_error"
     if 300 <= status < 400:
         return "upstream_redirect", "client_error"

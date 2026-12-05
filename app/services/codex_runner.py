@@ -78,6 +78,9 @@ def classify_codex_error(message: str) -> str:
             "stream disconnected before completion",
             "504 gateway timeout",
             "gateway timeout",
+            # Structured SSE / Responses provider faults forwarded as-is (AR51-041).
+            "server_error",
+            "internal_error",
         )
     ):
         return CODEX_UPSTREAM_UNAVAILABLE

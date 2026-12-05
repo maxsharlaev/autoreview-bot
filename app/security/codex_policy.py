@@ -1,7 +1,9 @@
 """Codex CODEX_HOME policy: shell env isolation + execpolicy denylist.
 
-The review image pins Codex 0.172.0. These knobs were confirmed on 0.164.0
-(and 0.165.x) and are still what a run writes:
+The review image pins Codex 0.172.0. Policy knobs were first confirmed on 0.164.0
+(and 0.165.x) and are still what a run writes. Production cutover through the
+isolated proxy still needs the operator smoke in docs/DEPLOY.md
+(``OPR_REAL_MODEL_E2E=1`` with default ``gpt-6.2-sol``):
 - ``shell_environment_policy`` in ``config.toml`` / ``-c`` (applies to agent-spawned
   commands, not Codex's own API client).
 - ``prefix_rule`` files under ``$CODEX_HOME/rules/`` (mainly gate commands that
