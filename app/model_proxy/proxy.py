@@ -931,12 +931,14 @@ async def forward_responses(
             nonlocal result_label
             terminal = seen.terminal
             if terminal == "error":
+                # Only supported string-classified labels end the stream.
+                # Generic upstream_status / empty labels stay non-terminal so a
+                # later completion can still arrive (AR51-057 / security).
                 label = seen.error_result
                 if label in {
                     "upstream_rate_limit",
                     "upstream_quota",
                     "upstream_auth",
-                    "upstream_status",
                     "upstream_5xx",
                 }:
                     result_label = label
@@ -1085,7 +1087,11 @@ async def forward_responses(
                     metrics.BYTES.labels(direction="out").inc(len(emitted))
                     yield emitted
                 if terminal_done:
-                    hold.clear()
+                    # Drop and refund any bytes buffered after the terminal so
+                    # undelivered payload cannot linger charged (security).
+                    dropped = hold.clear()
+                    if dropped:
+                        store.refund_bytes_out(rec, dropped)
                     await _close_upstream()
                     return
                 if accepted < len(chunk):

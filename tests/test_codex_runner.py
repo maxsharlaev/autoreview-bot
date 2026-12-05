@@ -138,6 +138,20 @@ def test_classify_codex_upstream_unavailable() -> None:
         )
         == CODEX_UNAVAILABLE
     )
+    # Trusted tokens embedded in reviewed source must not become an outage (security).
+    assert (
+        classify_codex_error(
+            'const fixture = {"error":"upstream_5xx","kind":"upstream_5xx"};\n'
+            "Error: failed to write review result"
+        )
+        == CODEX_UNAVAILABLE
+    )
+    assert (
+        classify_codex_error(
+            'error_handler = "upstream_5xx"\nError: failed to write review result'
+        )
+        == CODEX_UNAVAILABLE
+    )
     # Bare provider codes on an Error line are not enough; trust the proxy token (AR51-041).
     assert classify_codex_error("Error: api_error: temporary failure") == CODEX_UNAVAILABLE
     assert classify_codex_error('data: {"error":"upstream_5xx","kind":"upstream_5xx"}') == CODEX_UPSTREAM_UNAVAILABLE

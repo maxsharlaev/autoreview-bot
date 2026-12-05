@@ -33,11 +33,69 @@ class CodexRunnerError(RuntimeError):
         self.code = code
 
 
-def _picked_diagnostic_lines(message: str) -> str:
-    """Error / SSE / proxy lines from a session log (AR51-053).
+_TRUSTED_UPSTREAM_JSON = (
+    '"error":"upstream_connect_timeout"',
+    '"error":"upstream_pool_timeout"',
+    '"error":"upstream_read_timeout"',
+    '"error":"upstream_write_timeout"',
+    '"error":"upstream_timeout"',
+    '"error":"upstream_dns"',
+    '"error":"upstream_tls"',
+    '"error":"upstream_connect"',
+    '"error":"upstream_reset"',
+    '"error":"upstream_protocol"',
+    '"error":"upstream_error"',
+    '"error":"upstream_5xx"',
+    '"error":"upstream_rate_limit"',
+    '"kind":"upstream_connect_timeout"',
+    '"kind":"upstream_pool_timeout"',
+    '"kind":"upstream_read_timeout"',
+    '"kind":"upstream_write_timeout"',
+    '"kind":"upstream_timeout"',
+    '"kind":"upstream_dns"',
+    '"kind":"upstream_tls"',
+    '"kind":"upstream_connect"',
+    '"kind":"upstream_reset"',
+    '"kind":"upstream_protocol"',
+    '"kind":"upstream_error"',
+    '"kind":"upstream_5xx"',
+    '"kind":"upstream_rate_limit"',
+)
 
-    ``data:`` lines are kept only when they carry a trusted proxy token — raw
-    provider fixtures in tool output must not enter this set.
+_EXACT_UPSTREAM_TOKENS = frozenset(
+    {
+        "upstream_connect_timeout",
+        "upstream_pool_timeout",
+        "upstream_read_timeout",
+        "upstream_write_timeout",
+        "upstream_timeout",
+        "upstream_dns",
+        "upstream_tls",
+        "upstream_connect",
+        "upstream_reset",
+        "upstream_protocol",
+        "upstream_error",
+        "upstream_5xx",
+        "idle_timeout",
+        "stream_disconnect",
+    }
+)
+
+
+def _has_trusted_proxy_token(low: str) -> bool:
+    return (
+        '"error":"upstream_' in low
+        or '"error":"byte_limit"' in low
+        or '"kind":"upstream_' in low
+        or '"kind":"byte_limit"' in low
+    )
+
+
+def _picked_diagnostic_lines(message: str) -> str:
+    """Error / SSE / proxy lines from a session log (AR51-053 / security).
+
+    Only Codex diagnostic lines and trusted proxy tokens — never arbitrary
+    source lines that merely contain ``error`` or a JSON fixture substring.
     """
     picked: list[str] = []
     for ln in message.splitlines():
@@ -46,32 +104,61 @@ def _picked_diagnostic_lines(message: str) -> str:
         low = ln.lower()
         stripped = low.lstrip()
         if stripped.startswith("data:"):
-            if '"error":"upstream_' in low or '"error":"byte_limit"' in low or '"kind":"upstream_' in low:
+            if _has_trusted_proxy_token(low):
                 picked.append(ln)
             continue
-        if (
-            stripped.startswith("error")
-            or " error:" in low
-            or stripped.startswith("warning:")
-            or stripped.startswith("event:")
-            or '"error":"upstream_' in low
-            or '"error":"byte_limit"' in low
-            or '"kind":"upstream_' in low
-            or "stream disconnect" in low
-        ):
+        if stripped.startswith("event: error"):
+            picked.append(ln)
+            continue
+        # ``error:`` / ``warning:`` only — not ``error_handler`` source lines.
+        if stripped.startswith("error:") or stripped.startswith("warning:"):
+            picked.append(ln)
+            continue
+        if " error:" in low:
+            picked.append(ln)
+            continue
+        # Whole-line non-stream JSON body from the proxy.
+        if stripped.startswith("{") and _has_trusted_proxy_token(low):
+            picked.append(ln)
+            continue
+        if "stream disconnect" in low:
             picked.append(ln)
     return "\n".join(picked[-40:])
 
 
-def classify_codex_error(message: str) -> str:
-    # Prefer true diagnostics; otherwise only the terminating tail — never the
-    # whole 16KiB dump where reviewed JSON fixtures can live (AR51-053).
-    picked = _picked_diagnostic_lines(message)
+def _tail_diagnostic_text(message: str) -> str:
+    """Last Error/warning/disconnect lines only — not reviewed source dumps."""
     lines = [ln for ln in message.splitlines() if ln.strip()]
-    tail = "\n".join(lines[-20:])
-    text = (picked or tail or message).lower()
+    picked: list[str] = []
+    for ln in reversed(lines[-40:]):
+        low = ln.lower().lstrip()
+        if (
+            low.startswith("error:")
+            or low.startswith("warning:")
+            or " error:" in ln.lower()
+            or "stream disconnect" in low
+            or "gateway timeout" in low
+            or low in _EXACT_UPSTREAM_TOKENS
+        ):
+            picked.append(ln)
+            if len(picked) >= 12:
+                break
+    if picked:
+        return "\n".join(reversed(picked)).lower()
+    # Single-line proxy tokens / phrases with no Error: prefix.
+    if lines:
+        return lines[-1].strip().lower()
+    return ""
+
+
+def classify_codex_error(message: str) -> str:
+    # Trusted JSON tokens only from picked diagnostic lines. Phrases use picked
+    # or a narrow diagnostic tail — never the raw 16KiB dump (AR51-053 / security).
+    picked = _picked_diagnostic_lines(message)
+    picked_low = picked.lower()
+    phrases = picked_low or _tail_diagnostic_text(message)
     if any(
-        needle in text
+        needle in phrases
         for needle in (
             "no credits remaining",
             "insufficient_quota",
@@ -84,7 +171,7 @@ def classify_codex_error(message: str) -> str:
     ):
         return CODEX_QUOTA
     if any(
-        needle in text
+        needle in phrases
         for needle in (
             "missing bearer",
             "incorrect api key",
@@ -96,65 +183,20 @@ def classify_codex_error(message: str) -> str:
         )
     ):
         return CODEX_AUTH
-    # Trusted proxy JSON tokens and gateway phrases only — never bare
-    # api_error / server_error / internal_error from fixtures (AR51-053 / security).
-    if any(
-        needle in text
-        for needle in (
-            '"error":"upstream_connect_timeout"',
-            '"error":"upstream_pool_timeout"',
-            '"error":"upstream_read_timeout"',
-            '"error":"upstream_write_timeout"',
-            '"error":"upstream_timeout"',
-            '"error":"upstream_dns"',
-            '"error":"upstream_tls"',
-            '"error":"upstream_connect"',
-            '"error":"upstream_reset"',
-            '"error":"upstream_protocol"',
-            '"error":"upstream_error"',
-            '"error":"upstream_5xx"',
-            '"error":"upstream_rate_limit"',
-            '"kind":"upstream_connect_timeout"',
-            '"kind":"upstream_pool_timeout"',
-            '"kind":"upstream_read_timeout"',
-            '"kind":"upstream_write_timeout"',
-            '"kind":"upstream_timeout"',
-            '"kind":"upstream_dns"',
-            '"kind":"upstream_tls"',
-            '"kind":"upstream_connect"',
-            '"kind":"upstream_reset"',
-            '"kind":"upstream_protocol"',
-            '"kind":"upstream_error"',
-            '"kind":"upstream_5xx"',
-            '"kind":"upstream_rate_limit"',
-            "504 gateway timeout",
-            "gateway timeout",
-        )
-    ):
+    # Trusted proxy JSON tokens — picked lines only (P1 / security).
+    if picked_low and any(needle in picked_low for needle in _TRUSTED_UPSTREAM_JSON):
         return CODEX_UPSTREAM_UNAVAILABLE
-    # Exact proxy result tokens on their own diagnostic line (non-stream JSON).
-    for ln in (picked or tail).splitlines():
+    if any(needle in phrases for needle in ("504 gateway timeout", "gateway timeout")):
+        return CODEX_UPSTREAM_UNAVAILABLE
+    # Exact proxy result tokens on their own line (non-stream JSON / labels).
+    scan_lines = picked.splitlines() if picked else [ln for ln in message.splitlines() if ln.strip()][-20:]
+    for ln in scan_lines:
         token = ln.strip().lower().removeprefix("error:").strip().strip('"')
-        if token in {
-            "upstream_connect_timeout",
-            "upstream_pool_timeout",
-            "upstream_read_timeout",
-            "upstream_write_timeout",
-            "upstream_timeout",
-            "upstream_dns",
-            "upstream_tls",
-            "upstream_connect",
-            "upstream_reset",
-            "upstream_protocol",
-            "upstream_error",
-            "upstream_5xx",
-            "idle_timeout",
-            "stream_disconnect",
-        }:
+        if token in _EXACT_UPSTREAM_TOKENS:
             return CODEX_UPSTREAM_UNAVAILABLE
     # Trusted local job-budget signal from the proxy trailer only (AR51-046/049).
     if any(
-        needle in text
+        needle in picked_low
         for needle in (
             '"error":"byte_limit"',
             '"code":"byte_limit"',
@@ -163,8 +205,19 @@ def classify_codex_error(message: str) -> str:
         )
     ):
         return CODEX_UNAVAILABLE
+    if not picked_low:
+        last = _tail_diagnostic_text(message)
+        if any(
+            needle in last
+            for needle in (
+                '"error":"byte_limit"',
+                '"code":"byte_limit"',
+                '"type":"byte_limit"',
+            )
+        ):
+            return CODEX_UNAVAILABLE
     if any(
-        needle in text
+        needle in phrases
         for needle in (
             "stream_disconnect",
             "stream disconnected before completion",
@@ -173,7 +226,7 @@ def classify_codex_error(message: str) -> str:
         return CODEX_UPSTREAM_UNAVAILABLE
     # upload_idle_timeout contains "idle_timeout" but is the launcher upload
     # deadline. A later stream disconnect or gateway timeout is matched above.
-    if "idle_timeout" in text and "upload_idle" not in text:
+    if "idle_timeout" in phrases and "upload_idle" not in phrases:
         return CODEX_UPSTREAM_UNAVAILABLE
     return CODEX_UNAVAILABLE
 

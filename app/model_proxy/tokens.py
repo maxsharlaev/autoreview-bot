@@ -252,6 +252,7 @@ class TokenStore:
         """Atomically refund then take ``want_n`` outbound bytes (AR51-051 / security).
 
         Returns True only when the full ``want_n`` was charged after the refund.
+        On failure the outbound counter is left unchanged (refund is rolled back).
         """
         give = max(0, int(refund_n))
         want = max(0, int(want_n))
@@ -259,13 +260,15 @@ class TokenStore:
             live = self._by_hash.get(rec.token_hash)
             if live is None:
                 return False
+            before = int(live.bytes_out)
             if give:
-                live.bytes_out = max(0, int(live.bytes_out) - min(give, max(0, int(live.bytes_out))))
+                live.bytes_out = max(0, before - min(give, max(0, before)))
             if want == 0:
                 return True
             used = live.bytes_in + live.bytes_out
             remaining = max(0, int(self._settings.max_bytes_per_job) - used)
             if want > remaining:
+                live.bytes_out = before
                 return False
             live.bytes_out += want
             return True

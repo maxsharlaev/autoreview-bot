@@ -110,6 +110,13 @@ def classify_transport(exc: BaseException) -> tuple[str, str, int, str]:
     return ERROR_TRANSPORT, "unknown_transport", 502, "http_error"
 
 
+def _nonblank_str(value: object) -> str:
+    """Return a stripped lowercased string, or ``""`` for non-strings / blanks."""
+    if isinstance(value, str):
+        return value.strip().lower()
+    return ""
+
+
 def classify_structured_error(payload: dict) -> str:
     """Map a structured provider error object to a proxy result label.
 
@@ -117,8 +124,8 @@ def classify_structured_error(payload: dict) -> str:
     failed Responses bodies. ``server_error`` (and close cousins) are connectivity
     evidence; quota / rate-limit / auth stay non-connectivity.
 
-    Empty / field-less error objects return ``""`` so a 2xx stream is not ended
-    on a malformed frame (AR51-057).
+    Empty / field-less / non-string error fields return ``""`` so a 2xx stream is
+    not ended on a malformed frame (AR51-057).
     """
     err = payload.get("error")
     if isinstance(err, str) and err.strip():
@@ -134,11 +141,13 @@ def classify_structured_error(payload: dict) -> str:
             return token
         code, message = token, ""
     elif isinstance(err, dict):
-        code = str(err.get("code") or err.get("type") or "").lower()
-        message = str(err.get("message") or "").lower()
+        # Only real strings count — str(dict)/str(list)/str(int) must not invent
+        # a terminal label (AR51-057).
+        code = _nonblank_str(err.get("code")) or _nonblank_str(err.get("type"))
+        message = _nonblank_str(err.get("message"))
     else:
-        code = str(payload.get("code") or "").lower()
-        message = str(payload.get("message") or "").lower()
+        code = _nonblank_str(payload.get("code"))
+        message = _nonblank_str(payload.get("message"))
     if not code and not message:
         return ""
     blob = f"{code} {message}"

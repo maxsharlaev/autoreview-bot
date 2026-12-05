@@ -399,6 +399,43 @@ def test_consume_bytes_out_atomic_unit() -> None:
     store.end_request(rec)
 
 
+def test_refund_and_try_consume_out_is_atomic() -> None:
+    """Failed charge must roll back the refund so undelivered bytes stay metered."""
+    from app.model_proxy.settings import ProxySettings
+    from app.model_proxy.tokens import TokenStore
+
+    settings = ProxySettings(
+        issuer_token="x" * 32,
+        default_upstream_key="sk",
+        owner_upstream_keys={},
+        legacy_owner_upstream_keys={},
+        upstream_host="api.openai.com",
+        upstream_scheme="https",
+        provider="openai",
+        max_review_timeout_seconds=600,
+        token_grace_seconds=0,
+        token_first_use_ttl_seconds=120,
+        max_body_bytes=1000,
+        max_requests_per_job=100,
+        max_bytes_per_job=100,
+        max_concurrent_per_job=10,
+        stream_idle_timeout_seconds=5.0,
+        upstream_timeout_seconds=5.0,
+    )
+    store = TokenStore(settings)
+    issued = store.issue(job_id="y" * 32, timeout_seconds=60)
+    rec = store.resolve(issued.token)
+    assert rec is not None
+    assert store.begin_request(rec, body_len=0) is None
+    assert store.consume_bytes_out(rec, 90) == 90
+    # Refunding 5 leaves 85 used; asking for 20 still exceeds the 100 cap.
+    assert store.refund_and_try_consume_out(rec, 5, 20) is False
+    assert store.bytes_used(rec) == 90
+    assert store.refund_and_try_consume_out(rec, 5, 10) is True
+    assert store.bytes_used(rec) == 95
+    store.end_request(rec)
+
+
 # ---------------------------------------------------------------------------
 # ARB32-003
 # ---------------------------------------------------------------------------

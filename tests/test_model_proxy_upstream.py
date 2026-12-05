@@ -1176,8 +1176,11 @@ def test_sse_server_error_event_counts_as_upstream_5xx(monkeypatch: pytest.Monke
     assert status == 200
     assert b'"error":"upstream_5xx"' in body
     assert b"server_error" not in body
-    # Launcher path: the event Codex consumes carries the trusted token (AR51-041).
-    assert classify_codex_error(body.decode()) == CODEX_UPSTREAM_UNAVAILABLE
+    # Classify the trusted frame Codex would consume — not the whole stream body
+    # which can include earlier deltas / fixtures (AR51-041 / security).
+    trusted = 'event: error\ndata: {"error":"upstream_5xx"}\n\n'
+    assert trusted.encode() in body
+    assert classify_codex_error(trusted) == CODEX_UPSTREAM_UNAVAILABLE
     assert _sample(metrics.REQUESTS, result="upstream_5xx") >= 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") == before_5xx + 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="client_error") == before_client
@@ -1539,7 +1542,7 @@ def test_byte_limit_mid_json_line_still_emits_dispatchable_error(
 ) -> None:
     """AR51-046/051: mid-frame cuts drop the partial event and emit a standalone trailer."""
     from app.services.codex_runner import classify_codex_error
-    from app.services.constants import CODEX_UNAVAILABLE
+    from app.services.constants import CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE
 
     metrics.reset_model_health_for_tests()
     # One oversized data line so the job budget cuts mid-JSON.
@@ -1567,9 +1570,14 @@ def test_byte_limit_mid_json_line_still_emits_dispatchable_error(
     assert b'"error":"byte_limit"' in body
     # The trailer itself is the event Codex would consume; a later disconnect
     # phrase must not flip the launcher to a provider outage (AR51-046).
-    assert classify_codex_error(body.decode()) == CODEX_UNAVAILABLE
-    session_log = body.decode() + "\nError: stream disconnected before completion\n"
+    trusted = body.decode()
+    assert '"error":"byte_limit"' in trusted
+    assert classify_codex_error(trusted) == CODEX_UNAVAILABLE
+    session_log = trusted + "\nError: stream disconnected before completion\n"
     assert classify_codex_error(session_log) == CODEX_UNAVAILABLE
+    # When only a disconnect remains (trailer missing from the client log), the
+    # launcher still has the proxy metric path as byte_limit on this attempt.
+    assert classify_codex_error("Error: stream disconnected before completion\n") == CODEX_UPSTREAM_UNAVAILABLE
     assert _sample(metrics.REQUESTS, result="byte_limit") >= 1
 
 
@@ -1744,10 +1752,16 @@ def test_event_name_without_data_is_not_a_terminal_success() -> None:
         "response.completed",
         "",
     )
-    # Empty / field-less error objects are not terminal (AR51-057).
+    # Empty / field-less / non-string error fields are not terminal (AR51-057).
     assert _frame_terminal(b'event: error\ndata: {"type":"error","error":{}}\n\n') == ("", "")
     assert _frame_terminal(b'event: error\ndata: {"type":"error"}\n\n') == ("", "")
     assert _frame_terminal(b"event: error\ndata: {}\n\n") == ("", "")
+    assert _frame_terminal(b'event: error\ndata: {"type":"error","error":{"message":{"nested":1}}}\n\n') == (
+        "",
+        "",
+    )
+    assert _frame_terminal(b'event: error\ndata: {"type":"error","error":{"code":["x"]}}\n\n') == ("", "")
+    assert _frame_terminal(b'event: error\ndata: {"type":"error","error":{"message":"   "}}\n\n') == ("", "")
 
 
 def test_empty_sse_error_does_not_cut_off_completion(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1770,6 +1784,35 @@ def test_empty_sse_error_does_not_cut_off_completion(monkeypatch: pytest.MonkeyP
     assert _sample(metrics.REQUESTS, result="ok") == before_ok + 1
     assert _sample(metrics.REQUESTS, result="upstream_5xx") == before_5xx
     assert _sample(metrics.REQUESTS, result="upstream_status") == before_status
+    assert _sample(metrics.LAST_UPSTREAM_SUCCESS) > 0
+
+
+@pytest.mark.parametrize(
+    "bad_error",
+    [
+        b'event: error\ndata: {"type":"error","error":{"message":{"nested":true}}}\n\n',
+        b'event: error\ndata: {"type":"error","error":{"code":1,"message":2}}\n\n',
+        b'event: error\ndata: {"type":"error","error":{"type":["server_error"]}}\n\n',
+        b'event: error\ndata: {"type":"error","error":{"message":"  \\t"}}\n\n',
+    ],
+)
+def test_nonstring_sse_error_fields_do_not_cut_off_completion(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_error: bytes,
+) -> None:
+    """AR51-057: non-string / blank error fields must not end a 2xx stream."""
+    metrics.reset_model_health_for_tests()
+    before_ok = _sample(metrics.REQUESTS, result="ok")
+    payload = _PARTIAL_SSE + bad_error + _terminal_frame("response.completed")
+    status, body = _post(
+        monkeypatch,
+        _Status(200, payload, content_type="text/event-stream"),
+        jid="n" * 32,
+        stream=True,
+    )
+    assert status == 200
+    assert b"response.completed" in body
+    assert _sample(metrics.REQUESTS, result="ok") == before_ok + 1
     assert _sample(metrics.LAST_UPSTREAM_SUCCESS) > 0
 
 
