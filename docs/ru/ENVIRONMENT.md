@@ -24,7 +24,7 @@
 | `METRICS_PORT` | `9100` | worker | Порт Prometheus `/metrics` worker'а. |
 | `LOG_LEVEL` | `INFO` | api, worker | Уровень логирования Python. |
 | `LOG_FORMAT` | `text` | api, worker | `text` или `json`. |
-| `OPEN_PR_REVIEW_SERVICE` | `unknown` | api, worker | Поле `service` в логах. Compose задаёт `api` / `worker`. |
+| `OPEN_PR_REVIEW_SERVICE` | `unknown` | api, worker, model-proxy | Поле `service` в логах. Compose задаёт `api` / `worker` / `model-proxy`; model-proxy также сам ставит `model-proxy`, если переменная не задана. |
 | `OPEN_PR_REVIEW_DATA_DIR` | не задана | api, worker | Дополнительный каталог, где в первую очередь ищутся встроенные файлы данных (`prompts/`, `schemas/`). Поиск по умолчанию: `/app`, рабочий каталог, исходники. Нужна только для нестандартных установок. |
 | `RUN_MIGRATIONS` | `false` | — | **Сейчас не используется кодом.** Миграции выполняет сервис Compose `migrate` (`alembic upgrade head`) или вы вручную. |
 | `MIGRATION_007_DOWNGRADE_DROP_DUPLICATES` | не задана | migrate | `1`/`true`/`yes` разрешает downgrade `007_findings_owner_id` удалять дубликаты замечаний. См. [UPGRADE.md](UPGRADE.md). |
@@ -150,6 +150,8 @@ Proxy отправляет upstream `Accept-Encoding: identity` и снимае�
 | `PROXY_MAX_CONCURRENT_PER_JOB` | `2` | model-proxy | Макс. одновременных proxied-запросов на job (слот резервируется до чтения тела клиента; освобождается при сбое/таймауте/413 загрузки). |
 | `PROXY_STREAM_IDLE_TIMEOUT_SECONDS` | `300` | model-proxy | Wall-clock idle между чанками и для загрузки клиента (`request.stream`), и для ответа upstream (`asyncio.timeout` на ожидание следующего чанка; float-timeout HTTPX — только мягкий per-phase backstop). |
 | `PROXY_UPSTREAM_TIMEOUT_SECONDS` | `660` | model-proxy | Wall-clock общий дедлайн на чтение тела запроса клиента и на весь upstream request+response (не только inactivity HTTPX); также останавливается по expiry job-токена и закрывает upstream-ответ. |
+| `OPEN_PR_REVIEW_BUILD` | не задана (`unknown` в логах) | model-proxy | Предпочтительный id сборки для строки `model_proxy starting … build=` и ops-диагностики. Compose по умолчанию подставляет `unknown`, если не задано; задайте тег образа или deploy SHA, чтобы опознать работающий контейнер. |
+| `GIT_COMMIT` | не задана | model-proxy | Fallback id сборки, если `OPEN_PR_REVIEW_BUILD` пуст. Часто инжектит CI; если обе не заданы, в строке старта будет `unknown`. |
 
 
 Файл секретов только для proxy: скопируйте [`model-proxy.env.example`](../../model-proxy.env.example) в `model-proxy.env` (в gitignore), ограничьте права (`chmod 600` / Windows ACL) и положите туда `OPENAI_API_KEY`, `PROXY_OWNER_KEY_ENVS` и env, на которые ссылается map. Compose подключает его через `env_file` **только** у model-proxy (не worker/launcher).
