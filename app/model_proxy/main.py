@@ -11,6 +11,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.logging_setup import configure_logging
 from app.model_proxy import metrics
 from app.model_proxy.auth import require_issuer_auth, resolve_job_bearer
 from app.model_proxy.providers import build_provider
@@ -36,6 +37,12 @@ class IssueTokenResponse(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Uvicorn only configures its own loggers; application INFO (banner + outcomes)
+    # must be wired before the first startup line or Compose logs stay silent.
+    configure_logging(os.environ.get("LOG_LEVEL", "INFO"), os.environ.get("LOG_FORMAT"))
+    if not os.environ.get("OPEN_PR_REVIEW_SERVICE"):
+        os.environ["OPEN_PR_REVIEW_SERVICE"] = "model-proxy"
+    metrics.init_attempt_metrics()
     settings = validate_settings()
     store = TokenStore(settings)
     provider = build_provider(settings)

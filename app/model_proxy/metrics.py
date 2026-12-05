@@ -87,7 +87,18 @@ _ATTEMPT_OUTCOME = {
     "response_incomplete": "incomplete",
     "response_failed": "response_failed",
 }
+_ATTEMPT_OUTCOMES = frozenset(_ATTEMPT_OUTCOME.values())
 _consecutive = 0
+
+
+def init_attempt_metrics() -> None:
+    """Create every bounded outcome series at process start.
+
+    Prometheus ``increase()`` needs a zero baseline on the first scrape. Without
+    this, the first burst after a fresh process is invisible to the ratio alert.
+    """
+    for outcome in sorted(_ATTEMPT_OUTCOMES):
+        MODEL_ATTEMPTS.labels(outcome=outcome)
 
 
 def reset_model_health_for_tests() -> None:
@@ -95,6 +106,7 @@ def reset_model_health_for_tests() -> None:
     _consecutive = 0
     CONSECUTIVE_UPSTREAM_FAILURES.set(0)
     LAST_UPSTREAM_SUCCESS.set(0)
+    init_attempt_metrics()
 
 
 def note_model_attempt(result: str, duration_s: float) -> None:

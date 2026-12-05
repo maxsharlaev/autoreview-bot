@@ -246,7 +246,7 @@ Happy-path check that a review through the **container** backend + **model-proxy
 - Docker Engine available to the host (same as local `stack up`).
 - A **separate low-limit** OpenAI-issued API key used **only** for this test (the E2E hard-codes `PROXY_PROVIDER=openai` and `api.openai.com`; only one upstream provider is implemented).
 - Put that key in `model-proxy.env` as `OPENAI_API_KEY=...` (gitignored; copy from `model-proxy.env.example`). The test reads **only** that file (ambient `OPENAI_API_KEY` is ignored). Do **not** put the key in `.env` for this test path, and never commit it.
-- Optional: `OPR_REAL_MODEL` (default `gpt-4o-mini`) to pick a cheap chat model.
+- Optional: `OPR_REAL_MODEL` (default `gpt-6.2-sol`, same as production `codex.model`) to pick another chat model for a cheaper smoke.
 
 <!-- section: real-model-e2e-how-to-run -->
 ### How to run
@@ -273,7 +273,7 @@ The E2E talks only to the **local** Docker daemon (do not point `DOCKER_HOST` at
 <!-- section: real-model-e2e-expected-cost -->
 ### Expected cost
 
-One short review against a small fixture (default `gpt-4o-mini`, low reasoning). Expect on the order of **a few cents** per run; use a key with a hard spend cap.
+One short review against a small fixture (default `gpt-6.2-sol`, low reasoning). Expect on the order of **a few cents to low dollars** per run depending on the model; use a key with a hard spend cap. For a cheaper check set `OPR_REAL_MODEL=gpt-4o-mini` (that does **not** validate the production Codex + model pair).
 
 <!-- section: real-model-e2e-what-it-checks -->
 ### What it checks

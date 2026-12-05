@@ -251,13 +251,14 @@ class _PoolTimeoutTransport(httpx.AsyncBaseTransport):
         raise httpx.PoolTimeout("pool")
 
 
-def test_pool_timeout_replaces_the_upstream_client(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pool_timeout_keeps_the_upstream_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ordinary pool saturation is backpressure, not a reason to open another pool."""
     metrics.reset_model_health_for_tests()
     before = _sample(metrics.REQUESTS, result="upstream_pool_timeout")
     with _open_proxy(monkeypatch) as client:
         assert isinstance(client, TestClient)
-        wedged = httpx.AsyncClient(transport=_PoolTimeoutTransport(), http2=False, follow_redirects=False)
-        _rebind_upstream(client, http=wedged)
+        saturated = httpx.AsyncClient(transport=_PoolTimeoutTransport(), http2=False, follow_redirects=False)
+        _rebind_upstream(client, http=saturated)
         token = _issue(client, "a" * 32)
         response = client.post(
             "/v1/responses",
@@ -266,8 +267,8 @@ def test_pool_timeout_replaces_the_upstream_client(monkeypatch: pytest.MonkeyPat
         )
         assert response.status_code == 504
         assert response.json()["error"] == "upstream_pool_timeout"
-        assert client.app.state.http is not wedged
-        assert wedged.is_closed
+        assert client.app.state.http is saturated
+        assert not saturated.is_closed
         import anyio
 
         anyio.run(client.app.state.http.aclose)
@@ -351,7 +352,8 @@ def test_pool_timeout_does_not_abort_an_active_stream(monkeypatch: pytest.Monkey
             )
             assert pool.status_code == 504
             assert pool.json()["error"] == "upstream_pool_timeout"
-            assert client.app.state.http is not wedged
+            # Saturation must not rotate the client under an active stream.
+            assert client.app.state.http is wedged
             assert not wedged.is_closed
             assert not paused.closed
         finally:
@@ -362,7 +364,7 @@ def test_pool_timeout_does_not_abort_an_active_stream(monkeypatch: pytest.Monkey
         body = b"".join(received)
         assert b"data: one\n\n" in body
         assert b"data: two\n\n" in body
-        assert wedged.is_closed
+        assert not wedged.is_closed
         import anyio
 
         anyio.run(client.app.state.http.aclose)
@@ -1210,10 +1212,172 @@ async def test_disconnect_after_headers_releases_slot_and_lease(monkeypatch: pyt
                 await client.app(scope, receive, send)
             assert store.active_stream_count(rec) == 1
             lease = await lease_app_client(client.app)
-            await retire_upstream_client(client.app, lease.client, reason="pool_timeout")
+            await retire_upstream_client(client.app, lease.client, reason="wedged")
             await lease.release()
             assert lease.client.is_closed
         finally:
             store.end_request(rec)
+            await client.app.state.http.aclose()
+            client.app.state.http = old
+
+
+def test_event_name_without_data_is_not_a_terminal_success() -> None:
+    from app.model_proxy.proxy import _frame_terminal
+
+    assert _frame_terminal(b"event: response.completed\n\n") == ""
+    assert _frame_terminal(b'event: response.completed\ndata: {"type":"response.completed"}\n\n') == (
+        "response.completed"
+    )
+
+
+def test_unterminated_sse_scan_advances_without_rescan() -> None:
+    """Already-scanned prefixes must not be revisited as a near-cap frame grows."""
+    from app.model_proxy.proxy import _MAX_SSE_FRAME_BYTES, _find_sse_frame
+
+    seen = _SseTerminals()
+    chunk = b"x" * 256
+    for _ in range(8):
+        seen.feed(chunk)
+        assert seen._scan_from == max(0, len(seen._buf) - 3)
+        assert _find_sse_frame(seen._buf, start=seen._scan_from) is None
+    assert not seen.overflow
+    assert len(seen._buf) == 8 * len(chunk)
+    # Cap still trips when the unfinished frame grows without a delimiter.
+    while not seen.overflow:
+        seen.feed(chunk)
+    assert seen._buf == bytearray()
+    assert seen._scan_from == 0
+    # Sanity: a complete frame after a cleared overflow stays rejected.
+    seen.feed(b"event: response.completed\ndata: {}\n\n")
+    assert seen.overflow
+    assert seen.terminal == ""
+    _ = _MAX_SSE_FRAME_BYTES
+
+
+def test_attempt_metrics_labels_exist_after_init() -> None:
+    """AR51-021: every bounded outcome series exists for increase() baselines."""
+    metrics.init_attempt_metrics()
+    payload = metrics.metrics_payload()[0].decode()
+    for outcome in sorted(metrics._ATTEMPT_OUTCOMES):
+        assert f'outcome="{outcome}"' in payload
+
+
+def test_model_proxy_configures_application_logging(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """AR51-020: the shipped process must emit INFO banner without relying on caplog."""
+    import logging
+
+    # Simulate uvicorn's default: only uvicorn loggers configured.
+    root = logging.getLogger()
+    root.handlers.clear()
+    root.setLevel(logging.WARNING)
+    monkeypatch.setenv("OPEN_PR_REVIEW_SERVICE", "model-proxy")
+    monkeypatch.setenv("OPEN_PR_REVIEW_BUILD", "test-build")
+    with _open_proxy(monkeypatch):
+        err = capsys.readouterr().err
+        assert "model_proxy starting" in err
+        assert "test-build" in err
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_upstream_close_still_releases_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AR51-019: CancelledError while closing upstream must not skip end_request/lease.release."""
+    close_started = asyncio.Event()
+    allow_close = asyncio.Event()
+    calls = {"release": 0}
+
+    class _HangClose(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"data: hi\n\n"
+            yield b"data: more\n\n"
+
+        async def aclose(self) -> None:
+            close_started.set()
+            await allow_close.wait()
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_HangClose(),
+            )
+
+    with _open_proxy(monkeypatch, PROXY_STREAM_IDLE_TIMEOUT_SECONDS="30") as client:
+        assert isinstance(client, TestClient)
+        old = _rebind_upstream(
+            client,
+            http=httpx.AsyncClient(transport=_Transport(), http2=False, follow_redirects=False),
+        )
+        token = _issue(client, "j" * 32)
+        store = client.app.state.store
+        rec = store.resolve(token)
+        assert rec is not None
+
+        real_end = store.end_request
+
+        def counting_end(record, refund_request: bool = False) -> None:
+            calls["release"] += 1
+            real_end(record, refund_request=refund_request)
+
+        monkeypatch.setattr(store, "end_request", counting_end)
+
+        body = b'{"model":"x","stream":true}'
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/responses",
+            "raw_path": b"/v1/responses",
+            "query_string": b"",
+            "headers": [
+                (b"authorization", f"Bearer {token}".encode()),
+                (b"content-type", b"application/json"),
+                (b"accept", b"text/event-stream"),
+                (b"content-length", str(len(body)).encode()),
+                (b"host", b"test"),
+            ],
+            "client": ("testclient", 50000),
+            "server": ("testserver", 80),
+            "root_path": "",
+        }
+        incoming = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive():
+            if incoming:
+                return incoming.pop(0)
+            return {"type": "http.disconnect"}
+
+        sent: list[dict] = []
+
+        async def send(message):
+            sent.append(message)
+            # After the body finishes, OwnedStreamingResponse.finally closes upstream.
+            # Cancel while that aclose is suspended.
+            if message.get("type") == "http.response.body" and not message.get("more_body", True):
+                for _ in range(100):
+                    if close_started.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert close_started.is_set()
+                raise asyncio.CancelledError()
+
+        task = asyncio.create_task(client.app(scope, receive, send))
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert calls["release"] >= 1
+            assert store.active_stream_count(rec) == 0
+        finally:
+            allow_close.set()
+            if not task.done():
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
             await client.app.state.http.aclose()
             client.app.state.http = old

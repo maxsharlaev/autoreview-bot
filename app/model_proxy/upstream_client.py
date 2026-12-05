@@ -110,8 +110,9 @@ async def end_upstream_use(client: httpx.AsyncClient) -> None:
 async def retire_upstream_client(app: Any, failed: httpx.AsyncClient, *, reason: str) -> None:
     """Point the app at a new client. Close ``failed`` only when nothing is in flight.
 
-    PoolTimeout means this call found no free slot. Requests already streaming on
-    ``failed`` keep their sockets; closing the client here would abort them.
+    Use for a separately diagnosed wedged pool (for example a closed/broken
+    client), not for ordinary ``PoolTimeout`` saturation. Active streams on
+    ``failed`` keep their sockets until their leases drain.
     """
     lock = getattr(app.state, "http_lock", None)
     if lock is None or getattr(app.state, "http", None) is not failed:

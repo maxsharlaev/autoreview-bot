@@ -32,7 +32,7 @@ OPT_IN_SKIP_REASON = "Set OPR_REAL_MODEL_E2E=1 with Docker available (manual; no
 
 ROOT = Path(__file__).resolve().parents[1]
 REVIEW_SCHEMA = ROOT / "schemas" / "review_output.json"
-DEFAULT_MODEL = os.environ.get("OPR_REAL_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+DEFAULT_MODEL = os.environ.get("OPR_REAL_MODEL", "gpt-6.2-sol").strip() or "gpt-6.2-sol"
 HEAD_SHA = "deadbeefcafebabe0123456789abcdef01234567"
 MODEL_PROXY_ENV_NAME = "model-proxy.env"
 

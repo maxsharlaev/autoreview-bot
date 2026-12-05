@@ -17,7 +17,7 @@ from app.model_proxy.failures import classify_transport, classify_upstream_statu
 from app.model_proxy.providers.base import Provider
 from app.model_proxy.settings import ProxySettings
 from app.model_proxy.tokens import JobTokenRecord, TokenStore
-from app.model_proxy.upstream_client import UpstreamLease, retire_upstream_client
+from app.model_proxy.upstream_client import UpstreamLease
 
 logger = logging.getLogger(__name__)
 
@@ -71,11 +71,17 @@ _SSE_TERMINAL_RANK = {"response.completed": 3, "response.failed": 2, "response.i
 _MAX_SSE_FRAME_BYTES = 1024 * 1024
 
 
-def _find_sse_frame(buf: bytearray) -> tuple[int, int] | None:
-    """Return ``(separator index, index after separator)`` for one complete frame."""
+def _find_sse_frame(buf: bytearray, *, start: int = 0) -> tuple[int, int] | None:
+    """Return ``(separator index, index after separator)`` for one complete frame.
+
+    ``start`` is the earliest buffer index that has not yet been scanned. The
+    search looks back a few bytes so a multi-byte delimiter split across chunks
+    is still recognized without rescanning the whole frame.
+    """
+    search_from = max(0, start - 3)
     found: tuple[int, int] | None = None
     for sep in (b"\r\n\r\n", b"\n\n", b"\r\r"):
-        idx = buf.find(sep)
+        idx = buf.find(sep, search_from)
         if idx == -1:
             continue
         if found is None or idx < found[0] or (idx == found[0] and len(sep) > found[1]):
@@ -97,7 +103,7 @@ def _sse_field(line: bytes, name: bytes) -> bytes | None:
 
 
 def _frame_terminal(frame: bytes) -> str:
-    """Terminal Responses event name, or empty. Only the event field or JSON type counts."""
+    """Terminal Responses event name, or empty. Needs a dispatchable data payload."""
     event_name = ""
     data_parts: list[bytes] = []
     normalized = frame.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
@@ -111,10 +117,11 @@ def _frame_terminal(frame: bytes) -> str:
         data_value = _sse_field(line, b"data")
         if data_value is not None:
             data_parts.append(data_value)
-    if event_name in _SSE_TERMINAL_RANK:
-        return event_name
+    # An event name alone is not a completed Responses frame for Codex.
     if not data_parts:
         return ""
+    if event_name in _SSE_TERMINAL_RANK:
+        return event_name
     try:
         payload = json.loads(b"\n".join(data_parts))
     except (json.JSONDecodeError, UnicodeError):
@@ -132,10 +139,12 @@ class _SseTerminals:
     The unfinished frame lives in one ``bytearray``. An event that passes
     ``_MAX_SSE_FRAME_BYTES`` without a blank line is discarded and ``overflow``
     is set, so a provider that never sends a delimiter cannot pin the process.
+    Already-scanned prefixes are not revisited on each chunk.
     """
 
     def __init__(self) -> None:
         self._buf = bytearray()
+        self._scan_from = 0
         self.terminal = ""
         self.overflow = False
 
@@ -144,19 +153,25 @@ class _SseTerminals:
             return
         self._buf.extend(piece)
         while True:
-            found = _find_sse_frame(self._buf)
+            found = _find_sse_frame(self._buf, start=self._scan_from)
             if found is None:
                 if len(self._buf) > _MAX_SSE_FRAME_BYTES:
                     self.overflow = True
                     self._buf.clear()
+                    self._scan_from = 0
+                    return
+                # Keep a short overlap so a delimiter split across chunks still matches.
+                self._scan_from = max(0, len(self._buf) - 3)
                 return
             sep_at, after = found
             if sep_at > _MAX_SSE_FRAME_BYTES:
                 self.overflow = True
                 self._buf.clear()
+                self._scan_from = 0
                 return
             frame = bytes(self._buf[:sep_at])
             del self._buf[:after]
+            self._scan_from = 0
             name = _frame_terminal(frame)
             if _SSE_TERMINAL_RANK.get(name, 0) > _SSE_TERMINAL_RANK.get(self.terminal, 0):
                 self.terminal = name
@@ -538,10 +553,9 @@ async def forward_responses(
     except (httpx.TimeoutException, httpx.HTTPError) as exc:
         logger.info("model_proxy upstream error kind=%s job_id=%s", type(exc).__name__, rec.job_id)
         error, kind, status_code, metric_kind = classify_transport(exc)
-        if isinstance(exc, httpx.PoolTimeout):
-            # No free slot for this call. Later reviews use a new client.
-            # Calls already streaming on this one keep it until they finish.
-            await retire_upstream_client(request.app, client, reason="pool_timeout")
+        # PoolTimeout is ordinary saturation: return backpressure and keep the
+        # shared client. Rotating here would open a new 100-connection pool while
+        # active streams still hold the retired one.
         _finish(error, error_kind=metric_kind)
         return Response(status_code=status_code, content=error_body(error, kind), media_type="application/json")
 
@@ -565,15 +579,20 @@ async def forward_responses(
         The body generator's finally is not run when the generator is closed
         before its first iteration, which is the window after response headers.
         The streaming response calls this from its own finally as well.
+
+        Closing the upstream response can raise ``CancelledError``; the slot and
+        lease must still be released so a disconnect cannot leak them.
         """
         nonlocal ownership_released
         if ownership_released:
             return
         ownership_released = True
-        await _close_upstream()
-        store.end_request(rec)
-        if lease is not None:
-            await lease.release()
+        try:
+            await _close_upstream()
+        finally:
+            store.end_request(rec)
+            if lease is not None:
+                await lease.release()
 
     async def _next_chunk(aiter: AsyncIterator[bytes]) -> bytes | None:
         """Wait for next upstream chunk; revoke interrupts even when upstream is silent."""

@@ -437,13 +437,24 @@
       },
       "targets": [
         {
-          "expr": "max(model_proxy_last_upstream_success_timestamp_seconds)",
+          "expr": "max(model_proxy_last_upstream_success_timestamp_seconds) * 1000",
           "refId": "A"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "dateTimeFromNow"
+          "unit": "dateTimeFromNow",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "Unknown",
+                  "index": 0
+                }
+              }
+            }
+          ]
         },
         "overrides": []
       }

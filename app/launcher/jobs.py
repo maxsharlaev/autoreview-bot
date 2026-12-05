@@ -36,6 +36,7 @@ def safe_review_run_id(value: str | None) -> str:
     text = (value or "").strip()
     return text if _RUN_ID_RE.fullmatch(text) else ""
 
+
 logger = logging.getLogger(__name__)
 
 
