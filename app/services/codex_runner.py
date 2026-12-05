@@ -33,8 +33,34 @@ class CodexRunnerError(RuntimeError):
         self.code = code
 
 
+def _picked_diagnostic_lines(message: str) -> str:
+    """Error / SSE / proxy lines from a session log (AR51-053)."""
+    picked: list[str] = []
+    for ln in message.splitlines():
+        if not ln.strip():
+            continue
+        low = ln.lower()
+        if (
+            low.lstrip().startswith("error")
+            or " error:" in low
+            or low.lstrip().startswith("warning:")
+            or low.lstrip().startswith("event:")
+            or low.lstrip().startswith("data:")
+            or "upstream_" in low
+            or "byte_limit" in low
+            or "stream disconnect" in low
+        ):
+            picked.append(ln)
+    return "\n".join(picked[-40:])
+
+
 def classify_codex_error(message: str) -> str:
-    text = message.lower()
+    # Prefer true diagnostics; otherwise only the terminating tail — never the
+    # whole 16KiB dump where reviewed JSON fixtures can live (AR51-053).
+    picked = _picked_diagnostic_lines(message)
+    lines = [ln for ln in message.splitlines() if ln.strip()]
+    tail = "\n".join(lines[-20:])
+    text = (picked or tail or message).lower()
     if any(
         needle in text
         for needle in (
@@ -44,6 +70,7 @@ def classify_codex_error(message: str) -> str:
             "exceeded your current quota",
             "quota exceeded",
             "add credits",
+            '"error":"upstream_quota"',
         )
     ):
         return CODEX_QUOTA
@@ -56,6 +83,7 @@ def classify_codex_error(message: str) -> str:
             "invalid or expired api key",
             "you didn't provide an api key",
             "openai_api_key is empty",
+            '"error":"upstream_auth"',
         )
     ):
         return CODEX_AUTH
@@ -74,28 +102,26 @@ def classify_codex_error(message: str) -> str:
             "upstream_protocol",
             "upstream_error",
             "upstream_5xx",
+            '"error":"upstream_5xx"',
+            '"error":"upstream_rate_limit"',
             "504 gateway timeout",
             "gateway timeout",
-            # Structured SSE / Responses provider faults only (AR51-041 / AR51-053).
-            # Bare identifiers in reviewed source must not look like a provider outage.
-            '"type":"server_error"',
-            '"type": "server_error"',
-            '"code":"server_error"',
-            '"code": "server_error"',
-            '"type":"internal_error"',
-            '"type": "internal_error"',
-            '"code":"internal_error"',
-            '"code": "internal_error"',
-            '"type":"api_error"',
-            '"type": "api_error"',
-            '"code":"api_error"',
-            '"code": "api_error"',
+        )
+    ):
+        return CODEX_UPSTREAM_UNAVAILABLE
+    # Codex-rendered provider codes only on picked diagnostic lines (AR51-041).
+    # Do not scan the raw tail for these — reviewed JSON fixtures live there.
+    picked_low = picked.lower()
+    if picked_low and any(
+        needle in picked_low
+        for needle in (
+            "api_error",
+            "server_error",
+            "internal_error",
         )
     ):
         return CODEX_UPSTREAM_UNAVAILABLE
     # Trusted local job-budget signal from the proxy trailer only (AR51-046/049).
-    # A bare "byte_limit" substring in reviewed code must not override provider
-    # failures above, and must not win over an explicit upstream token.
     if any(
         needle in text
         for needle in (

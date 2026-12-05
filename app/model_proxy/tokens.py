@@ -248,6 +248,28 @@ class TokenStore:
             live.bytes_out += want
             return True
 
+    def refund_and_try_consume_out(self, rec: JobTokenRecord, refund_n: int, want_n: int) -> bool:
+        """Atomically refund then take ``want_n`` outbound bytes (AR51-051 / security).
+
+        Returns True only when the full ``want_n`` was charged after the refund.
+        """
+        give = max(0, int(refund_n))
+        want = max(0, int(want_n))
+        with self._lock:
+            live = self._by_hash.get(rec.token_hash)
+            if live is None:
+                return False
+            if give:
+                live.bytes_out = max(0, int(live.bytes_out) - min(give, max(0, int(live.bytes_out))))
+            if want == 0:
+                return True
+            used = live.bytes_in + live.bytes_out
+            remaining = max(0, int(self._settings.max_bytes_per_job) - used)
+            if want > remaining:
+                return False
+            live.bytes_out += want
+            return True
+
     def end_request(self, rec: JobTokenRecord, *, refund_request: bool = False) -> None:
         """Release one concurrent slot; optionally refund request count (upload abort).
 

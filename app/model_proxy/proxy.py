@@ -96,7 +96,21 @@ _UTF8_BOM = b"\xef\xbb\xbf"
 # Emitted when a streaming response hits the job byte budget so Codex logs a
 # stable local token instead of only "stream disconnected" (AR51-046/051).
 # Complete SSE frame only — never glued onto a truncated upstream event.
-_BYTE_LIMIT_SSE = b'event: error\ndata: {"type":"error","error":{"type":"byte_limit","code":"byte_limit"}}\n\n'
+# Top-level "error":"byte_limit" is what classify_codex_error trusts (AR51-046).
+_BYTE_LIMIT_SSE = b'event: error\ndata: {"error":"byte_limit"}\n\n'
+
+
+def _trusted_outcome_sse(label: str) -> bytes:
+    """Stable launcher token appended after a classified provider SSE error (AR51-041)."""
+    if label in {
+        "upstream_5xx",
+        "upstream_quota",
+        "upstream_rate_limit",
+        "upstream_auth",
+    }:
+        return f'event: error\ndata: {{"error":"{label}"}}\n\n'.encode()
+    return b""
+
 
 # Test hook: number of bytes examined by ``_next_line_break`` (AR51-018).
 _line_break_scan_bytes = 0
@@ -899,12 +913,29 @@ async def forward_responses(
         def _see(piece: bytes) -> None:
             seen.feed(piece)
 
-        def _keep_terminal() -> bool:
-            """Commit a finished terminal frame. Safe to call again after it is committed."""
+        def _apply_terminal() -> bool:
+            """Commit a finished terminal frame into ``result_label``.
+
+            Structured SSE ``error`` events apply even on non-2xx statuses so a
+            429 quota body is not stuck as rate_limit (AR51-054). Completions
+            only count on 2xx streams.
+            """
             nonlocal result_label
+            terminal = seen.terminal
+            if terminal == "error":
+                label = seen.error_result or "upstream_status"
+                if label in {
+                    "upstream_rate_limit",
+                    "upstream_quota",
+                    "upstream_auth",
+                    "upstream_status",
+                    "upstream_5xx",
+                }:
+                    result_label = label
+                    return True
+                return False
             if not stream_open:
                 return False
-            terminal = seen.terminal
             if terminal == "response.completed":
                 result_label = "ok"
                 return True
@@ -914,52 +945,52 @@ async def forward_responses(
             if terminal == "response.failed":
                 result_label = seen.error_result or "response_failed"
                 return True
-            if terminal == "error":
-                result_label = seen.error_result or "upstream_status"
-                return result_label in {
-                    "upstream_rate_limit",
-                    "upstream_quota",
-                    "upstream_auth",
-                    "upstream_status",
-                    "upstream_5xx",
-                }
             return False
 
         def _drain_complete_frames(*, eof: bool = False) -> tuple[bytes, bool]:
-            """Return ``(forwardable frames, terminal_committed)`` from ``hold``."""
+            """Return ``(forwardable frames, terminal_committed)`` from ``hold``.
+
+            When ``eof`` is set, flush inspector bare-CR state before committing
+            the outcome so cancel mid-send cannot drop a completed attempt
+            (AR51-016 / AR51-027).
+            """
             out = bytearray()
             terminal = False
             for frame in hold.take_frames(eof=eof):
                 _see(frame)
+                if eof:
+                    seen.flush_eof()
                 out.extend(frame)
-                if _keep_terminal():
+                if _apply_terminal():
                     terminal = True
+                    marker = _trusted_outcome_sse(result_label)
+                    if marker and store.try_consume_bytes_out(rec, len(marker)):
+                        out.extend(marker)
                     break
+            if eof and not terminal:
+                seen.flush_eof()
+                if _apply_terminal():
+                    terminal = True
             return bytes(out), terminal
 
         def _byte_limit_trailer() -> bytes:
-            """Refund unyielded hold; emit a local trailer outside the upstream cap.
+            """Refund unyielded hold and emit a fully charged local trailer.
 
-            The job byte budget meters upstream request/response bytes only. The
-            compact local-limit frame is not force-charged past ``max_bytes_per_job``
-            (AR51-051 / security): it is a fixed proxy signal after incomplete
-            upstream bytes were dropped. Charge it when it fits; otherwise still
-            send it without raising the metered counter past max.
+            Never send the trailer unless every byte is metered (security).
             """
-            dropped = hold.clear()
-            if dropped:
-                store.refund_bytes_out(rec, dropped)
+            dropped = len(hold)
+            hold.clear()
             n = len(_BYTE_LIMIT_SSE)
-            store.try_consume_bytes_out(rec, n)
-            metrics.BYTES.labels(direction="out").inc(n)
-            return _BYTE_LIMIT_SSE
+            if store.refund_and_try_consume_out(rec, dropped, n):
+                metrics.BYTES.labels(direction="out").inc(n)
+                return _BYTE_LIMIT_SSE
+            return b""
 
         try:
             while True:
                 try:
                     chunk = await _next_chunk(aiter)
                 except TimeoutError as exc:
-                    # Finish a bare-CR terminal still sitting in hold (AR51-027).
                     emitted, terminal_done = _drain_complete_frames(eof=True)
                     if terminal_done:
                         terminal_forwarded = True
@@ -968,8 +999,7 @@ async def forward_responses(
                         yield emitted
                     if terminal_done:
                         return
-                    seen.flush_eof()
-                    if _keep_terminal():
+                    if _apply_terminal():
                         return
                     kind = str(exc) or "timeout"
                     if kind == "idle":
@@ -990,8 +1020,7 @@ async def forward_responses(
                         yield emitted
                     if terminal_done:
                         return
-                    seen.flush_eof()
-                    if _keep_terminal():
+                    if _apply_terminal():
                         return
                     # Headers were already sent, so the HTTP status cannot change.
                     # The metric still keeps the transport cause (read timeout versus reset).
@@ -1005,8 +1034,6 @@ async def forward_responses(
                     )
                     return
                 if chunk is None:
-                    # Upstream EOF: complete a trailing bare-CR frame before
-                    # classifying disconnect (AR51-027).
                     emitted, terminal_done = _drain_complete_frames(eof=True)
                     if terminal_done:
                         terminal_forwarded = True
@@ -1015,10 +1042,9 @@ async def forward_responses(
                         yield emitted
                     if terminal_done:
                         return
-                    seen.flush_eof()
                     if not store.still_valid(rec):
                         result_label = "expired"
-                    elif not _keep_terminal():
+                    elif not _apply_terminal():
                         if result_label == "stream_disconnect":
                             metrics.UPSTREAM_ERRORS.labels(kind="stream_disconnect").inc()
                     return
@@ -1035,20 +1061,16 @@ async def forward_responses(
                 if terminal_done:
                     terminal_forwarded = True
                 if emitted:
-                    # Commit before yielding. The client can disconnect while this
-                    # generator is suspended at the yield, and the lines below it
-                    # then never run.
                     metrics.BYTES.labels(direction="out").inc(len(emitted))
                     yield emitted
                 if terminal_done:
-                    # The full terminal event, including its blank line, has been forwarded.
                     await _close_upstream()
                     return
                 if accepted < len(chunk):
-                    # Stop at the last valid SSE frame; drop the incomplete hold
-                    # and emit a standalone byte_limit event (AR51-046).
                     await _close_upstream()
-                    yield _byte_limit_trailer()
+                    trailer = _byte_limit_trailer()
+                    if trailer:
+                        yield trailer
                     result_label = "byte_limit"
                     return
         except (asyncio.CancelledError, GeneratorExit):

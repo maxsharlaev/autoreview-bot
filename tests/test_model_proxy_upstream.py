@@ -1519,7 +1519,7 @@ def test_unterminated_sse_stream_hits_byte_limit_not_protocol(
             anyio.run(client.app.state.http.aclose)
             client.app.state.http = old
     assert body.startswith(b"event: error\n")
-    assert b'"code":"byte_limit"' in body
+    assert b'"error":"byte_limit"' in body
     assert _sample(metrics.REQUESTS, result="upstream_protocol") == before_protocol
     assert _sample(metrics.REQUESTS, result="byte_limit") == before_limit + 1
     assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
@@ -1536,7 +1536,6 @@ def test_byte_limit_mid_json_line_still_emits_dispatchable_error(
     metrics.reset_model_health_for_tests()
     # One oversized data line so the job budget cuts mid-JSON.
     line = b'data: {"pad":"' + (b"z" * 200) + b'"}\n\n'
-    request_body = b'{"model":"x","stream":true}'
 
     class _Transport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -1557,11 +1556,41 @@ def test_byte_limit_mid_json_line_still_emits_dispatchable_error(
     # Partial JSON must not be dispatched before the local-limit frame.
     assert b'"pad"' not in body
     assert body.startswith(b"event: error\n")
-    assert b'"code":"byte_limit"' in body
-    assert classify_codex_error(body.decode()) == CODEX_UNAVAILABLE
-    # Trailer may pass the cap only by its own size after incomplete upstream refund.
-    assert len(request_body) + len(body) <= 120 + len(body)
+    assert b'"error":"byte_limit"' in body
+    # Simulate the launcher session-log path (SSE lines Codex may echo).
+    session_log = body.decode() + "\nError: stream disconnected before completion\n"
+    assert classify_codex_error(session_log) == CODEX_UNAVAILABLE
     assert _sample(metrics.REQUESTS, result="byte_limit") >= 1
+
+
+def test_sse_429_quota_body_is_not_counted_as_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AR51-054: HTTP 429 + SSE insufficient_quota must record quota, not rate_limit."""
+    metrics.reset_model_health_for_tests()
+    before_quota = _sample(metrics.MODEL_ATTEMPTS, outcome="quota")
+    before_rate = _sample(metrics.MODEL_ATTEMPTS, outcome="rate_limit")
+    frame = (
+        b"event: error\n"
+        b'data: {"type":"error","error":{"type":"insufficient_quota",'
+        b'"code":"insufficient_quota","message":"exceeded your current quota"}}\n\n'
+    )
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                429,
+                headers={"content-type": "text/event-stream"},
+                content=frame,
+            )
+
+    status, body = _post(monkeypatch, _Transport(), jid="Q" * 32, stream=True)
+    assert status == 429
+    assert b"insufficient_quota" in body
+    assert b'"error":"upstream_quota"' in body
+    assert _sample(metrics.REQUESTS, result="upstream_quota") >= 1
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="quota") == before_quota + 1
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="rate_limit") == before_rate
 
 
 def test_byte_limit_does_not_steal_budget_from_fitting_response(

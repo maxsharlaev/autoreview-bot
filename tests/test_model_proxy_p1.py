@@ -286,7 +286,7 @@ def test_output_cap_stream(monkeypatch: pytest.MonkeyPatch) -> None:
             # Incomplete upstream frame is dropped; a standalone byte_limit SSE
             # frame is emitted without forcing the metered counter past max.
             assert received.startswith(b"event: error\n")
-            assert b'"code":"byte_limit"' in received
+            assert b'"error":"byte_limit"' in received
             assert b"data: z" not in received
             rec = client.app.state.store.resolve(tok)
             assert rec is not None

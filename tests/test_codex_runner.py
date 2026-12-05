@@ -107,12 +107,7 @@ def test_classify_codex_upstream_unavailable() -> None:
         == CODEX_UPSTREAM_UNAVAILABLE
     )
     assert classify_codex_error('{"error":"byte_limit","kind":"byte_limit"}') == CODEX_UNAVAILABLE
-    assert (
-        classify_codex_error(
-            'event: error\ndata: {"type":"error","error":{"type":"byte_limit","code":"byte_limit"}}\n\n'
-        )
-        == CODEX_UNAVAILABLE
-    )
+    assert classify_codex_error('event: error\ndata: {"error":"byte_limit"}\n\n') == CODEX_UNAVAILABLE
     # Bare reviewed-code text must not override an explicit provider failure (AR51-049).
     assert classify_codex_error("mentions byte_limit in source\nupstream_5xx") == CODEX_UPSTREAM_UNAVAILABLE
     assert (
@@ -124,6 +119,22 @@ def test_classify_codex_upstream_unavailable() -> None:
         classify_codex_error(
             "reviewed source mentions internal_error and api_error\nError: failed to write review result"
         )
+        == CODEX_UNAVAILABLE
+    )
+    # JSON error fixture in ordinary output must not win over a local failure (AR51-053).
+    assert (
+        classify_codex_error(
+            'fixture = {"error":{"type":"internal_error","code":"internal_error"}}\n'
+            "Error: failed to write review result"
+        )
+        == CODEX_UNAVAILABLE
+    )
+    # Codex-rendered provider code on an Error line stays upstream (AR51-041).
+    assert classify_codex_error("Error: api_error: temporary failure") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error('data: {"error":"upstream_5xx","kind":"upstream_5xx"}') == CODEX_UPSTREAM_UNAVAILABLE
+    # Trusted byte_limit wins over a later disconnect phrase in the session log (AR51-046).
+    assert (
+        classify_codex_error('event: error\ndata: {"error":"byte_limit"}\nError: stream disconnected before completion')
         == CODEX_UNAVAILABLE
     )
     assert classify_codex_error("insufficient_quota upstream_timeout") == CODEX_QUOTA
