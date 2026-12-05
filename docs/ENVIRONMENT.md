@@ -25,6 +25,7 @@ Column **Read by**: `api` (FastAPI), `worker` (ARQ worker and Codex runs), `migr
 | `LOG_LEVEL` | `INFO` | api, worker | Python log level. |
 | `LOG_FORMAT` | `text` | api, worker | `text` or `json`. |
 | `OPEN_PR_REVIEW_SERVICE` | `unknown` | api, worker, model-proxy | `service` field in logs. Compose sets `api` / `worker` / `model-proxy`; model-proxy also defaults itself to `model-proxy` when unset. |
+| `GIT_COMMIT` | unset | model-proxy | Optional CI/deploy SHA. Used only as a fallback build id when `OPEN_PR_REVIEW_BUILD` is empty (see Model proxy). Not set by Compose. |
 | `OPEN_PR_REVIEW_DATA_DIR` | unset | api, worker | Extra directory searched first for bundled data files (`prompts/`, `schemas/`). Default search: `/app`, the working directory, the source checkout. Needed only for unusual installs. |
 | `RUN_MIGRATIONS` | `false` | — | **Currently not used by any code.** Migrations run in the Compose `migrate` service (`alembic upgrade head`) or by hand. |
 | `MIGRATION_007_DOWNGRADE_DROP_DUPLICATES` | unset | migrate | `1`/`true`/`yes` lets the `007_findings_owner_id` downgrade delete duplicate findings. See [UPGRADE.md](UPGRADE.md). |
@@ -150,8 +151,7 @@ The proxy sends upstream `Accept-Encoding: identity` and strips representation h
 | `PROXY_MAX_CONCURRENT_PER_JOB` | `2` | model-proxy | Max concurrent in-flight proxied requests per job (slot reserved before reading the client body; released on upload failure/timeout/413). |
 | `PROXY_STREAM_IDLE_TIMEOUT_SECONDS` | `300` | model-proxy | Wall-clock idle bound between chunks for both client upload (`request.stream`) and upstream response (`asyncio.timeout` per next-chunk wait; HTTPX float timeout is only a soft per-phase backstop). |
 | `PROXY_UPSTREAM_TIMEOUT_SECONDS` | `660` | model-proxy | Wall-clock overall deadline for reading the client request body and for the whole upstream request+response (not HTTPX inactivity alone); also stops at job-token expiry and closes the upstream response. |
-| `OPEN_PR_REVIEW_BUILD` | unset (`unknown` in logs) | model-proxy | Preferred build id for the `model_proxy starting … build=` line and ops troubleshooting. Compose defaults to `unknown` when unset; set it to the image tag or deploy SHA so a running container is identifiable. |
-| `GIT_COMMIT` | unset | model-proxy | Fallback build id when `OPEN_PR_REVIEW_BUILD` is empty. Commonly injected by CI; if both are unset the startup line uses `unknown`. |
+| `OPEN_PR_REVIEW_BUILD` | unset (`unknown` in logs) | model-proxy | Preferred build id for the `model_proxy starting … build=` line and ops troubleshooting. Compose defaults to `unknown` when unset; set it to the image tag or deploy SHA so a running container is identifiable. Falls back to `GIT_COMMIT`, then `unknown`. |
 
 
 Proxy-only secrets file: copy [`model-proxy.env.example`](../model-proxy.env.example) to `model-proxy.env` (gitignored), restrict permissions (`chmod 600` / Windows ACLs), and put `OPENAI_API_KEY`, `PROXY_OWNER_KEY_ENVS`, and any env vars named by that map there. Compose loads it via `env_file` on **model-proxy only** (never worker/launcher).
