@@ -572,12 +572,18 @@ def test_stream_read_timeout_after_headers_is_not_a_disconnect(monkeypatch: pyte
     assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == 0
 
 
+def _terminal_frame(event: str) -> bytes:
+    status = event.removeprefix("response.")
+    payload = {"type": event, "response": {"id": "resp_test", "status": status}}
+    return f"event: {event}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n".encode()
+
+
 _PARTIAL_SSE = (
     b"event: response.created\n"
     b'data: {"type":"response.created"}\n\n'
     b'data: {"type":"response.output_text.delta","delta":"hi"}\n\n'
 )
-_COMPLETE_SSE = _PARTIAL_SSE + b'event: response.completed\ndata: {"type":"response.completed"}\n\n'
+_COMPLETE_SSE = _PARTIAL_SSE + _terminal_frame("response.completed")
 
 
 def test_incomplete_sse_eof_is_not_a_successful_model_call(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -639,7 +645,7 @@ def test_terminal_sse_failure_is_not_a_connectivity_failure(
     before_result = _sample(metrics.REQUESTS, result=result)
     before_disconnect = _sample(metrics.REQUESTS, result="stream_disconnect")
     before_outcome = _sample(metrics.MODEL_ATTEMPTS, outcome=outcome)
-    payload = _PARTIAL_SSE + f'event: {event}\ndata: {{"type":"{event}"}}\n\n'.encode()
+    payload = _PARTIAL_SSE + _terminal_frame(event)
     status, body = _post(
         monkeypatch,
         _Status(200, payload, content_type="text/event-stream"),
@@ -725,7 +731,7 @@ def test_terminal_sse_survives_a_late_disconnect(
     before_result = _sample(metrics.REQUESTS, result=result)
     before_idle = _sample(metrics.REQUESTS, result="idle_timeout")
     before_reset = _sample(metrics.REQUESTS, result="upstream_reset")
-    payload = _PARTIAL_SSE + f'event: {event}\ndata: {{"type":"{event}"}}\n\n'.encode()
+    payload = _PARTIAL_SSE + _terminal_frame(event)
     tag = {"response.completed": "1", "response.incomplete": "2", "response.failed": "3"}[event]
     status, body = _post(
         monkeypatch,
@@ -842,31 +848,25 @@ def test_downstream_close_after_terminal_frame_keeps_the_outcome(
         ("response.failed", "response_failed", "response_failed", False),
     ],
 )
-def test_cancel_while_the_terminal_frame_is_committed_keeps_the_outcome(
+@pytest.mark.asyncio
+async def test_cancel_while_the_terminal_frame_is_committed_keeps_the_outcome(
     monkeypatch: pytest.MonkeyPatch,
     event: str,
     result: str,
     outcome: str,
     success: bool,
 ) -> None:
-    """Cancellation at the terminal yield must not replace the finished attempt."""
+    """Cancellation after the terminal body is sent must keep the finished attempt.
+
+    AR51-032: drive ASGI directly with a bounded wait — TestClient.stream can hang
+    when CancelledError is raised inside the streaming iterator.
+    """
     metrics.reset_model_health_for_tests()
     metrics.note_model_attempt("upstream_connect_timeout", 0.01)
     last_success = _sample(metrics.LAST_UPSTREAM_SUCCESS)
     before = _sample(metrics.REQUESTS, result=result)
     before_outcome = _sample(metrics.MODEL_ATTEMPTS, outcome=outcome)
     payload = _PARTIAL_SSE + _terminal_frame(event)
-    forwarded = {"n": 0}
-    child = metrics.BYTES.labels(direction="out")
-    original_inc = child.inc
-
-    def inc(amount: float = 1) -> None:
-        original_inc(amount)
-        forwarded["n"] += int(amount)
-        if forwarded["n"] >= len(payload):
-            raise asyncio.CancelledError()
-
-    monkeypatch.setattr(child, "inc", inc)
 
     class _Transport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -884,28 +884,58 @@ def test_cancel_while_the_terminal_frame_is_committed_keeps_the_outcome(
             http=httpx.AsyncClient(transport=_Transport(), http2=False, follow_redirects=False),
         )
         token = _issue(client, jid)
-        try:
-            with client.stream(
-                "POST",
-                "/v1/responses",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                    "Accept": "text/event-stream",
-                },
-                content=b'{"model":"x","stream":true}',
-            ) as response:
-                assert response.status_code == 200
-                try:
-                    b"".join(response.iter_bytes())
-                except (asyncio.CancelledError, concurrent.futures.CancelledError):
-                    pass
-        finally:
-            import anyio
+        body = b'{"model":"x","stream":true}'
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/responses",
+            "raw_path": b"/v1/responses",
+            "query_string": b"",
+            "headers": [
+                (b"authorization", f"Bearer {token}".encode()),
+                (b"content-type", b"application/json"),
+                (b"accept", b"text/event-stream"),
+                (b"content-length", str(len(body)).encode()),
+                (b"host", b"test"),
+            ],
+            "client": ("testclient", 50000),
+            "server": ("testserver", 80),
+            "root_path": "",
+        }
+        incoming = [{"type": "http.request", "body": body, "more_body": False}]
 
-            anyio.run(client.app.state.http.aclose)
+        async def receive():
+            if incoming:
+                return incoming.pop(0)
+            await asyncio.sleep(60)
+            return {"type": "http.disconnect"}
+
+        received = bytearray()
+        terminal_seen = asyncio.Event()
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                received.extend(message.get("body") or b"")
+                if len(received) >= len(payload):
+                    terminal_seen.set()
+
+        task = asyncio.create_task(client.app(scope, receive, send))
+        try:
+            await asyncio.wait_for(terminal_seen.wait(), timeout=5)
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            await client.app.state.http.aclose()
             client.app.state.http = old
-    assert forwarded["n"] >= len(payload)
+    assert bytes(received).startswith(payload) or payload in received
     assert _sample(metrics.REQUESTS, result=result) == before + 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome=outcome) == before_outcome + 1
     assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
@@ -944,10 +974,6 @@ class _ChunksThenIdleTransport(httpx.AsyncBaseTransport):
         )
 
 
-def _terminal_frame(event: str) -> bytes:
-    return f'event: {event}\ndata: {{"type":"{event}"}}\n\n'.encode()
-
-
 def _split_terminal(event: str, split: str) -> list[bytes]:
     frame = _terminal_frame(event)
     if split == "after_event":
@@ -970,11 +996,13 @@ def _decoy_frame() -> bytes:
 
 def test_sse_terminal_waits_for_a_complete_frame() -> None:
     seen = _SseTerminals()
-    seen.feed(b"event: response.completed\n")
+    frame = _terminal_frame("response.completed")
+    seen.feed(frame[: len(b"event: response.completed\n")])
     assert seen.terminal == ""
-    seen.feed(b'data: {"type":"response.com')
+    mid = frame.index(b"completed") + 4
+    seen.feed(frame[len(b"event: response.completed\n") : mid])
     assert seen.terminal == ""
-    seen.feed(b'pleted"}\n\n')
+    seen.feed(frame[mid:])
     assert seen.terminal == "response.completed"
 
     decoy = _SseTerminals()
@@ -1050,6 +1078,36 @@ def test_terminal_sse_split_across_chunks_is_forwarded_whole(
         assert _sample(metrics.MODEL_ATTEMPTS, outcome=outcome) >= 1
 
 
+def test_sse_rate_limit_error_event_is_not_a_connectivity_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AR51-033: structured SSE error events must not become stream_disconnect."""
+    metrics.reset_model_health_for_tests()
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    before_disconnect = _sample(metrics.REQUESTS, result="stream_disconnect")
+    before_rate = _sample(metrics.MODEL_ATTEMPTS, outcome="rate_limit")
+    before_result = _sample(metrics.REQUESTS, result="upstream_rate_limit")
+    last_success = _sample(metrics.LAST_UPSTREAM_SUCCESS)
+    error_frame = (
+        b"event: error\n"
+        b'data: {"type":"error","error":{"type":"rate_limit_error",'
+        b'"code":"rate_limit_exceeded","message":"slow down"}}\n\n'
+    )
+    status, body = _post(
+        monkeypatch,
+        _Status(200, _PARTIAL_SSE + error_frame, content_type="text/event-stream"),
+        jid="p" * 32,
+        stream=True,
+    )
+    assert status == 200
+    assert b"rate_limit_exceeded" in body
+    assert _sample(metrics.REQUESTS, result="upstream_rate_limit") == before_result + 1
+    assert _sample(metrics.REQUESTS, result="stream_disconnect") == before_disconnect
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="rate_limit") == before_rate + 1
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+    assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
+
+
 def test_marker_text_inside_a_delta_is_not_a_terminal_event(monkeypatch: pytest.MonkeyPatch) -> None:
     metrics.reset_model_health_for_tests()
     before_ok = _sample(metrics.REQUESTS, result="ok")
@@ -1087,24 +1145,14 @@ def test_marker_text_does_not_end_the_stream_before_the_real_event(
     assert _sample(metrics.LAST_UPSTREAM_SUCCESS) > 0
 
 
-def test_stream_cancel_after_headers_is_not_success(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+async def test_stream_cancel_after_headers_is_not_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-032: cancel after headers via ASGI — must not count as a successful model call."""
     metrics.reset_model_health_for_tests()
     metrics.note_model_attempt("upstream_connect_timeout", 0.01)
     streak = _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES)
     last_success = _sample(metrics.LAST_UPSTREAM_SUCCESS)
     before_ok = _sample(metrics.REQUESTS, result="ok")
-    calls = {"n": 0}
-    from app.model_proxy import proxy as proxy_mod
-
-    real = proxy_mod._anext_or_invalidated
-
-    async def cancel_on_next_chunk(aiter, rec, wait):
-        calls["n"] += 1
-        if calls["n"] > 1:
-            raise asyncio.CancelledError()
-        return await real(aiter, rec, wait)
-
-    monkeypatch.setattr(proxy_mod, "_anext_or_invalidated", cancel_on_next_chunk)
 
     class _QuietStream(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -1120,26 +1168,58 @@ def test_stream_cancel_after_headers_is_not_success(monkeypatch: pytest.MonkeyPa
             http=httpx.AsyncClient(transport=_QuietStream(), http2=False, follow_redirects=False),
         )
         token = _issue(client, "4" * 32)
-        try:
-            with pytest.raises((asyncio.CancelledError, concurrent.futures.CancelledError)):
-                with client.stream(
-                    "POST",
-                    "/v1/responses",
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Content-Type": "application/json",
-                        "Accept": "text/event-stream",
-                    },
-                    content=b'{"model":"x","stream":true}',
-                ) as response:
-                    assert response.status_code == 200
-                    b"".join(response.iter_bytes())
-        finally:
-            import anyio
+        body = b'{"model":"x","stream":true}'
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/responses",
+            "raw_path": b"/v1/responses",
+            "query_string": b"",
+            "headers": [
+                (b"authorization", f"Bearer {token}".encode()),
+                (b"content-type", b"application/json"),
+                (b"accept", b"text/event-stream"),
+                (b"content-length", str(len(body)).encode()),
+                (b"host", b"test"),
+            ],
+            "client": ("testclient", 50000),
+            "server": ("testserver", 80),
+            "root_path": "",
+        }
+        incoming = [{"type": "http.request", "body": body, "more_body": False}]
 
-            anyio.run(client.app.state.http.aclose)
+        async def receive():
+            if incoming:
+                return incoming.pop(0)
+            await asyncio.sleep(60)
+            return {"type": "http.disconnect"}
+
+        headers_sent = asyncio.Event()
+        first_body = asyncio.Event()
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                headers_sent.set()
+            if message["type"] == "http.response.body" and message.get("body"):
+                first_body.set()
+
+        task = asyncio.create_task(client.app(scope, receive, send))
+        try:
+            await asyncio.wait_for(headers_sent.wait(), timeout=5)
+            await asyncio.wait_for(first_body.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            await client.app.state.http.aclose()
             client.app.state.http = old
-    assert calls["n"] >= 2
     assert _sample(metrics.REQUESTS, result="ok") == before_ok
     assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == streak
     assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
@@ -1313,32 +1393,47 @@ async def test_disconnect_after_headers_releases_slot_and_lease(monkeypatch: pyt
 def test_event_name_without_data_is_not_a_terminal_success() -> None:
     from app.model_proxy.proxy import _frame_terminal
 
-    assert _frame_terminal(b"event: response.completed\n\n") == ""
+    assert _frame_terminal(b"event: response.completed\n\n") == ("", "")
+    assert _frame_terminal(_terminal_frame("response.completed").rstrip(b"\n") + b"\n\n")[0] == ("response.completed")
+    # Type-only / empty / malformed / conflicting payloads are not successes.
+    assert _frame_terminal(b"event: response.completed\ndata:\n\n") == ("", "")
+    assert _frame_terminal(b"event: response.completed\ndata: \n\n") == ("", "")
+    assert _frame_terminal(b"event: response.completed\ndata: not-json\n\n") == ("", "")
     assert _frame_terminal(b'event: response.completed\ndata: {"type":"response.completed"}\n\n') == (
-        "response.completed"
+        "",
+        "",
     )
-    # Empty / malformed / conflicting payloads are not successes.
-    assert _frame_terminal(b"event: response.completed\ndata:\n\n") == ""
-    assert _frame_terminal(b"event: response.completed\ndata: \n\n") == ""
-    assert _frame_terminal(b"event: response.completed\ndata: not-json\n\n") == ""
-    assert _frame_terminal(b'event: response.completed\ndata: {"type":"response.failed"}\n\n') == ""
-    assert _frame_terminal(b'data: {"type":"response.completed"}\n\n') == "response.completed"
+    assert _frame_terminal(
+        b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r","status":"failed"}}\n\n'
+    ) == ("", "")
+    assert _frame_terminal(
+        b'event: response.completed\ndata: {"type":"response.failed","response":{"id":"r","status":"failed"}}\n\n'
+    ) == ("", "")
+    ok = {
+        "type": "response.completed",
+        "response": {"id": "r1", "status": "completed"},
+    }
+    assert _frame_terminal(b"data: " + json.dumps(ok).encode() + b"\n\n") == (
+        "response.completed",
+        "",
+    )
 
 
 def test_unterminated_sse_scan_advances_without_rescan() -> None:
-    """Cursor only advances as a near-cap frame grows; no quadratic rescan."""
+    """Cursor advances to the searched end; small chunks stay linear."""
     from app.model_proxy.proxy import _MAX_SSE_FRAME_BYTES, _find_sse_frame
 
     seen = _SseTerminals()
     chunk = b"x" * 256
     last_cursor = -1
-    for _ in range(8):
+    for i in range(8):
         seen.feed(chunk)
-        assert seen._cursor >= last_cursor
+        assert seen._cursor == len(seen._buf)
+        assert seen._cursor > last_cursor
         last_cursor = seen._cursor
         assert _find_sse_frame(seen._buf) is None
+        assert len(seen._buf) == (i + 1) * len(chunk)
     assert not seen.overflow
-    assert len(seen._buf) == 8 * len(chunk)
     # Cap still trips when the unfinished frame grows without a delimiter.
     while not seen.overflow:
         seen.feed(chunk)
@@ -1346,28 +1441,55 @@ def test_unterminated_sse_scan_advances_without_rescan() -> None:
     assert seen._cursor == 0
     assert seen._line_start == 0
     # Sanity: a complete frame after a cleared overflow stays rejected.
-    seen.feed(b'event: response.completed\ndata: {"type":"response.completed"}\n\n')
+    seen.feed(_terminal_frame("response.completed"))
     assert seen.overflow
     assert seen.terminal == ""
     _ = _MAX_SSE_FRAME_BYTES
 
 
 def test_sse_mixed_line_endings_still_terminate() -> None:
-    """AR51-027: LF data line + CRLF blank line (and the reverse) close a frame."""
+    """LF/CRLF mixes and bare-CR-at-EOF close a frame."""
+    payload = {
+        "type": "response.completed",
+        "response": {"id": "resp_test", "status": "completed"},
+    }
+    data = json.dumps(payload, separators=(",", ":")).encode()
+
     mixed = _SseTerminals()
-    mixed.feed(b'event: response.completed\ndata: {"type":"response.completed"}\n\r\n')
+    mixed.feed(b"event: response.completed\ndata: " + data + b"\n\r\n")
     assert mixed.terminal == "response.completed"
 
     reverse = _SseTerminals()
-    reverse.feed(b'event: response.completed\r\ndata: {"type":"response.completed"}\r\n\n')
+    reverse.feed(b"event: response.completed\r\ndata: " + data + b"\r\n\n")
     assert reverse.terminal == "response.completed"
 
-    # Split across chunks: LF ends the data line; CRLF blank line arrives later.
     split = _SseTerminals()
-    split.feed(b'event: response.completed\ndata: {"type":"response.completed"}\n')
+    split.feed(b"event: response.completed\ndata: " + data + b"\n")
     assert split.terminal == ""
     split.feed(b"\r\n")
     assert split.terminal == "response.completed"
+
+    # Bare CR blank line at end of buffer is held for a possible LF until EOF.
+    bare = _SseTerminals()
+    bare.feed(b"event: response.completed\rdata: " + data + b"\r\r")
+    assert bare.terminal == ""
+    bare.flush_eof()
+    assert bare.terminal == "response.completed"
+
+    deferred = _SseTerminals()
+    deferred.feed(b"event: response.completed\rdata: " + data + b"\r")
+    assert deferred.terminal == ""
+    deferred.feed(b"\r")
+    assert deferred.terminal == ""
+    deferred.flush_eof()
+    assert deferred.terminal == "response.completed"
+
+    # CRLF blank line split across chunks: CR held, then LF completes it.
+    crlf_split = _SseTerminals()
+    crlf_split.feed(b"event: response.completed\ndata: " + data + b"\n\r")
+    assert crlf_split.terminal == ""
+    crlf_split.feed(b"\n")
+    assert crlf_split.terminal == "response.completed"
 
 
 def test_attempt_metrics_labels_exist_after_init() -> None:

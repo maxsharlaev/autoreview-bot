@@ -64,14 +64,19 @@ _STRIP_RESPONSE_HEADERS = _HOP_BY_HOP | {
 }
 
 # Responses API terminal events. EOF before a complete one of them is a broken stream.
-# completed is a real success; incomplete and failed finished normally and are not connectivity failures.
-# A frame counts only after its terminating blank line. Marker text inside another event does not.
-_SSE_TERMINAL_RANK = {"response.completed": 3, "response.failed": 2, "response.incomplete": 1}
+# completed is a real success; incomplete, failed, and structured error finished normally
+# and are not connectivity failures. A frame counts only after its terminating blank line.
+_SSE_TERMINAL_RANK = {
+    "response.completed": 3,
+    "response.failed": 2,
+    "response.incomplete": 1,
+    "error": 2,
+}
 # One event with no blank line must not grow toward the per-job byte cap.
 _MAX_SSE_FRAME_BYTES = 1024 * 1024
 
 
-def _sse_line_end(buf: bytearray | bytes, at: int) -> int | None:
+def _sse_line_end(buf: bytearray | bytes, at: int, *, eof: bool = False) -> int | None:
     """Index after the line terminator at ``at``, or ``None`` if incomplete."""
     if at >= len(buf):
         return None
@@ -81,8 +86,8 @@ def _sse_line_end(buf: bytearray | bytes, at: int) -> int | None:
         if at + 1 < len(buf) and buf[at + 1] == 0x0A:
             return at + 2
         if at + 1 == len(buf):
-            # Final CR may still become CRLF when the next chunk arrives.
-            return None
+            # Final CR may still become CRLF when another chunk arrives.
+            return at + 1 if eof else None
         return at + 1
     return None
 
@@ -93,16 +98,14 @@ def _find_sse_frame(buf: bytearray, *, start: int = 0) -> tuple[int, int] | None
     SSE ends a frame on an empty line. Line endings may be LF, CR, or CRLF, and
     consecutive lines may mix them (``data…\\n`` + blank ``\\r\\n`` → ``\\n\\r\\n``).
     ``start`` is ignored: the unfinished-frame buffer always begins at index 0.
-    A trailing CR waits for a possible LF before it is treated as a bare CR.
+    Trailing bare CR is accepted (complete-buffer helper / EOF).
     """
     del start
     line_start = 0
     i = 0
     while i < len(buf):
-        end = _sse_line_end(buf, i)
+        end = _sse_line_end(buf, i, eof=True)
         if end is None:
-            if buf[i] in (0x0A, 0x0D):
-                return None
             next_break = len(buf)
             for needle in (b"\n", b"\r"):
                 idx = buf.find(needle, i + 1)
@@ -129,12 +132,34 @@ def _sse_field(line: bytes, name: bytes) -> bytes | None:
     return value
 
 
-def _frame_terminal(frame: bytes) -> str:
-    """Terminal Responses event name, or empty.
+def _classify_sse_error(payload: dict) -> str:
+    """Map a structured SSE error payload to a non-connectivity result label."""
+    err = payload.get("error")
+    if isinstance(err, dict):
+        code = str(err.get("code") or err.get("type") or "").lower()
+        message = str(err.get("message") or "").lower()
+    else:
+        code = str(payload.get("code") or "").lower()
+        message = str(payload.get("message") or "").lower()
+    blob = f"{code} {message}"
+    if "insufficient_quota" in blob or "exceeded your current quota" in blob:
+        return "upstream_quota"
+    if "rate_limit" in blob or code in {"rate_limit_exceeded", "rate_limit_error"}:
+        return "upstream_rate_limit"
+    if any(
+        needle in blob for needle in ("invalid_api_key", "authentication", "unauthorized", "invalid_auth")
+    ) or code in {"invalid_api_key", "unauthorized"}:
+        return "upstream_auth"
+    return "upstream_status"
 
-    Requires a JSON ``data`` payload whose ``type`` is a known terminal event.
-    An ``event:`` field, when present, must agree with that ``type``. Empty or
-    malformed data does not count as a finished model call.
+
+def _frame_terminal(frame: bytes) -> tuple[str, str]:
+    """Return ``(terminal_name, error_result)`` for a finished SSE frame.
+
+    Terminal Responses events need a JSON ``data`` object with matching ``type``,
+    a ``response`` object, and a ``status`` consistent with the event. Structured
+    ``error`` events need a decodeable payload; ``error_result`` carries the
+    classified non-connectivity label. Empty or malformed data is not terminal.
     """
     event_name = ""
     data_parts: list[bytes] = []
@@ -150,19 +175,29 @@ def _frame_terminal(frame: bytes) -> str:
         if data_value is not None:
             data_parts.append(data_value)
     if not data_parts:
-        return ""
+        return "", ""
     try:
         payload = json.loads(b"\n".join(data_parts))
     except (json.JSONDecodeError, UnicodeError):
-        return ""
+        return "", ""
     if not isinstance(payload, dict):
-        return ""
+        return "", ""
     kind = payload.get("type")
-    if not isinstance(kind, str) or kind not in _SSE_TERMINAL_RANK:
-        return ""
-    if event_name and event_name != kind:
-        return ""
-    return kind
+    if not isinstance(kind, str):
+        kind = event_name if event_name in _SSE_TERMINAL_RANK else ""
+    if event_name and kind and event_name != kind:
+        return "", ""
+    if kind == "error" or event_name == "error":
+        return "error", _classify_sse_error(payload)
+    if kind not in _SSE_TERMINAL_RANK:
+        return "", ""
+    response_obj = payload.get("response")
+    if not isinstance(response_obj, dict):
+        return "", ""
+    expected_status = kind.removeprefix("response.")
+    if response_obj.get("status") != expected_status:
+        return "", ""
+    return kind, ""
 
 
 class _SseTerminals:
@@ -171,8 +206,10 @@ class _SseTerminals:
     The unfinished frame lives in one ``bytearray``. An event that passes
     ``_MAX_SSE_FRAME_BYTES`` without a blank line is discarded and ``overflow``
     is set, so a provider that never sends a delimiter cannot pin the process.
-    Line parsing is incremental: ``_cursor`` only advances, including across
-    mixed LF/CRLF endings split between HTTP chunks.
+    Line parsing is incremental: ``_cursor`` only advances across new bytes,
+    including mixed LF/CRLF endings split between HTTP chunks. Call
+    ``flush_eof`` when the upstream stream ends so a trailing bare CR can close
+    the frame.
     """
 
     def __init__(self) -> None:
@@ -180,11 +217,28 @@ class _SseTerminals:
         self._line_start = 0
         self._cursor = 0
         self.terminal = ""
+        self.error_result = ""
         self.overflow = False
 
     def _reset_scan(self) -> None:
         self._line_start = 0
         self._cursor = 0
+
+    def _commit_frame(self, frame: bytes) -> None:
+        name, error_result = _frame_terminal(frame)
+        if _SSE_TERMINAL_RANK.get(name, 0) > _SSE_TERMINAL_RANK.get(self.terminal, 0):
+            self.terminal = name
+            self.error_result = error_result if name == "error" else ""
+
+    def _accept_line_end(self, end: int) -> None:
+        if self._cursor == self._line_start:
+            frame = bytes(self._buf[: self._line_start])
+            del self._buf[:end]
+            self._reset_scan()
+            self._commit_frame(frame)
+            return
+        self._line_start = end
+        self._cursor = end
 
     def feed(self, piece: bytes) -> None:
         if self.overflow or not piece:
@@ -212,19 +266,26 @@ class _SseTerminals:
                         self.overflow = True
                         self._buf.clear()
                         self._reset_scan()
+                        return
+                    # Whole prefix already searched; only new bytes need work.
+                    self._cursor = len(self._buf)
                     return
                 self._cursor = next_break
                 continue
-            if self._cursor == self._line_start:
-                frame = bytes(self._buf[: self._line_start])
-                del self._buf[:end]
-                self._reset_scan()
-                name = _frame_terminal(frame)
-                if _SSE_TERMINAL_RANK.get(name, 0) > _SSE_TERMINAL_RANK.get(self.terminal, 0):
-                    self.terminal = name
-                continue
-            self._line_start = end
-            self._cursor = end
+            self._accept_line_end(end)
+
+    def flush_eof(self) -> None:
+        """Accept a deferred trailing bare CR once the upstream stream has ended."""
+        if self.overflow:
+            return
+        while self._cursor < len(self._buf):
+            end = _sse_line_end(self._buf, self._cursor, eof=True)
+            if end is None:
+                return
+            before = (self._line_start, self._cursor, len(self._buf))
+            self._accept_line_end(end)
+            if (self._line_start, self._cursor, len(self._buf)) == before:
+                return
 
 
 def allowlist_check(request: Request) -> str | None:
@@ -723,6 +784,15 @@ async def forward_responses(
                 if result_label == "ok":
                     result_label = "response_failed"
                 return result_label == "response_failed"
+            if terminal == "error":
+                if result_label == "ok":
+                    result_label = seen.error_result or "upstream_status"
+                return result_label in {
+                    "upstream_rate_limit",
+                    "upstream_quota",
+                    "upstream_auth",
+                    "upstream_status",
+                }
             return False
 
         try:
@@ -730,6 +800,7 @@ async def forward_responses(
                 try:
                     chunk = await _next_chunk(aiter)
                 except TimeoutError as exc:
+                    seen.flush_eof()
                     if _keep_terminal():
                         return
                     kind = str(exc) or "timeout"
@@ -743,6 +814,7 @@ async def forward_responses(
                         result_label = "upstream_timeout"
                     return
                 except httpx.HTTPError as exc:
+                    seen.flush_eof()
                     if _keep_terminal():
                         return
                     # Headers were already sent, so the HTTP status cannot change.
@@ -757,6 +829,7 @@ async def forward_responses(
                     )
                     return
                 if chunk is None:
+                    seen.flush_eof()
                     if not store.still_valid(rec):
                         result_label = "expired"
                     elif not _keep_terminal() and result_label == "ok":
