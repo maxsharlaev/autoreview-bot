@@ -146,8 +146,10 @@ def test_classify_timeout_and_transport_subtypes() -> None:
 
 
 def test_classify_status_keeps_auth_quota_and_rate_limit_apart() -> None:
-    assert classify_upstream_status(200, b"{}") == ("ok", "ok")
-    assert classify_upstream_status(204, b"") == ("ok", "ok")
+    assert classify_upstream_status(200, b"{}") == ("upstream_status", "client_error")
+    assert classify_upstream_status(204, b"") == ("upstream_status", "client_error")
+    assert classify_upstream_status(200, b"<html>nope</html>") == ("upstream_status", "client_error")
+    assert classify_upstream_status(200, b'{"status":"queued"}') == ("upstream_status", "client_error")
     assert classify_upstream_status(200, b'{"status":"completed"}') == ("ok", "ok")
     assert classify_upstream_status(200, b'{"status":"incomplete"}') == (
         "response_incomplete",
@@ -915,26 +917,37 @@ async def test_cancel_while_the_terminal_frame_is_committed_keeps_the_outcome(
 
         received = bytearray()
         terminal_seen = asyncio.Event()
+        allow_send = asyncio.Event()
+        cancelled = {"ok": False}
 
         async def send(message):
             if message["type"] == "http.response.body":
                 received.extend(message.get("body") or b"")
                 if len(received) >= len(payload):
                     terminal_seen.set()
+                    # Block here so cancel lands during the terminal body send,
+                    # not after a normal completion (AR51-038).
+                    await allow_send.wait()
 
         task = asyncio.create_task(client.app(scope, receive, send))
         try:
             await asyncio.wait_for(terminal_seen.wait(), timeout=5)
+            # Let send reach allow_send.wait() after setting terminal_seen.
+            await asyncio.sleep(0)
+            assert not task.done()
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=5)
+            cancelled["ok"] = True
         finally:
+            allow_send.set()
             if not task.done():
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
             await client.app.state.http.aclose()
             client.app.state.http = old
+    assert cancelled["ok"]
     assert bytes(received).startswith(payload) or payload in received
     assert _sample(metrics.REQUESTS, result=result) == before + 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome=outcome) == before_outcome + 1
@@ -1108,6 +1121,71 @@ def test_sse_rate_limit_error_event_is_not_a_connectivity_failure(
     assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
 
 
+def test_sse_server_error_event_counts_as_upstream_5xx(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-036: structured SSE server_error is connectivity evidence, not client_error."""
+    metrics.reset_model_health_for_tests()
+    before_5xx = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx")
+    before_client = _sample(metrics.MODEL_ATTEMPTS, outcome="client_error")
+    error_frame = (
+        b"event: error\n"
+        b'data: {"type":"error","error":{"type":"server_error",'
+        b'"code":"server_error","message":"upstream boom"}}\n\n'
+    )
+    status, body = _post(
+        monkeypatch,
+        _Status(200, _PARTIAL_SSE + error_frame, content_type="text/event-stream"),
+        jid="q" * 32,
+        stream=True,
+    )
+    assert status == 200
+    assert b"server_error" in body
+    assert _sample(metrics.REQUESTS, result="upstream_5xx") >= 1
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") == before_5xx + 1
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="client_error") == before_client
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 1
+    assert _sample(metrics.LAST_UPSTREAM_FAILURE) > 0
+
+
+def test_large_sse_terminal_within_job_budget_is_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-034: a valid terminal above the old 1 MiB inspector limit still succeeds."""
+    metrics.reset_model_health_for_tests()
+    before_ok = _sample(metrics.REQUESTS, result="ok")
+    pad = "x" * (2 * 1024 * 1024)
+    payload = {
+        "type": "response.completed",
+        "response": {"id": "resp_big", "status": "completed", "pad": pad},
+    }
+    frame = b"event: response.completed\ndata: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n"
+    assert len(frame) > 1024 * 1024
+    status, body = _post(
+        monkeypatch,
+        _Status(200, _PARTIAL_SSE + frame, content_type="text/event-stream"),
+        jid="r" * 32,
+        stream=True,
+        PROXY_MAX_BYTES_PER_JOB="8000000",
+    )
+    assert status == 200
+    assert b"resp_big" in body
+    assert _sample(metrics.REQUESTS, result="ok") == before_ok + 1
+    assert _sample(metrics.LAST_UPSTREAM_SUCCESS) > 0
+
+
+def test_nonstream_queued_or_malformed_2xx_is_not_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-037: queued / HTML / empty 2xx must not advance last-success."""
+    metrics.reset_model_health_for_tests()
+    last_success = _sample(metrics.LAST_UPSTREAM_SUCCESS)
+    for jid, body in (
+        ("s" * 32, b'{"status":"queued","id":"resp_q"}'),
+        ("t" * 32, b"<html>error</html>"),
+        ("u" * 32, b""),
+    ):
+        status, got = _post(monkeypatch, _Status(200, body), jid=jid)
+        assert status == 200
+        assert got == body
+        assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
+        assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+
+
 def test_marker_text_inside_a_delta_is_not_a_terminal_event(monkeypatch: pytest.MonkeyPatch) -> None:
     metrics.reset_model_health_for_tests()
     before_ok = _sample(metrics.REQUESTS, result="ok")
@@ -1255,8 +1333,9 @@ def test_cancelled_request_is_not_classified(monkeypatch: pytest.MonkeyPatch) ->
 
 class _Unterminated(httpx.AsyncByteStream):
     async def __aiter__(self):
+        # Exceed the unfinished-frame inspector (16 MiB) without a blank line.
         chunk = b"x" * 65536
-        for _ in range(20):
+        for _ in range(260):
             yield chunk
 
     async def aclose(self) -> None:
@@ -1278,7 +1357,7 @@ def test_unterminated_sse_stream_is_a_protocol_failure(monkeypatch: pytest.Monke
 
     with _open_proxy(
         monkeypatch,
-        PROXY_MAX_BYTES_PER_JOB="4000000",
+        PROXY_MAX_BYTES_PER_JOB="20000000",
         PROXY_STREAM_IDLE_TIMEOUT_SECONDS="5",
     ) as client:
         assert isinstance(client, TestClient)
@@ -1421,10 +1500,10 @@ def test_event_name_without_data_is_not_a_terminal_success() -> None:
 
 def test_unterminated_sse_scan_advances_without_rescan() -> None:
     """Cursor advances to the searched end; small chunks stay linear."""
-    from app.model_proxy.proxy import _MAX_SSE_FRAME_BYTES, _find_sse_frame
+    from app.model_proxy.proxy import _MAX_SSE_FRAME_BYTES, _find_sse_frame, _next_line_break
 
     seen = _SseTerminals()
-    chunk = b"x" * 256
+    chunk = b"x" * (256 * 1024)
     last_cursor = -1
     for i in range(8):
         seen.feed(chunk)
@@ -1445,6 +1524,16 @@ def test_unterminated_sse_scan_advances_without_rescan() -> None:
     assert seen.overflow
     assert seen.terminal == ""
     _ = _MAX_SSE_FRAME_BYTES
+
+    # Many short LF-only lines in one chunk: a single forward search per line.
+    busy = _SseTerminals()
+    many = b"".join(f"data: {i}\n\n".encode() for i in range(2000))
+    before = many.find(b"\n")
+    assert before != -1
+    assert _next_line_break(many, 0) == before
+    busy.feed(many)
+    assert not busy.overflow
+    assert busy.terminal == ""
 
 
 def test_sse_mixed_line_endings_still_terminate() -> None:

@@ -58,7 +58,11 @@ CONSECUTIVE_UPSTREAM_FAILURES = Gauge(
 )
 LAST_UPSTREAM_SUCCESS = Gauge(
     "model_proxy_last_upstream_success_timestamp_seconds",
-    "Unix time of the last completed 2xx. Stays 0 until one is observed.",
+    "Unix time of the last completed Responses success. Stays 0 until one is observed.",
+)
+LAST_UPSTREAM_FAILURE = Gauge(
+    "model_proxy_last_upstream_failure_timestamp_seconds",
+    "Unix time of the last connectivity failure attempt. Stays 0 until one is observed.",
 )
 
 # outcome label -> counts toward the connectivity-failure streak
@@ -106,6 +110,7 @@ def reset_model_health_for_tests() -> None:
     _consecutive = 0
     CONSECUTIVE_UPSTREAM_FAILURES.set(0)
     LAST_UPSTREAM_SUCCESS.set(0)
+    LAST_UPSTREAM_FAILURE.set(0)
     init_attempt_metrics()
 
 
@@ -120,10 +125,11 @@ def note_model_attempt(result: str, duration_s: float) -> None:
     MODEL_ATTEMPTS.labels(outcome=outcome).inc()
     if outcome in _FAILURE_OUTCOMES:
         _consecutive += 1
+        LAST_UPSTREAM_FAILURE.set(time.time())
     else:
         # Auth, quota, rate limit, other 4xx, and a finished incomplete or failed
         # response prove the provider answered. That ends the outage streak.
-        # Only a completed 2xx is a successful model call.
+        # Only a completed Responses result is a successful model call.
         _consecutive = 0
         if outcome == "ok":
             LAST_UPSTREAM_SUCCESS.set(time.time())

@@ -113,27 +113,31 @@ def classify_transport(exc: BaseException) -> tuple[str, str, int, str]:
 def classify_upstream_status(status: int, body: bytes = b"") -> tuple[str, str]:
     """Return ``(result_label, attempt_outcome)`` for a completed upstream HTTP status.
 
-    Only a Responses ``status: completed`` (or a 2xx body without a model status)
-    is ``ok``. A 2xx with ``status: incomplete`` / ``failed`` matches the SSE
-    outcomes and does not advance last-success. 3xx is not followed (the client
-    disables redirects) and is ``client_error``, not a model success. 401 and 403
-    are connectivity evidence. Other completed 4xx responses are ``client_error``
-    so they stay in the attempt denominator without counting as a connectivity
-    failure.
+    Only a Responses JSON body with ``status: completed`` is ``ok``. Queued /
+    in-progress / missing status, malformed JSON, and empty 2xx bodies are not
+    successful model calls. ``incomplete`` / ``failed`` match the SSE outcomes
+    and do not advance last-success. 3xx is not followed (the client disables
+    redirects) and is ``client_error``. 401 and 403 are connectivity evidence.
+    Other completed 4xx responses are ``client_error`` so they stay in the
+    attempt denominator without counting as a connectivity failure.
     """
     if 200 <= status < 300:
-        if body:
-            try:
-                payload = json.loads(body)
-            except (json.JSONDecodeError, UnicodeError):
-                payload = None
-            if isinstance(payload, dict):
-                model_status = payload.get("status")
-                if model_status == "incomplete":
-                    return "response_incomplete", "incomplete"
-                if model_status == "failed":
-                    return "response_failed", "response_failed"
-        return "ok", "ok"
+        if not body:
+            return "upstream_status", "client_error"
+        try:
+            payload = json.loads(body)
+        except (json.JSONDecodeError, UnicodeError):
+            return "upstream_status", "client_error"
+        if not isinstance(payload, dict):
+            return "upstream_status", "client_error"
+        model_status = payload.get("status")
+        if model_status == "completed":
+            return "ok", "ok"
+        if model_status == "incomplete":
+            return "response_incomplete", "incomplete"
+        if model_status == "failed":
+            return "response_failed", "response_failed"
+        return "upstream_status", "client_error"
     if 300 <= status < 400:
         return "upstream_redirect", "client_error"
     if status in (401, 403):

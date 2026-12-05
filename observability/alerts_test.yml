@@ -110,6 +110,9 @@ tests:
     input_series:
       - series: 'model_proxy_consecutive_upstream_failures{job="open-pr-review-model-proxy"}'
         values: '3x10'
+      # Fresh failure evidence within the 10-minute window (eval_time 6m → ~now-1m).
+      - series: 'model_proxy_last_upstream_failure_timestamp_seconds{job="open-pr-review-model-proxy"}'
+        values: '300x10'
     alert_rule_test:
       - eval_time: 6m
         alertname: OpenPrReviewModelProxyConsecutiveFailures
@@ -118,12 +121,14 @@ tests:
               severity: page
             exp_annotations:
               summary: Model provider connection is failing
-              description: Three or more real model attempts in a row failed on timeout, transport, upstream 5xx, or a broken stream. A completed provider response that is not one of those resets the streak, including auth, quota, rate limit, other 4xx, and a finished incomplete or failed response. That reset is not a successful model call. The gauge also resets to 0 when model-proxy restarts. No traffic does not fire it. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
+              description: Three or more real model attempts in a row failed on timeout, transport, upstream 5xx, or a broken stream, and at least one such failure was observed in the last 10 minutes. A completed provider response that is not one of those resets the streak, including auth, quota, rate limit, other 4xx, and a finished incomplete or failed response. That reset is not a successful model call. The gauges also reset to 0 when model-proxy restarts. Idle traffic after a recovered streak does not page. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
 
   - interval: 1m
     input_series:
       - series: 'model_proxy_consecutive_upstream_failures{job="open-pr-review-model-proxy"}'
         values: '5 5 5 0 0 0 0 0 0 0'
+      - series: 'model_proxy_last_upstream_failure_timestamp_seconds{job="open-pr-review-model-proxy"}'
+        values: '60 60 60 60 60 60 60 60 60 60'
     alert_rule_test:
       - eval_time: 6m
         alertname: OpenPrReviewModelProxyConsecutiveFailures
@@ -134,8 +139,22 @@ tests:
     input_series:
       - series: 'model_proxy_consecutive_upstream_failures{job="open-pr-review-model-proxy"}'
         values: '1 2 0 1 1 1 1 1 1 1'
+      - series: 'model_proxy_last_upstream_failure_timestamp_seconds{job="open-pr-review-model-proxy"}'
+        values: '300x10'
     alert_rule_test:
       - eval_time: 6m
+        alertname: OpenPrReviewModelProxyConsecutiveFailures
+        exp_alerts: []
+
+  # Stale streak after a burst: gauge stays >= 3 but last failure is older than 10m.
+  - interval: 1m
+    input_series:
+      - series: 'model_proxy_consecutive_upstream_failures{job="open-pr-review-model-proxy"}'
+        values: '3x20'
+      - series: 'model_proxy_last_upstream_failure_timestamp_seconds{job="open-pr-review-model-proxy"}'
+        values: '60x20'
+    alert_rule_test:
+      - eval_time: 16m
         alertname: OpenPrReviewModelProxyConsecutiveFailures
         exp_alerts: []
 

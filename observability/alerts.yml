@@ -69,13 +69,15 @@ groups:
           description: This deployment expects model-proxy, and Prometheus has no target or every known target is down. An in-process deployment sets open_pr_review_model_proxy_expected to 0 and does not page. This is process liveness, not model health. An HTTP 401 from the provider only shows that the network path works. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
 
       - alert: OpenPrReviewModelProxyConsecutiveFailures
-        expr: max(model_proxy_consecutive_upstream_failures) >= 3
+        # Require a recent connectivity failure so a historical streak on an idle
+        # proxy does not page after the provider has recovered.
+        expr: max(model_proxy_consecutive_upstream_failures) >= 3 and max(model_proxy_last_upstream_failure_timestamp_seconds) > 0 and (time() - max(model_proxy_last_upstream_failure_timestamp_seconds)) < 600
         for: 2m
         labels:
           severity: page
         annotations:
           summary: Model provider connection is failing
-          description: Three or more real model attempts in a row failed on timeout, transport, upstream 5xx, or a broken stream. A completed provider response that is not one of those resets the streak, including auth, quota, rate limit, other 4xx, and a finished incomplete or failed response. That reset is not a successful model call. The gauge also resets to 0 when model-proxy restarts. No traffic does not fire it. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
+          description: Three or more real model attempts in a row failed on timeout, transport, upstream 5xx, or a broken stream, and at least one such failure was observed in the last 10 minutes. A completed provider response that is not one of those resets the streak, including auth, quota, rate limit, other 4xx, and a finished incomplete or failed response. That reset is not a successful model call. The gauges also reset to 0 when model-proxy restarts. Idle traffic after a recovered streak does not page. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
 
       - alert: OpenPrReviewModelProxyFailureRatio
         expr: (sum(increase(model_proxy_model_attempts_total{outcome=~"timeout|transport|upstream_5xx|stream_failed"}[10m])) / sum(increase(model_proxy_model_attempts_total[10m]))) > 0.5 and sum(increase(model_proxy_model_attempts_total[10m])) >= 5

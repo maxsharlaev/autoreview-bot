@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -41,6 +42,14 @@ class _OwnedStreamingResponse(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
+            # Task cancellation during send can abandon the async-for without
+            # closing the body generator. aclose runs stream_body.finally so
+            # terminal outcomes and ownership release still happen.
+            iterator = getattr(self, "body_iterator", None)
+            aclose = getattr(iterator, "aclose", None)
+            if aclose is not None:
+                with contextlib.suppress(Exception):
+                    await aclose()
             await self._release()
 
 
@@ -72,8 +81,10 @@ _SSE_TERMINAL_RANK = {
     "response.incomplete": 1,
     "error": 2,
 }
-# One event with no blank line must not grow toward the per-job byte cap.
-_MAX_SSE_FRAME_BYTES = 1024 * 1024
+# Cap one unfinished SSE frame. Match the default per-job byte budget so a valid
+# terminal event inside that budget is forwarded and classified, not cut as a
+# protocol error. A frame above this is abusive relative to the job limit.
+_MAX_SSE_FRAME_BYTES = 16 * 1024 * 1024
 
 
 def _sse_line_end(buf: bytearray | bytes, at: int, *, eof: bool = False) -> int | None:
@@ -92,6 +103,17 @@ def _sse_line_end(buf: bytearray | bytes, at: int, *, eof: bool = False) -> int 
     return None
 
 
+def _next_line_break(buf: bytearray | bytes, start: int) -> int:
+    """Index of the next CR or LF at or after ``start``, or ``-1``."""
+    n = buf.find(b"\n", start)
+    r = buf.find(b"\r", start)
+    if n == -1:
+        return r
+    if r == -1:
+        return n
+    return n if n < r else r
+
+
 def _find_sse_frame(buf: bytearray, *, start: int = 0) -> tuple[int, int] | None:
     """Return ``(empty-line index, index after empty line)`` for one complete frame.
 
@@ -106,12 +128,8 @@ def _find_sse_frame(buf: bytearray, *, start: int = 0) -> tuple[int, int] | None
     while i < len(buf):
         end = _sse_line_end(buf, i, eof=True)
         if end is None:
-            next_break = len(buf)
-            for needle in (b"\n", b"\r"):
-                idx = buf.find(needle, i + 1)
-                if idx != -1 and idx < next_break:
-                    next_break = idx
-            if next_break >= len(buf):
+            next_break = _next_line_break(buf, i + 1)
+            if next_break < 0:
                 return None
             i = next_break
             continue
@@ -150,6 +168,8 @@ def _classify_sse_error(payload: dict) -> str:
         needle in blob for needle in ("invalid_api_key", "authentication", "unauthorized", "invalid_auth")
     ) or code in {"invalid_api_key", "unauthorized"}:
         return "upstream_auth"
+    if "server_error" in blob or code in {"server_error", "internal_error", "api_error"}:
+        return "upstream_5xx"
     return "upstream_status"
 
 
@@ -256,12 +276,8 @@ class _SseTerminals:
             if end is None:
                 if self._buf[self._cursor] in (0x0A, 0x0D):
                     return  # trailing CR may still become CRLF
-                next_break = len(self._buf)
-                for needle in (b"\n", b"\r"):
-                    idx = self._buf.find(needle, self._cursor + 1)
-                    if idx != -1 and idx < next_break:
-                        next_break = idx
-                if next_break >= len(self._buf):
+                next_break = _next_line_break(self._buf, self._cursor + 1)
+                if next_break < 0:
                     if len(self._buf) > _MAX_SSE_FRAME_BYTES:
                         self.overflow = True
                         self._buf.clear()
@@ -763,7 +779,13 @@ async def forward_responses(
 
     async def stream_body() -> AsyncIterator[bytes]:
         aiter = response.aiter_bytes()
-        result_label, _outcome = classify_upstream_status(response.status_code)
+        # HTTP 200 only means the stream opened. Model success is decided by SSE
+        # terminal frames (or EOF without one). Do not classify an empty 2xx body
+        # here — that path is for non-streaming Responses JSON.
+        if 200 <= response.status_code < 300:
+            result_label = "ok"
+        else:
+            result_label, _outcome = classify_upstream_status(response.status_code)
         cancelled = False
         seen = _SseTerminals()
 
@@ -792,6 +814,7 @@ async def forward_responses(
                     "upstream_quota",
                     "upstream_auth",
                     "upstream_status",
+                    "upstream_5xx",
                 }
             return False
 
@@ -845,18 +868,20 @@ async def forward_responses(
                     return
                 piece = chunk[:accepted]
                 _see(piece)
+                # Commit before yielding. The client can disconnect while this
+                # generator is suspended at the yield, and the lines below it
+                # then never run. Forward the accepted bytes even when the
+                # unfinished-frame inspector overflows — the job byte budget is
+                # the real forwarding limit.
+                if accepted == len(chunk):
+                    _keep_terminal()
+                metrics.BYTES.labels(direction="out").inc(accepted)
+                yield piece
                 if seen.overflow:
                     await _close_upstream()
                     metrics.UPSTREAM_ERRORS.labels(kind="protocol").inc()
                     result_label = "upstream_protocol"
                     return
-                # Commit before yielding. The client can disconnect while this
-                # generator is suspended at the yield, and the lines below it
-                # then never run.
-                if accepted == len(chunk):
-                    _keep_terminal()
-                metrics.BYTES.labels(direction="out").inc(accepted)
-                yield piece
                 if accepted < len(chunk):
                     await _close_upstream()
                     result_label = "byte_limit"
@@ -874,6 +899,10 @@ async def forward_responses(
             raise
         finally:
             await _release_stream_ownership()
+            # Re-check after cleanup: a terminal frame already forwarded wins over
+            # a disconnect that arrives while the ASGI send of that frame is open.
+            if _keep_terminal():
+                cancelled = False
             if cancelled:
                 result_label = "cancelled"
             elif result_label in ("expired", "byte_limit"):
