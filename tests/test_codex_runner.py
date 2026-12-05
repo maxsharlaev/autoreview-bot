@@ -158,6 +158,11 @@ def test_classify_codex_upstream_unavailable() -> None:
         )
         == CODEX_UPSTREAM_UNAVAILABLE
     )
+    # Launcher session-log echo from the proxy JSON body.
+    assert (
+        classify_codex_error('provider error {"error":"upstream_connect_timeout","kind":"connect_timeout"}')
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
     # Trusted byte_limit wins over a later disconnect phrase in the session log (AR51-046).
     assert (
         classify_codex_error('event: error\ndata: {"error":"byte_limit"}\nError: stream disconnected before completion')

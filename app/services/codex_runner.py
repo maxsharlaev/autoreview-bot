@@ -121,6 +121,12 @@ def _picked_diagnostic_lines(message: str) -> str:
         if stripped.startswith("{") and _has_trusted_proxy_token(low):
             picked.append(ln)
             continue
+        # Codex / launcher echoes like ``provider error {"error":"upstream_…"}``.
+        if _has_trusted_proxy_token(low) and (
+            "provider error" in low or "proxy error" in low or stripped.startswith("opr-")
+        ):
+            picked.append(ln)
+            continue
         if "stream disconnect" in low:
             picked.append(ln)
     return "\n".join(picked[-40:])
