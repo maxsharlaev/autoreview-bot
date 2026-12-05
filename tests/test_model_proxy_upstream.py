@@ -1794,6 +1794,51 @@ def test_sse_mixed_line_endings_still_terminate() -> None:
     assert crlf_split.terminal == "response.completed"
 
 
+def test_forward_path_bare_cr_completion_at_eof(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-027: forwarding must EOF-drain a bare-CR blank line into a success."""
+    metrics.reset_model_health_for_tests()
+    before_ok = _sample(metrics.REQUESTS, result="ok")
+    before_disconnect = _sample(metrics.REQUESTS, result="stream_disconnect")
+    payload = {
+        "type": "response.completed",
+        "response": {"id": "resp_cr", "status": "completed", "output": []},
+    }
+    data = json.dumps(payload, separators=(",", ":")).encode()
+    # Bare CR line endings; final blank line is a lone CR at EOF.
+    frame = b"event: response.completed\rdata: " + data + b"\r\r"
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=frame,
+            )
+
+    status, body = _post(monkeypatch, _Transport(), jid="R" * 32, stream=True)
+    assert status == 200
+    assert body == frame
+    assert _sample(metrics.REQUESTS, result="ok") == before_ok + 1
+    assert _sample(metrics.REQUESTS, result="stream_disconnect") == before_disconnect
+    assert _sample(metrics.LAST_UPSTREAM_SUCCESS) > 0
+
+
+def test_forward_hold_scan_stays_linear_across_chunks() -> None:
+    """AR51-018: unfinished forwarding hold must not rescan prior bytes each chunk."""
+    import app.model_proxy.proxy as proxy_mod
+    from app.model_proxy.proxy import _SseHold
+
+    hold = _SseHold()
+    proxy_mod._line_break_scan_bytes = 0
+    chunk = b"x" * (64 * 1024)
+    for _ in range(8):
+        hold.extend(chunk)
+        assert hold.take_frames() == []
+    # Linear over total bytes (plus a small constant of CR/LF re-reads).
+    assert proxy_mod._line_break_scan_bytes <= len(chunk) * 8 * 3
+    assert len(hold) == len(chunk) * 8
+
+
 def test_sse_leading_utf8_bom_is_ignored_for_inspection() -> None:
     """AR51-047: one leading UTF-8 BOM must not hide a data-only completion."""
     from app.model_proxy.proxy import _UTF8_BOM, _frame_terminal

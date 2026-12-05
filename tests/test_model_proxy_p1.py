@@ -284,14 +284,13 @@ def test_output_cap_stream(monkeypatch: pytest.MonkeyPatch) -> None:
                 assert resp.status_code == 200
                 received = b"".join(resp.iter_bytes())
             # Incomplete upstream frame is dropped; a standalone byte_limit SSE
-            # frame is charged (may pass the cap only by that trailer) (AR51-046/051).
+            # frame is emitted without forcing the metered counter past max.
             assert received.startswith(b"event: error\n")
             assert b'"code":"byte_limit"' in received
             assert b"data: z" not in received
             rec = client.app.state.store.resolve(tok)
             assert rec is not None
-            assert client.app.state.store.bytes_used(rec) == len(body) + len(received)
-            assert client.app.state.store.bytes_used(rec) <= 100 + len(received)
+            assert client.app.state.store.bytes_used(rec) <= 100
         finally:
             import anyio
 

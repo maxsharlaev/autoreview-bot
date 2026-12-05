@@ -96,11 +96,14 @@ def test_classify_codex_upstream_unavailable() -> None:
         )
         == CODEX_UPSTREAM_UNAVAILABLE
     )
-    assert classify_codex_error("internal_error from provider") == CODEX_UPSTREAM_UNAVAILABLE
     assert (
         classify_codex_error(
             'data: {"type":"error","error":{"type":"api_error","code":"api_error","message":"temporary"}}'
         )
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    assert (
+        classify_codex_error('error: {"type": "internal_error", "code": "internal_error", "message":"boom"}')
         == CODEX_UPSTREAM_UNAVAILABLE
     )
     assert classify_codex_error('{"error":"byte_limit","kind":"byte_limit"}') == CODEX_UNAVAILABLE
@@ -115,6 +118,13 @@ def test_classify_codex_upstream_unavailable() -> None:
     assert (
         classify_codex_error("stream disconnected before completion\nbyte_limit in source")
         == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    # Ordinary session text with bare identifiers is a local failure (AR51-053).
+    assert (
+        classify_codex_error(
+            "reviewed source mentions internal_error and api_error\nError: failed to write review result"
+        )
+        == CODEX_UNAVAILABLE
     )
     assert classify_codex_error("insufficient_quota upstream_timeout") == CODEX_QUOTA
 

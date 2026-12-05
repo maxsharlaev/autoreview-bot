@@ -76,10 +76,20 @@ def classify_codex_error(message: str) -> str:
             "upstream_5xx",
             "504 gateway timeout",
             "gateway timeout",
-            # Structured SSE / Responses provider faults forwarded as-is (AR51-041).
-            "server_error",
-            "internal_error",
-            "api_error",
+            # Structured SSE / Responses provider faults only (AR51-041 / AR51-053).
+            # Bare identifiers in reviewed source must not look like a provider outage.
+            '"type":"server_error"',
+            '"type": "server_error"',
+            '"code":"server_error"',
+            '"code": "server_error"',
+            '"type":"internal_error"',
+            '"type": "internal_error"',
+            '"code":"internal_error"',
+            '"code": "internal_error"',
+            '"type":"api_error"',
+            '"type": "api_error"',
+            '"code":"api_error"',
+            '"code": "api_error"',
         )
     ):
         return CODEX_UPSTREAM_UNAVAILABLE

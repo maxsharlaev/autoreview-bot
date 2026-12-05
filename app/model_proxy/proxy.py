@@ -167,6 +167,64 @@ def _find_sse_frame(
     return None
 
 
+class _SseHold:
+    """Incremental SSE frame buffer for the forwarding path (AR51-018 / AR51-027).
+
+    Incomplete frames stay here until a blank line arrives (or EOF makes a trailing
+    bare CR definitive). Scan work is linear: the cursor only walks new bytes.
+    """
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._line_start = 0
+        self._cursor = 0
+
+    def __len__(self) -> int:
+        return len(self._buf)
+
+    def extend(self, data: bytes) -> None:
+        if data:
+            self._buf.extend(data)
+
+    def _reset_scan(self) -> None:
+        self._line_start = 0
+        self._cursor = 0
+
+    def clear(self) -> int:
+        """Drop the incomplete frame and return how many bytes were discarded."""
+        n = len(self._buf)
+        self._buf.clear()
+        self._reset_scan()
+        return n
+
+    def take_frames(self, *, eof: bool = False) -> list[bytes]:
+        """Return every complete SSE frame; leave an unfinished prefix in place."""
+        frames: list[bytes] = []
+        while True:
+            if self._cursor >= len(self._buf):
+                return frames
+            end = _sse_line_end(self._buf, self._cursor, eof=eof)
+            if end is None:
+                if self._buf[self._cursor] in (0x0A, 0x0D) and not eof:
+                    return frames  # trailing CR may still become CRLF
+                next_break = _next_line_break(self._buf, self._cursor + 1)
+                if next_break < 0:
+                    # Whole unfinished prefix already searched (AR51-018).
+                    self._cursor = len(self._buf)
+                    return frames
+                self._cursor = next_break
+                continue
+            if self._cursor == self._line_start:
+                # Empty line ends the frame that started at buffer index 0.
+                after = end
+                frames.append(bytes(self._buf[:after]))
+                del self._buf[:after]
+                self._reset_scan()
+                continue
+            self._line_start = end
+            self._cursor = end
+
+
 def _sse_field(line: bytes, name: bytes) -> bytes | None:
     prefix = name + b":"
     if not line.startswith(prefix):
@@ -834,7 +892,9 @@ async def forward_responses(
         seen = _SseTerminals(max_frame_bytes=int(settings.max_bytes_per_job))
         stream_open = 200 <= response.status_code < 300
         # Incomplete SSE frame held until its blank line arrives (AR51-046/051).
-        hold = bytearray()
+        hold = _SseHold()
+        # Frames already inspected/committed; cleared cancelled only for these.
+        terminal_forwarded = False
 
         def _see(piece: bytes) -> None:
             seen.feed(piece)
@@ -865,17 +925,11 @@ async def forward_responses(
                 }
             return False
 
-        def _drain_complete_frames() -> tuple[bytes, bool]:
+        def _drain_complete_frames(*, eof: bool = False) -> tuple[bytes, bool]:
             """Return ``(forwardable frames, terminal_committed)`` from ``hold``."""
             out = bytearray()
             terminal = False
-            while True:
-                found = _find_sse_frame(hold, eof=False)
-                if found is None:
-                    break
-                _empty, after = found
-                frame = bytes(hold[:after])
-                del hold[:after]
+            for frame in hold.take_frames(eof=eof):
                 _see(frame)
                 out.extend(frame)
                 if _keep_terminal():
@@ -883,19 +937,20 @@ async def forward_responses(
                     break
             return bytes(out), terminal
 
-        def _charge_byte_limit_trailer() -> bytes:
-            """Refund unyielded hold, then charge a standalone trailer (AR51-051).
+        def _byte_limit_trailer() -> bytes:
+            """Refund unyielded hold; emit a local trailer outside the upstream cap.
 
-            Prefer staying under the job cap. If the compact local-limit frame
-            still cannot fit after the refund, charge it past the cap so the
-            launcher receives a trusted signal instead of a bare disconnect.
+            The job byte budget meters upstream request/response bytes only. The
+            compact local-limit frame is not force-charged past ``max_bytes_per_job``
+            (AR51-051 / security): it is a fixed proxy signal after incomplete
+            upstream bytes were dropped. Charge it when it fits; otherwise still
+            send it without raising the metered counter past max.
             """
-            if hold:
-                store.refund_bytes_out(rec, len(hold))
-                hold.clear()
+            dropped = hold.clear()
+            if dropped:
+                store.refund_bytes_out(rec, dropped)
             n = len(_BYTE_LIMIT_SSE)
-            if not store.try_consume_bytes_out(rec, n):
-                store.force_consume_bytes_out(rec, n)
+            store.try_consume_bytes_out(rec, n)
             metrics.BYTES.labels(direction="out").inc(n)
             return _BYTE_LIMIT_SSE
 
@@ -904,6 +959,15 @@ async def forward_responses(
                 try:
                     chunk = await _next_chunk(aiter)
                 except TimeoutError as exc:
+                    # Finish a bare-CR terminal still sitting in hold (AR51-027).
+                    emitted, terminal_done = _drain_complete_frames(eof=True)
+                    if terminal_done:
+                        terminal_forwarded = True
+                    if emitted:
+                        metrics.BYTES.labels(direction="out").inc(len(emitted))
+                        yield emitted
+                    if terminal_done:
+                        return
                     seen.flush_eof()
                     if _keep_terminal():
                         return
@@ -918,6 +982,14 @@ async def forward_responses(
                         result_label = "upstream_timeout"
                     return
                 except httpx.HTTPError as exc:
+                    emitted, terminal_done = _drain_complete_frames(eof=True)
+                    if terminal_done:
+                        terminal_forwarded = True
+                    if emitted:
+                        metrics.BYTES.labels(direction="out").inc(len(emitted))
+                        yield emitted
+                    if terminal_done:
+                        return
                     seen.flush_eof()
                     if _keep_terminal():
                         return
@@ -933,6 +1005,16 @@ async def forward_responses(
                     )
                     return
                 if chunk is None:
+                    # Upstream EOF: complete a trailing bare-CR frame before
+                    # classifying disconnect (AR51-027).
+                    emitted, terminal_done = _drain_complete_frames(eof=True)
+                    if terminal_done:
+                        terminal_forwarded = True
+                    if emitted:
+                        metrics.BYTES.labels(direction="out").inc(len(emitted))
+                        yield emitted
+                    if terminal_done:
+                        return
                     seen.flush_eof()
                     if not store.still_valid(rec):
                         result_label = "expired"
@@ -948,39 +1030,36 @@ async def forward_responses(
                 if accepted > 0:
                     hold.extend(chunk[:accepted])
                 emitted, terminal_done = _drain_complete_frames()
+                # Mark before yield so a disconnect mid-send keeps the outcome
+                # without treating an unsent hold inspection as success (security).
+                if terminal_done:
+                    terminal_forwarded = True
                 if emitted:
                     # Commit before yielding. The client can disconnect while this
                     # generator is suspended at the yield, and the lines below it
-                    # then never run. Forward complete frames even when the
-                    # unfinished-frame inspector overflows — the job byte budget is
-                    # the real forwarding limit (AR51-034).
+                    # then never run.
                     metrics.BYTES.labels(direction="out").inc(len(emitted))
                     yield emitted
                 if terminal_done:
                     # The full terminal event, including its blank line, has been forwarded.
-                    # A later idle or reset must not replace this outcome.
                     await _close_upstream()
                     return
                 if accepted < len(chunk):
                     # Stop at the last valid SSE frame; drop the incomplete hold
-                    # and emit a standalone byte_limit event when it fits (AR51-046).
+                    # and emit a standalone byte_limit event (AR51-046).
                     await _close_upstream()
-                    trailer = _charge_byte_limit_trailer()
-                    if trailer:
-                        yield trailer
+                    yield _byte_limit_trailer()
                     result_label = "byte_limit"
                     return
         except (asyncio.CancelledError, GeneratorExit):
-            # Client gone after headers. A frame already recognized as terminal
-            # is a finished attempt; anything else is not a successful model call.
-            if not _keep_terminal():
+            # Only treat cancel as cancelled when no terminal frame was committed
+            # for send. Inspecting hold without committing must not clear this.
+            if not terminal_forwarded:
                 cancelled = True
             raise
         finally:
             await _release_stream_ownership()
-            # Re-check after cleanup: a terminal frame already forwarded wins over
-            # a disconnect that arrives while the ASGI send of that frame is open.
-            if _keep_terminal():
+            if terminal_forwarded:
                 cancelled = False
             if cancelled:
                 result_label = "cancelled"
@@ -994,7 +1073,6 @@ async def forward_responses(
                 rec.job_id,
                 result_label,
                 elapsed_ms,
-                extra={"job_id": rec.job_id, "kind": result_label},
             )
             metrics.ACTIVE_JOBS.set(store.active_job_count())
 

@@ -248,22 +248,6 @@ class TokenStore:
             live.bytes_out += want
             return True
 
-    def force_consume_bytes_out(self, rec: JobTokenRecord, n: int) -> int:
-        """Charge ``n`` outbound bytes even when that passes the job cap.
-
-        Used only for the local byte-limit SSE trailer after incomplete upstream
-        bytes were refunded, so the launcher still sees a trusted signal.
-        """
-        want = max(0, int(n))
-        if want == 0:
-            return 0
-        with self._lock:
-            live = self._by_hash.get(rec.token_hash)
-            if live is None:
-                return 0
-            live.bytes_out += want
-            return want
-
     def end_request(self, rec: JobTokenRecord, *, refund_request: bool = False) -> None:
         """Release one concurrent slot; optionally refund request count (upload abort).
 
