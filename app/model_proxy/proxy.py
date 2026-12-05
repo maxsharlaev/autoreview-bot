@@ -96,10 +96,7 @@ _UTF8_BOM = b"\xef\xbb\xbf"
 # Emitted when a streaming response hits the job byte budget so Codex logs a
 # stable local token instead of only "stream disconnected" (AR51-046/051).
 # Complete SSE frame only — never glued onto a truncated upstream event.
-_BYTE_LIMIT_SSE = (
-    b"event: error\n"
-    b'data: {"type":"error","error":{"type":"byte_limit","code":"byte_limit"}}\n\n'
-)
+_BYTE_LIMIT_SSE = b'event: error\ndata: {"type":"error","error":{"type":"byte_limit","code":"byte_limit"}}\n\n'
 
 # Test hook: number of bytes examined by ``_next_line_break`` (AR51-018).
 _line_break_scan_bytes = 0
