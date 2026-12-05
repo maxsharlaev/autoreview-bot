@@ -59,10 +59,6 @@ def classify_codex_error(message: str) -> str:
         )
     ):
         return CODEX_AUTH
-    # Local proxy job budget — not a provider outage (AR51-046). Check before
-    # stream-disconnect wording that Codex may also log when the proxy stops.
-    if "byte_limit" in text:
-        return CODEX_UNAVAILABLE
     if any(
         needle in text
         for needle in (
@@ -78,14 +74,33 @@ def classify_codex_error(message: str) -> str:
             "upstream_protocol",
             "upstream_error",
             "upstream_5xx",
-            "stream_disconnect",
-            "stream disconnected before completion",
             "504 gateway timeout",
             "gateway timeout",
             # Structured SSE / Responses provider faults forwarded as-is (AR51-041).
             "server_error",
             "internal_error",
             "api_error",
+        )
+    ):
+        return CODEX_UPSTREAM_UNAVAILABLE
+    # Trusted local job-budget signal from the proxy trailer only (AR51-046/049).
+    # A bare "byte_limit" substring in reviewed code must not override provider
+    # failures above, and must not win over an explicit upstream token.
+    if any(
+        needle in text
+        for needle in (
+            '"error":"byte_limit"',
+            '"code":"byte_limit"',
+            '"type":"byte_limit"',
+            "code=byte_limit",
+        )
+    ):
+        return CODEX_UNAVAILABLE
+    if any(
+        needle in text
+        for needle in (
+            "stream_disconnect",
+            "stream disconnected before completion",
         )
     ):
         return CODEX_UPSTREAM_UNAVAILABLE

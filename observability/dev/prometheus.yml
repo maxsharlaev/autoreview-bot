@@ -1,11 +1,14 @@
 # Dev-only Prometheus for docker-compose.observability.yml. Not for production.
 # Uses the same scrape jobs and alert rules that operators merge into their own Prometheus.
+# Includes the optional model-proxy scrape/rules used with the container backend.
 global:
   scrape_interval: 15s
   evaluation_interval: 15s
 
 rule_files:
   - /etc/prometheus/alerts.yml
+  - /etc/prometheus/alerts-model-proxy.yml
 
 scrape_config_files:
   - /etc/prometheus/scrape.yml
+  - /etc/prometheus/scrape-model-proxy.yml

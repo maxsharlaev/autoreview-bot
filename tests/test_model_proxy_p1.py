@@ -283,10 +283,12 @@ def test_output_cap_stream(monkeypatch: pytest.MonkeyPatch) -> None:
             ) as resp:
                 assert resp.status_code == 200
                 received = b"".join(resp.iter_bytes())
-            # Job-budgeted payload stops under the cap; a small byte_limit SSE
-            # trailer is appended so Codex can classify the local cut.
-            assert b"byte_limit" in received
-            payload, _, trailer = received.partition(b"event: error\n")
+            # Job-budgeted payload stops under the cap; a closed SSE frame +
+            # byte_limit trailer is appended so Codex can classify the local cut.
+            assert b'"code":"byte_limit"' in received
+            assert b"\n\nevent: error\n" in received or received.startswith(b"\n\nevent: error\n")
+            payload, sep, trailer = received.partition(b"\n\nevent: error\n")
+            assert sep
             assert len(payload) <= 100 - len(body)
             assert len(payload) < 500
             assert b"byte_limit" in trailer

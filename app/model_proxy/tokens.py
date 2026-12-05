@@ -200,13 +200,16 @@ class TokenStore:
             live.bytes_in += inbound
             return None
 
-    def consume_bytes_out(self, rec: JobTokenRecord, n: int) -> int:
+    def consume_bytes_out(self, rec: JobTokenRecord, n: int, *, reserve: int = 0) -> int:
         """Atomically account for up to ``n`` outbound bytes.
 
         Returns how many bytes were accepted (0..n). Concurrent callers for the
-        same job cannot jointly exceed ``max_bytes_per_job``.
+        same job cannot jointly exceed ``max_bytes_per_job``. ``reserve`` keeps
+        that many bytes free for a trailing local signal (for example the
+        streaming byte-limit SSE frame).
         """
         want = max(0, int(n))
+        hold = max(0, int(reserve))
         if want == 0:
             return 0
         with self._lock:
@@ -214,7 +217,7 @@ class TokenStore:
             if live is None:
                 return 0
             used = live.bytes_in + live.bytes_out
-            remaining = max(0, int(self._settings.max_bytes_per_job) - used)
+            remaining = max(0, int(self._settings.max_bytes_per_job) - used - hold)
             take = min(want, remaining)
             live.bytes_out += take
             return take

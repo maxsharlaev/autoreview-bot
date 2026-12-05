@@ -156,11 +156,27 @@ def classify_failed_response(payload: dict) -> tuple[str, str]:
     return "response_failed", "response_failed"
 
 
+def is_usable_completed_response(payload: dict) -> bool:
+    """True when a Responses object is a usable ``status: completed`` result.
+
+    A bare ``{"status":"completed"}`` is not enough (AR51-037): require a
+    non-empty ``id`` and an ``output`` list (empty output is allowed).
+    """
+    if payload.get("status") != "completed":
+        return False
+    response_id = payload.get("id")
+    if not isinstance(response_id, str) or not response_id.strip():
+        return False
+    output = payload.get("output")
+    return isinstance(output, list)
+
+
 def classify_upstream_status(status: int, body: bytes = b"") -> tuple[str, str]:
     """Return ``(result_label, attempt_outcome)`` for a completed upstream HTTP status.
 
-    Only a Responses JSON body with ``status: completed`` is ``ok``. Queued /
-    in-progress / missing status, malformed JSON, and empty 2xx bodies are not
+    Only a usable Responses JSON body with ``status: completed``, a response
+    ``id``, and an ``output`` list is ``ok``. Queued / in-progress / missing
+    status, status-only bodies, malformed JSON, and empty 2xx bodies are not
     successful model calls. ``incomplete`` / ``failed`` match the SSE outcomes
     and do not advance last-success. A ``failed`` body whose nested error is a
     provider ``server_error`` is ``upstream_5xx``. 3xx is not followed (the client
@@ -179,7 +195,9 @@ def classify_upstream_status(status: int, body: bytes = b"") -> tuple[str, str]:
             return "upstream_status", "client_error"
         model_status = payload.get("status")
         if model_status == "completed":
-            return "ok", "ok"
+            if is_usable_completed_response(payload):
+                return "ok", "ok"
+            return "upstream_status", "client_error"
         if model_status == "incomplete":
             return "response_incomplete", "incomplete"
         if model_status == "failed":

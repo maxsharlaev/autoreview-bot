@@ -103,8 +103,19 @@ def test_classify_codex_upstream_unavailable() -> None:
         )
         == CODEX_UPSTREAM_UNAVAILABLE
     )
-    assert classify_codex_error("stream disconnected before completion\nbyte_limit") == CODEX_UNAVAILABLE
     assert classify_codex_error('{"error":"byte_limit","kind":"byte_limit"}') == CODEX_UNAVAILABLE
+    assert (
+        classify_codex_error(
+            'event: error\ndata: {"type":"error","error":{"type":"byte_limit","code":"byte_limit"}}\n\n'
+        )
+        == CODEX_UNAVAILABLE
+    )
+    # Bare reviewed-code text must not override an explicit provider failure (AR51-049).
+    assert classify_codex_error("mentions byte_limit in source\nupstream_5xx") == CODEX_UPSTREAM_UNAVAILABLE
+    assert (
+        classify_codex_error("stream disconnected before completion\nbyte_limit in source")
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
     assert classify_codex_error("insufficient_quota upstream_timeout") == CODEX_QUOTA
 
 

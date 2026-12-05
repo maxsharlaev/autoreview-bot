@@ -1,6 +1,7 @@
-# Unit tests for observability/alerts.yml (promtool test rules).
+# Unit tests for observability alert rules (promtool test rules).
 rule_files:
   - alerts.yml
+  - alerts-model-proxy.yml
 
 evaluation_interval: 1m
 
@@ -39,12 +40,12 @@ tests:
               summary: Review runs stuck in pending/running
               description: One or more review_runs have not updated for 15+ minutes. Worker crash, Codex hang, or dead ARQ job.
 
+  # AR51-040: model-proxy down with no application expectation samples still pages
+  # when alerts-model-proxy.yml is loaded (container monitoring overlay).
   - interval: 1m
     input_series:
       - series: 'up{job="open-pr-review-model-proxy",instance="model-proxy:8081"}'
         values: '0x10'
-      - series: 'open_pr_review_model_proxy_expected{job="open-pr-review-worker"}'
-        values: '1x10'
     alert_rule_test:
       - eval_time: 6m
         alertname: OpenPrReviewModelProxyDown
@@ -53,24 +54,22 @@ tests:
               severity: page
             exp_annotations:
               summary: model-proxy is not being scraped
-              description: This deployment expects model-proxy (last known open_pr_review_model_proxy_expected is 1), and Prometheus has no target or every known target is down. An in_process deployment sets that gauge to 0 (API and worker) and does not page; missing expectation samples also stay quiet. This is process liveness, not model health. An HTTP 401 from the provider only shows that the network path works. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
+              description: Prometheus has no model-proxy target or every known target is down. Load this rule only for container deployments that run model-proxy; in_process must omit alerts-model-proxy.yml. This is process liveness, not model health. An HTTP 401 from the provider only shows that the network path works. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
 
   - interval: 1m
     input_series:
       - series: 'up{job="open-pr-review-model-proxy",instance="model-proxy:8081"}'
-        values: '1x10'
-      - series: 'open_pr_review_model_proxy_expected{job="open-pr-review-worker"}'
         values: '1x10'
     alert_rule_test:
       - eval_time: 6m
         alertname: OpenPrReviewModelProxyDown
         exp_alerts: []
 
-  # Container backend, and the model-proxy series is missing entirely.
+  # Cold start / total scrape loss: no up series at all → absent() pages.
   - interval: 1m
     input_series:
-      - series: 'open_pr_review_model_proxy_expected{job="open-pr-review-worker"}'
-        values: '1x10'
+      - series: 'up{job="open-pr-review-worker",instance="worker:9100"}'
+        values: '0x10'
     alert_rule_test:
       - eval_time: 6m
         alertname: OpenPrReviewModelProxyDown
@@ -80,59 +79,22 @@ tests:
               job: open-pr-review-model-proxy
             exp_annotations:
               summary: model-proxy is not being scraped
-              description: This deployment expects model-proxy (last known open_pr_review_model_proxy_expected is 1), and Prometheus has no target or every known target is down. An in_process deployment sets that gauge to 0 (API and worker) and does not page; missing expectation samples also stay quiet. This is process liveness, not model health. An HTTP 401 from the provider only shows that the network path works. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
+              description: Prometheus has no model-proxy target or every known target is down. Load this rule only for container deployments that run model-proxy; in_process must omit alerts-model-proxy.yml. This is process liveness, not model health. An HTTP 401 from the provider only shows that the network path works. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
 
-  # in_process: model-proxy is not part of the deployment. No scrape series, no page.
-  - interval: 1m
-    input_series:
-      - series: 'up{job="open-pr-review-worker",instance="worker:9100"}'
-        values: '1x10'
-      - series: 'open_pr_review_model_proxy_expected{job="open-pr-review-worker"}'
-        values: '0x10'
-    alert_rule_test:
-      - eval_time: 6m
-        alertname: OpenPrReviewModelProxyDown
-        exp_alerts: []
-
-  # in_process with the shared scrape file: the static target is down, and that is expected.
-  - interval: 1m
+  # Sustained outage well beyond any former lookback window still pages.
+  - interval: 1h
     input_series:
       - series: 'up{job="open-pr-review-model-proxy",instance="model-proxy:8081"}'
-        values: '0x10'
-      - series: 'open_pr_review_model_proxy_expected{job="open-pr-review-worker"}'
-        values: '0x10'
+        values: '0x30'
     alert_rule_test:
-      - eval_time: 6m
-        alertname: OpenPrReviewModelProxyDown
-        exp_alerts: []
-
-  # AR51-040: worker scrape gone (no live expected) but last_over_time still saw 1,
-  # and model-proxy is also down — still page.
-  - interval: 1m
-    input_series:
-      - series: 'up{job="open-pr-review-model-proxy",instance="model-proxy:8081"}'
-        values: '0x10'
-      - series: 'open_pr_review_model_proxy_expected{job="open-pr-review-worker"}'
-        values: '1 1 1 _x7'
-    alert_rule_test:
-      - eval_time: 6m
+      - eval_time: 25h
         alertname: OpenPrReviewModelProxyDown
         exp_alerts:
           - exp_labels:
               severity: page
             exp_annotations:
               summary: model-proxy is not being scraped
-              description: This deployment expects model-proxy (last known open_pr_review_model_proxy_expected is 1), and Prometheus has no target or every known target is down. An in_process deployment sets that gauge to 0 (API and worker) and does not page; missing expectation samples also stay quiet. This is process liveness, not model health. An HTTP 401 from the provider only shows that the network path works. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
-
-  # AR51-012: in_process / shared scrape with no expectation samples must stay quiet.
-  - interval: 1m
-    input_series:
-      - series: 'up{job="open-pr-review-model-proxy",instance="model-proxy:8081"}'
-        values: '0x10'
-    alert_rule_test:
-      - eval_time: 6m
-        alertname: OpenPrReviewModelProxyDown
-        exp_alerts: []
+              description: Prometheus has no model-proxy target or every known target is down. Load this rule only for container deployments that run model-proxy; in_process must omit alerts-model-proxy.yml. This is process liveness, not model health. An HTTP 401 from the provider only shows that the network path works. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
 
   - interval: 1m
     input_series:
@@ -234,7 +196,7 @@ tests:
               severity: page
             exp_annotations:
               summary: More than half of recent model attempts failed
-              description: Over the last 10 minutes, more than half of at least 5 real model attempts failed on timeout, transport, upstream 5xx, or a broken stream. Idle (no attempts) does not fire. increase() survives a counter reset. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
+              description: Over the last 10 minutes, more than half of at least 5 real provider model attempts failed on timeout, transport, upstream 5xx, or a broken stream. Local pool_timeout waits are excluded from the ratio and the minimum-traffic gate. Idle (no provider attempts) does not fire. increase() survives a counter reset. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
 
   - interval: 1m
     input_series:
@@ -280,7 +242,7 @@ tests:
               severity: page
             exp_annotations:
               summary: More than half of recent model attempts failed
-              description: Over the last 10 minutes, more than half of at least 5 real model attempts failed on timeout, transport, upstream 5xx, or a broken stream. Idle (no attempts) does not fire. increase() survives a counter reset. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
+              description: Over the last 10 minutes, more than half of at least 5 real provider model attempts failed on timeout, transport, upstream 5xx, or a broken stream. Local pool_timeout waits are excluded from the ratio and the minimum-traffic gate. Idle (no provider attempts) does not fire. increase() survives a counter reset. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
 
   # Four connectivity failures plus one client error is five real attempts and an 80% failure ratio.
   - interval: 1m
@@ -297,7 +259,7 @@ tests:
               severity: page
             exp_annotations:
               summary: More than half of recent model attempts failed
-              description: Over the last 10 minutes, more than half of at least 5 real model attempts failed on timeout, transport, upstream 5xx, or a broken stream. Idle (no attempts) does not fire. increase() survives a counter reset. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
+              description: Over the last 10 minutes, more than half of at least 5 real provider model attempts failed on timeout, transport, upstream 5xx, or a broken stream. Local pool_timeout waits are excluded from the ratio and the minimum-traffic gate. Idle (no provider attempts) does not fire. increase() survives a counter reset. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
 
   # Client errors keep a minority of connectivity failures from paging.
   - interval: 1m
@@ -310,3 +272,23 @@ tests:
       - eval_time: 6m
         alertname: OpenPrReviewModelProxyFailureRatio
         exp_alerts: []
+
+  # AR51-048: pool_timeout must not dilute the provider failure ratio.
+  # 4 timeouts + 2 ok (+ 3 pool waits) → 4/6 > 0.5 and still pages.
+  - interval: 1m
+    input_series:
+      - series: 'model_proxy_model_attempts_total{job="open-pr-review-model-proxy",outcome="timeout"}'
+        values: '0 4 4 4 4 4 4 4 4 4'
+      - series: 'model_proxy_model_attempts_total{job="open-pr-review-model-proxy",outcome="ok"}'
+        values: '0 2 2 2 2 2 2 2 2 2'
+      - series: 'model_proxy_model_attempts_total{job="open-pr-review-model-proxy",outcome="pool_timeout"}'
+        values: '0 3 3 3 3 3 3 3 3 3'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: OpenPrReviewModelProxyFailureRatio
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: More than half of recent model attempts failed
+              description: Over the last 10 minutes, more than half of at least 5 real provider model attempts failed on timeout, transport, upstream 5xx, or a broken stream. Local pool_timeout waits are excluded from the ratio and the minimum-traffic gate. Idle (no provider attempts) does not fire. increase() survives a counter reset. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.

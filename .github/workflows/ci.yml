@@ -92,13 +92,16 @@ jobs:
           docker run --rm --entrypoint promtool \
             -v "$PWD/observability/dev/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
             -v "$PWD/observability/prometheus-scrape.yml:/etc/prometheus/scrape.yml:ro" \
+            -v "$PWD/observability/prometheus-scrape-model-proxy.yml:/etc/prometheus/scrape-model-proxy.yml:ro" \
             -v "$PWD/observability/alerts.yml:/etc/prometheus/alerts.yml:ro" \
+            -v "$PWD/observability/alerts-model-proxy.yml:/etc/prometheus/alerts-model-proxy.yml:ro" \
             "$PROMETHEUS_IMAGE" check config /etc/prometheus/prometheus.yml
       - name: Check alert rules
         run: |
           docker run --rm --entrypoint promtool \
             -v "$PWD/observability/alerts.yml:/etc/prometheus/alerts.yml:ro" \
-            "$PROMETHEUS_IMAGE" check rules /etc/prometheus/alerts.yml
+            -v "$PWD/observability/alerts-model-proxy.yml:/etc/prometheus/alerts-model-proxy.yml:ro" \
+            "$PROMETHEUS_IMAGE" check rules /etc/prometheus/alerts.yml /etc/prometheus/alerts-model-proxy.yml
       - name: Test alert rules
         run: |
           docker run --rm --entrypoint promtool \

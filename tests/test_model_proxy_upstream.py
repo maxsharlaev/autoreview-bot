@@ -150,7 +150,12 @@ def test_classify_status_keeps_auth_quota_and_rate_limit_apart() -> None:
     assert classify_upstream_status(204, b"") == ("upstream_status", "client_error")
     assert classify_upstream_status(200, b"<html>nope</html>") == ("upstream_status", "client_error")
     assert classify_upstream_status(200, b'{"status":"queued"}') == ("upstream_status", "client_error")
-    assert classify_upstream_status(200, b'{"status":"completed"}') == ("ok", "ok")
+    assert classify_upstream_status(200, b'{"status":"completed"}') == ("upstream_status", "client_error")
+    assert classify_upstream_status(200, b'{"id":"resp_1","status":"completed","output":[]}') == ("ok", "ok")
+    assert classify_upstream_status(200, b'{"id":"resp_1","status":"completed"}') == (
+        "upstream_status",
+        "client_error",
+    )
     assert classify_upstream_status(200, b'{"status":"incomplete"}') == (
         "response_incomplete",
         "incomplete",
@@ -599,7 +604,10 @@ def test_stream_read_timeout_after_headers_is_not_a_disconnect(monkeypatch: pyte
 
 def _terminal_frame(event: str) -> bytes:
     status = event.removeprefix("response.")
-    payload = {"type": event, "response": {"id": "resp_test", "status": status}}
+    response = {"id": "resp_test", "status": status}
+    if status == "completed":
+        response["output"] = []
+    payload = {"type": event, "response": response}
     return f"event: {event}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n".encode()
 
 
@@ -1242,7 +1250,7 @@ def test_large_sse_terminal_within_job_budget_is_success(monkeypatch: pytest.Mon
     pad = "x" * (2 * 1024 * 1024)
     payload = {
         "type": "response.completed",
-        "response": {"id": "resp_big", "status": "completed", "pad": pad},
+        "response": {"id": "resp_big", "status": "completed", "output": [], "pad": pad},
     }
     frame = b"event: response.completed\ndata: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n"
     assert len(frame) > 1024 * 1024
@@ -1268,7 +1276,7 @@ def test_sse_terminal_above_default_inspector_cap_uses_job_budget(
     pad = "y" * (17 * 1024 * 1024)
     payload = {
         "type": "response.completed",
-        "response": {"id": "resp_huge", "status": "completed", "pad": pad},
+        "response": {"id": "resp_huge", "status": "completed", "output": [], "pad": pad},
     }
     frame = b"event: response.completed\ndata: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n"
     assert len(frame) > 16 * 1024 * 1024
@@ -1510,14 +1518,48 @@ def test_unterminated_sse_stream_hits_byte_limit_not_protocol(
 
             anyio.run(client.app.state.http.aclose)
             client.app.state.http = old
-    # Inbound request body shares the job byte budget, so outbound stops a few
-    # dozen bytes under the configured cap.
-    assert 1_000_000 <= len(body) <= 1_048_576 + 200
-    assert b"byte_limit" in body
+    assert b'"code":"byte_limit"' in body
+    assert b"\n\nevent: error\n" in body
     assert _sample(metrics.REQUESTS, result="upstream_protocol") == before_protocol
     assert _sample(metrics.REQUESTS, result="byte_limit") == before_limit + 1
     assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
     assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+
+
+def test_byte_limit_mid_json_line_still_emits_dispatchable_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AR51-046: a cut inside an SSE data line must still yield a standalone error frame."""
+    from app.services.codex_runner import classify_codex_error
+    from app.services.constants import CODEX_UNAVAILABLE
+
+    metrics.reset_model_health_for_tests()
+    # One oversized data line so the job budget cuts mid-JSON.
+    line = b'data: {"pad":"' + (b"z" * 200) + b'"}\n\n'
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=line,
+            )
+
+    status, body = _post(
+        monkeypatch,
+        _Transport(),
+        jid="B" * 32,
+        stream=True,
+        PROXY_MAX_BYTES_PER_JOB="120",
+    )
+    assert status == 200
+    assert b"\n\nevent: error\n" in body
+    assert b'"code":"byte_limit"' in body
+    # Trailer is a new SSE event after a blank line, not glued onto the JSON.
+    trailer = body[body.index(b"\n\nevent: error\n") :]
+    assert trailer.startswith(b"\n\nevent: error\n")
+    assert classify_codex_error(trailer.decode()) == CODEX_UNAVAILABLE
+    assert _sample(metrics.REQUESTS, result="byte_limit") >= 1
 
 
 @pytest.mark.asyncio
@@ -1621,7 +1663,7 @@ def test_event_name_without_data_is_not_a_terminal_success() -> None:
     ) == ("", "")
     ok = {
         "type": "response.completed",
-        "response": {"id": "r1", "status": "completed"},
+        "response": {"id": "r1", "status": "completed", "output": []},
     }
     assert _frame_terminal(b"data: " + json.dumps(ok).encode() + b"\n\n") == (
         "response.completed",
@@ -1675,7 +1717,7 @@ def test_sse_mixed_line_endings_still_terminate() -> None:
     """LF/CRLF mixes and bare-CR-at-EOF close a frame."""
     payload = {
         "type": "response.completed",
-        "response": {"id": "resp_test", "status": "completed"},
+        "response": {"id": "resp_test", "status": "completed", "output": []},
     }
     data = json.dumps(payload, separators=(",", ":")).encode()
 
@@ -1722,7 +1764,7 @@ def test_sse_leading_utf8_bom_is_ignored_for_inspection() -> None:
 
     payload = {
         "type": "response.completed",
-        "response": {"id": "resp_bom", "status": "completed"},
+        "response": {"id": "resp_bom", "status": "completed", "output": []},
     }
     data = json.dumps(payload, separators=(",", ":")).encode()
     frame = b"data: " + data + b"\n\n"

@@ -20,6 +20,7 @@ from app.model_proxy.failures import (
     classify_transport,
     classify_upstream_status,
     error_body,
+    is_usable_completed_response,
 )
 from app.model_proxy.providers.base import Provider
 from app.model_proxy.settings import DEFAULT_MAX_BYTES_PER_JOB, ProxySettings
@@ -99,6 +100,11 @@ _BYTE_LIMIT_SSE = (
     b'data: {"type":"error","error":{"type":"byte_limit","code":"byte_limit",'
     b'"message":"job byte budget exhausted"}}\n\n'
 )
+# Close any open SSE line/frame, then emit a dispatchable local-limit event
+# (AR51-046). Reserved inside the job byte budget before upstream bytes.
+_BYTE_LIMIT_CLOSE = b"\n\n"
+_BYTE_LIMIT_TRAILER = _BYTE_LIMIT_CLOSE + _BYTE_LIMIT_SSE
+_BYTE_LIMIT_RESERVE = len(_BYTE_LIMIT_TRAILER)
 
 # Test hook: number of bytes examined by ``_next_line_break`` (AR51-018).
 _line_break_scan_bytes = 0
@@ -229,6 +235,8 @@ def _frame_terminal(frame: bytes) -> tuple[str, str]:
         return "", ""
     expected_status = kind.removeprefix("response.")
     if response_obj.get("status") != expected_status:
+        return "", ""
+    if kind == "response.completed" and not is_usable_completed_response(response_obj):
         return "", ""
     if kind == "response.failed":
         label, _outcome = classify_failed_response(payload)
@@ -901,11 +909,13 @@ async def forward_responses(
                     return
                 if not chunk:
                     continue
-                accepted = store.consume_bytes_out(rec, len(chunk))
+                # Keep room for a complete local-limit trailer inside the job budget.
+                accepted = store.consume_bytes_out(rec, len(chunk), reserve=_BYTE_LIMIT_RESERVE)
                 if accepted <= 0:
                     await _close_upstream()
-                    # Stable local token for the launcher/Codex log (AR51-046).
-                    yield _BYTE_LIMIT_SSE
+                    store.consume_bytes_out(rec, _BYTE_LIMIT_RESERVE)
+                    # Close any open line/frame, then a dispatchable error event (AR51-046).
+                    yield _BYTE_LIMIT_TRAILER
                     result_label = "byte_limit"
                     return
                 piece = chunk[:accepted]
@@ -921,7 +931,8 @@ async def forward_responses(
                 yield piece
                 if accepted < len(chunk):
                     await _close_upstream()
-                    yield _BYTE_LIMIT_SSE
+                    store.consume_bytes_out(rec, _BYTE_LIMIT_RESERVE)
+                    yield _BYTE_LIMIT_TRAILER
                     result_label = "byte_limit"
                     return
                 if _keep_terminal():
