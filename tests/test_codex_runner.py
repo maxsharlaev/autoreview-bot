@@ -220,6 +220,29 @@ def test_classify_codex_upstream_unavailable() -> None:
         == CODEX_UNAVAILABLE
     )
     assert classify_codex_error('data: {"error":"upstream_rate_limit"}') == CODEX_UNAVAILABLE
+    # Reviewed file contents inside a Codex exec block are not launcher diagnostics.
+    assert (
+        classify_codex_error(
+            "exec\n"
+            "cat tests/test_codex_runner.py\n"
+            "Error: stream disconnected before completion\n"
+            "error: quota exceeded for this billing period\n"
+            'data: {"error":"upstream_5xx","kind":"upstream_5xx"}\n'
+            "exited 0 in 4ms:\n"
+            "Error: failed to write review result\n"
+        )
+        == CODEX_UNAVAILABLE
+    )
+    assert (
+        classify_codex_error(
+            "exec\n"
+            "git diff\n"
+            "+ notes about stream disconnected before completion\n"
+            "exited 0 in 4ms:\n"
+            'Error: unexpected status 503 Service Unavailable: {"error":"upstream_5xx","kind":"upstream_5xx"}\n'
+        )
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
 
 
 def test_emit_codex_line_truncates_json(caplog) -> None:

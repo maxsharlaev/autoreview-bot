@@ -233,7 +233,36 @@ def _tail_diagnostic_text(message: str) -> str:
     return ""
 
 
+def _drop_tool_output(message: str) -> str:
+    """Drop Codex tool output between a bare ``exec`` line and ``exited``.
+
+    The session log mixes Codex's own diagnostics with file contents and diffs.
+    A line inside that region that looks like ``Error:``, a disconnect phrase,
+    or a proxy token is reviewed output and must not classify the job
+    (security / log integrity).
+    """
+    kept: list[str] = []
+    in_tool = False
+    saw_exec = False
+    for ln in message.splitlines():
+        low = ln.strip().lower()
+        if not in_tool and low == "exec":
+            in_tool = True
+            saw_exec = True
+            continue
+        if in_tool:
+            if low.startswith("exited ") or low.startswith("exited\t"):
+                in_tool = False
+            continue
+        kept.append(ln)
+    if not saw_exec:
+        return message
+    return "\n".join(kept)
+
+
 def classify_codex_error(message: str) -> str:
+    # Tool output is reviewed data. Diagnostics are Codex's own lines only.
+    message = _drop_tool_output(message)
     # Trusted JSON tokens only from picked diagnostic lines. Phrases use picked
     # or a narrow diagnostic tail — never the raw 16KiB dump (AR51-053 / security).
     picked = _picked_diagnostic_lines(message)

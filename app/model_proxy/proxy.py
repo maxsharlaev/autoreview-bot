@@ -1052,12 +1052,14 @@ async def forward_responses(
                     chunk = await _next_chunk(aiter)
                 except TimeoutError as exc:
                     kind = str(exc) or "timeout"
-                    emitted, terminal_done = _drain_complete_frames(eof=True)
-                    # An expired token must not release buffered provider bytes.
-                    # A terminal frame already committed is the finished attempt.
-                    if kind == "expired" and not terminal_done:
+                    # An expired job token must not release bytes still in the
+                    # hold, including a frame that eof would otherwise finish
+                    # (security / authorization). Idle and overall timeouts
+                    # still flush a completed frame.
+                    if kind == "expired":
                         result_label = "expired"
                         return
+                    emitted, terminal_done = _drain_complete_frames(eof=True)
                     if terminal_done:
                         terminal_forwarded = True
                     if emitted:
@@ -1099,6 +1101,12 @@ async def forward_responses(
                     )
                     return
                 if chunk is None:
+                    # ``_next_chunk`` returns None when the token is already
+                    # dead. That is not a clean upstream EOF: drop the hold
+                    # instead of flushing it (security / authorization).
+                    if not store.still_valid(rec):
+                        result_label = "expired"
+                        return
                     emitted, terminal_done = _drain_complete_frames(eof=True)
                     if terminal_done:
                         terminal_forwarded = True
