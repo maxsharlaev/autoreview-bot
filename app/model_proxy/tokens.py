@@ -85,6 +85,12 @@ class JobTokenRecord:
     # Attempt that published the current last_result. Older cleanups must not
     # restore a label a newer attempt already replaced (AR51-046).
     result_attempt: int | None = None
+    # First outcome already published by each attempt. A later note from that
+    # attempt is cleanup. Bounded so a long job cannot grow it without limit.
+    published: dict[int, str] = field(default_factory=dict)
+    # Serializes durable admissions for this job so a failed checkpoint can
+    # undo only its own increments (AR51-088).
+    admit_gate: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
     # Thread-safe signal: set on expiry so async waiters wake immediately
     # even when upstream is silent (ARB32-006).
     invalidated: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
@@ -564,36 +570,36 @@ class TokenStore:
         inbound = max(0, int(body_len))
         with self._lock:
             live = self._by_hash.get(rec.token_hash)
-            if live is None or live.expires_at <= time.time() or live.invalidated.is_set():
+            if live is None:
                 return "expired"
-            if live.req_count >= self._settings.max_requests_per_job:
-                return "request_limit"
-            if live.active_streams >= self._settings.max_concurrent_per_job:
-                return "concurrency_limit"
-            if inbound and live.bytes_in + live.bytes_out + inbound > self._settings.max_bytes_per_job:
-                return "byte_limit"
-            before_req = live.req_count
-            before_in = live.bytes_in
-            before_streams = live.active_streams
-            live.req_count = before_req + 1
-            live.bytes_in = before_in + inbound
-            live.active_streams = before_streams + 1
-            if self._persist_locked():
-                return None
-            # The jobs file does not contain this admission. A restart must not
-            # see a lower counter than the process that already allowed the call
-            # (security / resource-limits).
-            current = self._by_hash.get(rec.token_hash)
-            if (
-                current is not None
-                and current.req_count == before_req + 1
-                and current.bytes_in == before_in + inbound
-                and current.active_streams == before_streams + 1
-            ):
-                current.req_count = before_req
-                current.bytes_in = before_in
-                current.active_streams = before_streams
-            return "persist_failed"
+            gate = live.admit_gate
+        # One durable admission at a time for this job. An overlapping caller
+        # waits until this checkpoint succeeds or its increments are undone
+        # (AR51-088).
+        with gate:
+            with self._lock:
+                live = self._by_hash.get(rec.token_hash)
+                if live is None or live.expires_at <= time.time() or live.invalidated.is_set():
+                    return "expired"
+                if live.req_count >= self._settings.max_requests_per_job:
+                    return "request_limit"
+                if live.active_streams >= self._settings.max_concurrent_per_job:
+                    return "concurrency_limit"
+                if inbound and live.bytes_in + live.bytes_out + inbound > self._settings.max_bytes_per_job:
+                    return "byte_limit"
+                live.req_count += 1
+                live.bytes_in += inbound
+                live.active_streams += 1
+                if self._persist_locked():
+                    return None
+                # The jobs file does not contain this admission. Undo only the
+                # increments this call added; the gate kept other admissions out.
+                current = self._by_hash.get(rec.token_hash)
+                if current is not None:
+                    current.req_count = max(0, current.req_count - 1)
+                    current.bytes_in = max(0, current.bytes_in - inbound)
+                    current.active_streams = max(0, current.active_streams - 1)
+                return "persist_failed"
 
     def record_bytes_in(self, rec: JobTokenRecord, body_len: int) -> str | None:
         """Account inbound bytes after the body was read under a held slot."""
@@ -724,7 +730,19 @@ class TokenStore:
                 after = live.outage_attempt is not None
             else:
                 after = live.attempt_after.get(attempt, False)
-            if live.result_attempt is not None and attempt < live.result_attempt:
+            # A second note from an attempt that already published is cleanup.
+            # The first outcome of an older in-flight request is not: an outage
+            # or local cap from that request is what ends the review (AR51-046).
+            if live.result_attempt is not None and attempt < live.result_attempt and attempt in live.published:
+                return
+            if (
+                live.result_attempt is not None
+                and attempt < live.result_attempt
+                and attempt not in live.published
+                and label not in _OUTAGE_RESULTS
+                and label not in {"byte_limit", "persist_failed"}
+            ):
+                self._remember_published(live, attempt, label)
                 return
             if live.last_result in {"byte_limit", "persist_failed"} and label in {"ok", "cancelled"}:
                 return
@@ -732,24 +750,39 @@ class TokenStore:
                 live.outage_attempt = attempt
                 live.last_result = label
                 live.result_attempt = attempt
+                self._remember_published(live, attempt, label)
                 self._persist_locked()
                 return
             if label in {"byte_limit", "persist_failed"}:
                 live.outage_attempt = None
                 live.last_result = label
                 live.result_attempt = attempt
+                self._remember_published(live, attempt, label)
                 self._persist_locked()
                 return
             sibling = live.outage_attempt is not None and not after
             if sibling and label in {"ok", "cancelled"} | _ACTIONABLE_RESULTS:
+                self._remember_published(live, attempt, label)
                 return
             if label == "cancelled" and live.outage_attempt is not None:
+                self._remember_published(live, attempt, label)
                 return
             if live.outage_attempt is not None and after and label in {"ok"} | _ACTIONABLE_RESULTS:
                 live.outage_attempt = None
             live.last_result = label
             live.result_attempt = attempt
+            self._remember_published(live, attempt, label)
             self._persist_locked()
+
+    @staticmethod
+    def _remember_published(live: JobTokenRecord, attempt: int, label: str) -> None:
+        """Keep a bounded map of the first label each attempt published."""
+        live.published[attempt] = label
+        overflow = len(live.published) - 32
+        if overflow <= 0:
+            return
+        for old in sorted(live.published)[:overflow]:
+            del live.published[old]
 
     def end_request(self, rec: JobTokenRecord, *, refund_request: bool = False) -> None:
         """Release one concurrent slot; optionally refund request count (upload abort).

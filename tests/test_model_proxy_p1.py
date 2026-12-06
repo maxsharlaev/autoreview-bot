@@ -507,6 +507,20 @@ def test_refund_and_try_consume_out_is_atomic() -> None:
     store.note_result(retry, "byte_limit")
     assert retry.last_result == "byte_limit"
     store.end_request(retry)
+    # Both requests are already in flight. The newer one succeeds, then the
+    # older one fails. That failure is what ends the review (AR51-046).
+    issued_race = store.issue(job_id="u" * 32, timeout_seconds=60)
+    race = store.resolve(issued_race.token)
+    assert race is not None
+    older = store.open_attempt(race)
+    newer = store.open_attempt(race)
+    store.note_result(race, "ok", attempt=newer)
+    assert race.last_result == "ok"
+    store.note_result(race, "upstream_5xx", attempt=older)
+    assert race.last_result == "upstream_5xx"
+    store.note_result(race, "ok", attempt=newer)
+    assert race.last_result == "upstream_5xx"
+    store.end_request(race)
 
 
 def test_job_outcome_survives_a_new_process(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -1686,6 +1700,18 @@ async def test_sse_yield_rechecks_the_token_after_the_checkpoint(monkeypatch: py
             client.app.state.http = old
 
 
+async def _wait_settled(store, rec, expected: int) -> None:
+    """Wait until background refunds have finished and the allowance matches."""
+    from app.model_proxy.proxy import _background_settlements
+
+    for _ in range(200):
+        pending = [task for task in list(_background_settlements) if not task.done()]
+        if not pending and store.bytes_used(rec) == expected:
+            return
+        await asyncio.sleep(0.01)
+    assert store.bytes_used(rec) == expected
+
+
 @pytest.mark.asyncio
 async def test_cancel_during_journal_append_refunds_uncharged_chunk(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """Cancellation while the chunk journal is in flight does not keep that allowance."""
@@ -1777,13 +1803,14 @@ async def test_cancel_during_journal_append_refunds_uncharged_chunk(monkeypatch:
             assert started.is_set()
             task.cancel()
             await asyncio.sleep(0)
+            task.cancel()
             release.set()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=5)
             store = client.app.state.store
             rec = store.resolve(token)
             assert rec is not None
-            assert store.bytes_used(rec) == len(body)
+            await _wait_settled(store, rec, len(body))
             restarted = TokenStore(_budget_settings(str(state), max_bytes=100))
             again = restarted.resolve(token)
             assert again is not None
@@ -1795,6 +1822,369 @@ async def test_cancel_during_journal_append_refunds_uncharged_chunk(monkeypatch:
             )
             assert retry.status_code == 200, retry.text
             assert retry.content == retry_body
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            await client.app.state.http.aclose()
+            client.app.state.http = old
+
+
+def test_failed_admission_rolls_back_beside_a_later_success(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A checkpoint that fails does not keep its slot after another admission commits."""
+    from app.model_proxy.tokens import TokenStore
+
+    settings = _budget_settings(str(tmp_path / "jobs.json"), max_requests=4)
+    store = TokenStore(settings)
+    issued = store.issue(job_id="v" * 32, timeout_seconds=60)
+    rec = store.resolve(issued.token)
+    assert rec is not None
+    real = TokenStore._write_snapshot
+    started = threading.Event()
+    release = threading.Event()
+    seen = {"n": 0}
+
+    def fail_first(self, path, payload, seq):
+        seen["n"] += 1
+        if seen["n"] == 1:
+            started.set()
+            assert release.wait(3)
+            return False
+        return real(self, path, payload, seq)
+
+    monkeypatch.setattr(TokenStore, "_write_snapshot", fail_first)
+    results: dict[str, str | None] = {}
+
+    def _first() -> None:
+        results["a"] = store.begin_request(rec, body_len=0)
+
+    def _second() -> None:
+        assert started.wait(3)
+        results["b"] = store.begin_request(rec, body_len=0)
+
+    first = threading.Thread(target=_first)
+    second = threading.Thread(target=_second)
+    first.start()
+    second.start()
+    assert started.wait(2)
+    release.set()
+    first.join(3)
+    second.join(3)
+    assert results["a"] == "persist_failed"
+    assert results["b"] is None
+    assert store.active_stream_count(rec) == 1
+    store.end_request(rec)
+    assert store.active_stream_count(rec) == 0
+    restarted = TokenStore(settings)
+    again = restarted.resolve(issued.token)
+    assert again is not None
+    assert again.req_count == 1
+
+
+@pytest.mark.asyncio
+async def test_second_cancel_during_admission_releases_the_slot(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Two cancellations while admission is writing still free the concurrency slot."""
+    from app.model_proxy.tokens import TokenStore
+
+    started = threading.Event()
+    release = threading.Event()
+    armed = {"on": False}
+    real = TokenStore._write_snapshot
+
+    def blocking(self, path, payload, seq):
+        if armed["on"]:
+            started.set()
+            assert release.wait(3)
+        return real(self, path, payload, seq)
+
+    monkeypatch.setattr(TokenStore, "_write_snapshot", blocking)
+    body = b'{"model":"x"}'
+    with _open_proxy(
+        monkeypatch,
+        PROXY_JOB_STATE_PATH=str(tmp_path / "jobs.json"),
+        PROXY_MAX_CONCURRENT_PER_JOB="1",
+        PROXY_UPSTREAM_TIMEOUT_SECONDS="5",
+        PROXY_STREAM_IDLE_TIMEOUT_SECONDS="5",
+    ) as client:
+        calls = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            return httpx.Response(200, content=b'{"ok":true}', headers={"content-type": "application/json"})
+
+        old = _rebind_upstream(client, http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        token = _issue(client, "w" * 32)
+        armed["on"] = True
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/responses",
+            "raw_path": b"/v1/responses",
+            "query_string": b"",
+            "headers": [
+                (b"authorization", f"Bearer {token}".encode()),
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+                (b"host", b"test"),
+            ],
+            "client": ("testclient", 50000),
+            "server": ("testserver", 80),
+            "root_path": "",
+        }
+        incoming = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive():
+            if incoming:
+                return incoming.pop(0)
+            await asyncio.sleep(60)
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            return None
+
+        task = asyncio.create_task(client.app(scope, receive, send))
+        try:
+            for _ in range(200):
+                if started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert started.is_set()
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            assert calls["n"] == 0
+            live = client.app.state.store.resolve(token)
+            assert live is not None
+            for _ in range(100):
+                if client.app.state.store.active_stream_count(live) == 0:
+                    break
+                await asyncio.sleep(0.01)
+            assert client.app.state.store.active_stream_count(live) == 0
+            retry = client.post(
+                "/v1/responses",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                content=body,
+            )
+            assert retry.status_code == 200, retry.text
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            await client.app.state.http.aclose()
+            client.app.state.http = old
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_generated_error_journal_refunds(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Cancelling twice while a generated error body is journaled returns those bytes."""
+    from app.model_proxy.tokens import TokenStore
+
+    body = b'{"model":"x"}'
+    started = threading.Event()
+    release = threading.Event()
+    real_append = TokenStore.append_journal_line
+    blocked = {"done": False}
+
+    def block_first(self, seq: int, token_hash: str, delta: int) -> bool:
+        if delta > 0 and not blocked["done"]:
+            blocked["done"] = True
+            started.set()
+            assert release.wait(3)
+        return real_append(self, seq, token_hash, delta)
+
+    monkeypatch.setattr(TokenStore, "append_journal_line", block_first)
+
+    class _Down(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("down")
+
+    state = tmp_path / "jobs.json"
+    with _open_proxy(
+        monkeypatch,
+        PROXY_JOB_STATE_PATH=str(state),
+        PROXY_MAX_BYTES_PER_JOB="100000",
+        PROXY_UPSTREAM_TIMEOUT_SECONDS="5",
+        PROXY_STREAM_IDLE_TIMEOUT_SECONDS="5",
+    ) as client:
+        old = _rebind_upstream(
+            client,
+            http=httpx.AsyncClient(transport=_Down(), http2=False, follow_redirects=False),
+        )
+        token = _issue(client, "x" * 32)
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/responses",
+            "raw_path": b"/v1/responses",
+            "query_string": b"",
+            "headers": [
+                (b"authorization", f"Bearer {token}".encode()),
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+                (b"host", b"test"),
+            ],
+            "client": ("testclient", 50000),
+            "server": ("testserver", 80),
+            "root_path": "",
+        }
+        incoming = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive():
+            if incoming:
+                return incoming.pop(0)
+            await asyncio.sleep(60)
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            return None
+
+        task = asyncio.create_task(client.app(scope, receive, send))
+        try:
+            for _ in range(200):
+                if started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert started.is_set()
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            store = client.app.state.store
+            rec = store.resolve(token)
+            assert rec is not None
+            await _wait_settled(store, rec, len(body))
+            restarted = TokenStore(_budget_settings(str(state), max_bytes=100000))
+            again = restarted.resolve(token)
+            assert again is not None
+            assert restarted.bytes_used(again) == len(body)
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            await client.app.state.http.aclose()
+            client.app.state.http = old
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_terminal_publish_is_not_a_success(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """A disconnect while the terminal outcome is saved is not a delivered success."""
+    import json
+
+    from app.model_proxy.tokens import TokenStore
+
+    payload = {
+        "type": "response.completed",
+        "response": {"id": "resp_secret", "status": "completed", "output": []},
+    }
+    frame = f"event: response.completed\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n".encode()
+    body = b'{"stream":true}'
+    started = threading.Event()
+    release = threading.Event()
+    real_write = TokenStore._write_snapshot
+
+    def block_ok(self, path, payload_out, seq):
+        if any(isinstance(item, dict) and item.get("last_result") == "ok" for item in payload_out.values()):
+            started.set()
+            assert release.wait(3)
+        return real_write(self, path, payload_out, seq)
+
+    monkeypatch.setattr(TokenStore, "_write_snapshot", block_ok)
+
+    class _Hang(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield frame
+            await asyncio.Event().wait()
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_Hang())
+
+    state = tmp_path / "jobs.json"
+    with _open_proxy(
+        monkeypatch,
+        PROXY_JOB_STATE_PATH=str(state),
+        PROXY_MAX_BYTES_PER_JOB="100000",
+        PROXY_STREAM_IDLE_TIMEOUT_SECONDS="2",
+        PROXY_UPSTREAM_TIMEOUT_SECONDS="5",
+    ) as client:
+        old = _rebind_upstream(
+            client,
+            http=httpx.AsyncClient(transport=_Transport(), http2=False, follow_redirects=False),
+        )
+        token = _issue(client, "y" * 32)
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/responses",
+            "raw_path": b"/v1/responses",
+            "query_string": b"",
+            "headers": [
+                (b"authorization", f"Bearer {token}".encode()),
+                (b"content-type", b"application/json"),
+                (b"accept", b"text/event-stream"),
+                (b"content-length", str(len(body)).encode()),
+                (b"host", b"test"),
+            ],
+            "client": ("testclient", 50000),
+            "server": ("testserver", 80),
+            "root_path": "",
+        }
+        incoming = [{"type": "http.request", "body": body, "more_body": False}]
+        sent: list[dict] = []
+
+        async def receive():
+            if incoming:
+                return incoming.pop(0)
+            await asyncio.sleep(60)
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+
+        task = asyncio.create_task(client.app(scope, receive, send))
+        try:
+            for _ in range(200):
+                if started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert started.is_set()
+            task.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            forwarded = b"".join(part.get("body", b"") for part in sent if isinstance(part.get("body"), bytes))
+            assert b"resp_secret" not in forwarded
+            live = client.app.state.store.resolve(token)
+            assert live is not None
+            assert live.last_result == "cancelled"
+            await _wait_settled(client.app.state.store, live, len(body))
+            restarted = TokenStore(_budget_settings(str(state), max_bytes=100000))
+            again = restarted.resolve(token)
+            assert again is not None
+            assert restarted.bytes_used(again) == len(body)
+            assert again.last_result == "cancelled"
         finally:
             release.set()
             if not task.done():

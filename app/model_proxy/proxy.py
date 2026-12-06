@@ -717,27 +717,29 @@ _SAFE_5XX_HEADERS = frozenset(
 )
 
 
-async def _durable_consume(store: TokenStore, rec: JobTokenRecord, n: int) -> tuple[int, bool]:
-    """Reserve outbound bytes and append the delta off the event loop.
+_background_settlements: set[asyncio.Task[object]] = set()
 
-    Returns ``(taken, persist_failed)``. A failed append rolls the reservation
-    back and reports persistence separately from an exhausted byte budget
-    (AR51-084). Callers must not forward bytes the next process would fail to
-    count.
+
+def _track_settlement(task: asyncio.Task[object]) -> None:
+    """Hold a refund/reap task until it finishes so cancellation cannot drop it."""
+    _background_settlements.add(task)
+    task.add_done_callback(_background_settlements.discard)
+
+
+async def _append_out(store: TokenStore, rec: JobTokenRecord, taken: int, seq: int) -> bool:
+    """Journal ``taken`` bytes. True means the caller now owns them.
+
+    The refund for a cancelled request runs on its own task. A second
+    cancellation therefore cannot leave the reservation charged (AR51-080).
     """
-    taken, seq = store.stage_out(rec, n)
-    if taken == 0 or seq == 0:
-        return taken, False
-    # Await a gate, not the append task. Cancelling this request would otherwise
-    # cancel the task it is waiting on, and the thread would still write the
-    # charge with nobody left to refund it (security / resource-limits).
     loop = asyncio.get_running_loop()
     gate: asyncio.Future[bool] = loop.create_future()
+    keep: asyncio.Future[bool] = loop.create_future()
 
-    async def _append() -> bool:
+    async def _run() -> bool:
         return await asyncio.to_thread(store.append_journal_line, seq, rec.token_hash, taken)
 
-    append = asyncio.create_task(_append())
+    append = asyncio.create_task(_run())
 
     def _finish(task: asyncio.Task[bool]) -> None:
         if gate.done():
@@ -752,26 +754,50 @@ async def _durable_consume(store: TokenStore, rec: JobTokenRecord, n: int) -> tu
         gate.set_result(bool(task.result()))
 
     append.add_done_callback(_finish)
+
+    async def _settle() -> None:
+        try:
+            ok = await append
+        except asyncio.CancelledError:
+            ok = False
+        if not ok:
+            store.rollback_out(rec, taken)
+            if not keep.done():
+                keep.set_result(False)
+            return
+        try:
+            retain = await keep
+        except asyncio.CancelledError:
+            retain = False
+        if not retain:
+            await _durable_refund(store, rec, taken)
+
+    _track_settlement(asyncio.create_task(_settle()))
     try:
         ok = await gate
     except asyncio.CancelledError:
-        # Cancellation here is before the caller records the chunk, so the
-        # request finally cannot refund it. Wait for the append, then journal
-        # the opposite delta so a restart agrees with this process.
-        task = asyncio.current_task()
-        if task is not None:
-            while task.uncancel():
-                pass
-        ok = bool(await asyncio.shield(append))
-        if ok:
-            await asyncio.shield(_durable_refund(store, rec, taken))
-        else:
-            store.rollback_out(rec, taken)
-        if task is not None:
-            task.cancel()
+        if not keep.done():
+            keep.set_result(False)
         raise
     if not ok:
-        store.rollback_out(rec, taken)
+        return False
+    if not keep.done():
+        keep.set_result(True)
+    return True
+
+
+async def _durable_consume(store: TokenStore, rec: JobTokenRecord, n: int) -> tuple[int, bool]:
+    """Reserve outbound bytes and append the delta off the event loop.
+
+    Returns ``(taken, persist_failed)``. A failed append rolls the reservation
+    back and reports persistence separately from an exhausted byte budget
+    (AR51-084). Callers must not forward bytes the next process would fail to
+    count.
+    """
+    taken, seq = store.stage_out(rec, n)
+    if taken == 0 or seq == 0:
+        return taken, False
+    if not await _append_out(store, rec, taken, seq):
         return 0, True
     return taken, False
 
@@ -888,8 +914,7 @@ async def forward_responses(
             if taken:
                 store.rollback_out(rec, taken)
             return b""
-        if seq and not await asyncio.to_thread(store.append_journal_line, seq, rec.token_hash, taken):
-            store.rollback_out(rec, taken)
+        if seq and not await _append_out(store, rec, taken, seq):
             return b""
         metrics.BYTES.labels(direction="out").inc(want)
         return content
@@ -1043,7 +1068,11 @@ async def forward_responses(
         # Incomplete SSE frame held until its blank line arrives (AR51-046/051).
         hold = _SseHold()
         # Frames already inspected/committed; cleared cancelled only for these.
+        # Set only once a drained frame is about to be yielded, not while its
+        # outcome is still being saved (AR51-087).
         terminal_forwarded = False
+        # Drained bytes not yet yielded. Publication can be cancelled before the send.
+        unsent = 0
         outcome_published = False
 
         async def _publish_terminal() -> None:
@@ -1178,6 +1207,31 @@ async def forward_responses(
             await _durable_refund(store, rec, len(emitted))
             return b""
 
+        async def _prepare_forward(emitted: bytes, terminal_done: bool) -> bytes | None:
+            """Save a terminal outcome, then mark it delivered only as the send starts.
+
+            ``None`` tells the caller to stop. Cancellation during the save leaves
+            the bytes in ``unsent`` and does not record a delivered success
+            (AR51-087).
+            """
+            nonlocal terminal_forwarded, result_label, unsent
+            if emitted:
+                unsent += len(emitted)
+            if terminal_done:
+                await _publish_terminal()
+            if not emitted:
+                return b""
+            forwarded = await _unsent_after_expiry(emitted)
+            if not forwarded:
+                unsent = max(0, unsent - len(emitted))
+                result_label = "expired"
+                return None
+            if terminal_done:
+                terminal_forwarded = True
+            unsent = max(0, unsent - len(emitted))
+            metrics.BYTES.labels(direction="out").inc(len(forwarded))
+            return forwarded
+
         def _byte_limit_trailer() -> bytes:
             """Refund unyielded hold and emit a fully charged local trailer.
 
@@ -1210,15 +1264,10 @@ async def forward_responses(
                         result_label = "expired"
                         return
                     emitted, terminal_done = _drain_complete_frames(eof=True)
-                    if terminal_done:
-                        terminal_forwarded = True
-                        await _publish_terminal()
-                    if emitted:
-                        forwarded = await _unsent_after_expiry(emitted)
-                        if not forwarded:
-                            result_label = "expired"
-                            return
-                        metrics.BYTES.labels(direction="out").inc(len(forwarded))
+                    forwarded = await _prepare_forward(emitted, terminal_done)
+                    if forwarded is None:
+                        return
+                    if forwarded:
                         yield forwarded
                     if terminal_done:
                         return
@@ -1245,15 +1294,10 @@ async def forward_responses(
                         result_label = "expired"
                         return
                     emitted, terminal_done = _drain_complete_frames(eof=True)
-                    if terminal_done:
-                        terminal_forwarded = True
-                        await _publish_terminal()
-                    if emitted:
-                        forwarded = await _unsent_after_expiry(emitted)
-                        if not forwarded:
-                            result_label = "expired"
-                            return
-                        metrics.BYTES.labels(direction="out").inc(len(forwarded))
+                    forwarded = await _prepare_forward(emitted, terminal_done)
+                    if forwarded is None:
+                        return
+                    if forwarded:
                         yield forwarded
                     if terminal_done:
                         return
@@ -1280,15 +1324,10 @@ async def forward_responses(
                         result_label = "expired"
                         return
                     emitted, terminal_done = _drain_complete_frames(eof=True)
-                    if terminal_done:
-                        terminal_forwarded = True
-                        await _publish_terminal()
-                    if emitted:
-                        forwarded = await _unsent_after_expiry(emitted)
-                        if not forwarded:
-                            result_label = "expired"
-                            return
-                        metrics.BYTES.labels(direction="out").inc(len(forwarded))
+                    forwarded = await _prepare_forward(emitted, terminal_done)
+                    if forwarded is None:
+                        return
+                    if forwarded:
                         yield forwarded
                     if terminal_done:
                         return
@@ -1324,15 +1363,10 @@ async def forward_responses(
                 emitted, terminal_done = _drain_complete_frames()
                 # Commit before yield so a disconnect mid-send keeps the outcome
                 # without treating an unsent hold inspection as success (security).
-                if terminal_done:
-                    terminal_forwarded = True
-                    await _publish_terminal()
-                if emitted:
-                    forwarded = await _unsent_after_expiry(emitted)
-                    if not forwarded:
-                        result_label = "expired"
-                        return
-                    metrics.BYTES.labels(direction="out").inc(len(forwarded))
+                forwarded = await _prepare_forward(emitted, terminal_done)
+                if forwarded is None:
+                    return
+                if forwarded:
                     yield forwarded
                 if terminal_done:
                     # Drop and refund any bytes buffered after the terminal so
@@ -1366,9 +1400,15 @@ async def forward_responses(
             raise
         finally:
             # Refund bytes that were charged but never yielded (security).
+            # Drained frames are no longer in the hold; a task outside this
+            # request refunds them even if this cleanup is cancelled (AR51-087).
             dropped = hold.clear()
             if dropped:
                 store.refund_bytes_out(rec, dropped)
+            pending = unsent
+            unsent = 0
+            if pending:
+                _track_settlement(asyncio.create_task(_durable_refund(store, rec, pending)))
             try:
                 await _release_stream_ownership()
             finally:

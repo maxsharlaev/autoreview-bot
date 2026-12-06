@@ -15,7 +15,7 @@ from app.logging_setup import configure_logging
 from app.model_proxy import metrics
 from app.model_proxy.auth import require_issuer_auth, resolve_job_bearer
 from app.model_proxy.providers import build_provider
-from app.model_proxy.proxy import allowlist_check, forward_responses, read_bounded_body
+from app.model_proxy.proxy import _track_settlement, allowlist_check, forward_responses, read_bounded_body
 from app.model_proxy.settings import ProxySettings, validate_settings
 from app.model_proxy.tokens import TokenPersistError, TokenStore
 from app.model_proxy.upstream_client import close_upstream_clients, lease_app_client, open_upstream_client
@@ -184,9 +184,11 @@ async def catch_all(full_path: str, request: Request) -> Response:
             pass
 
     # Await a gate so cancelling this request does not cancel the admission
-    # thread. The slot is released only after that thread finishes.
+    # thread. A second cancellation must still release a slot this request
+    # never claimed (AR51-083).
     loop = asyncio.get_running_loop()
     gate: asyncio.Future[str | None] = loop.create_future()
+    keep_slot: asyncio.Future[bool] = loop.create_future()
 
     async def _admit() -> str | None:
         return await asyncio.to_thread(store.begin_request, rec, body_len=0)
@@ -206,21 +208,40 @@ async def catch_all(full_path: str, request: Request) -> Response:
         gate.set_result(task.result())
 
     admission.add_done_callback(_finish_admission)
+
+    async def _reap_unclaimed() -> None:
+        try:
+            err = await admission
+        except asyncio.CancelledError:
+            return
+        try:
+            claimed = await keep_slot
+        except asyncio.CancelledError:
+            claimed = False
+        if err is None and not claimed:
+            await asyncio.to_thread(store.end_request, rec, refund_request=True)
+
+    reap = asyncio.create_task(_reap_unclaimed())
+    _track_settlement(reap)
     try:
         limit_err = await gate
     except asyncio.CancelledError:
-        # The worker thread keeps running after this await is cancelled.
-        # Release the slot only when admission actually took it, then re-raise.
-        task = asyncio.current_task()
-        if task is not None:
-            while task.uncancel():
+        if not keep_slot.done():
+            keep_slot.set_result(False)
+        current = asyncio.current_task()
+        if current is not None:
+            while current.uncancel():
                 pass
-        limit_err = await asyncio.shield(admission)
-        if limit_err is None:
-            await asyncio.shield(asyncio.to_thread(store.end_request, rec, refund_request=True))
-        if task is not None:
-            task.cancel()
+        try:
+            await asyncio.shield(reap)
+        except asyncio.CancelledError:
+            # The reap task is already running and still releases the slot.
+            pass
+        if current is not None:
+            current.cancel()
         raise
+    if not keep_slot.done():
+        keep_slot.set_result(limit_err is None)
     if limit_err:
         metrics.REQUESTS.labels(result=limit_err).inc()
         if limit_err == "persist_failed":
