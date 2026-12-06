@@ -1122,14 +1122,19 @@ async def forward_responses(
                         return
                     if _apply_terminal():
                         return
+                    # The HTTP status already classified a rejection. A stall is
+                    # recorded on its own counter and must not replace that
+                    # outcome with a connectivity failure.
                     if kind == "idle":
                         metrics.UPSTREAM_ERRORS.labels(kind="idle_timeout").inc()
-                        result_label = "idle_timeout"
+                        if stream_open:
+                            result_label = "idle_timeout"
                     elif kind == "expired":
                         result_label = "expired"
                     else:
                         metrics.UPSTREAM_ERRORS.labels(kind="timeout").inc()
-                        result_label = "upstream_timeout"
+                        if stream_open:
+                            result_label = "upstream_timeout"
                     return
                 except httpx.HTTPError as exc:
                     # A reset can win the read race after the token's wall-clock
@@ -1149,9 +1154,11 @@ async def forward_responses(
                         return
                     # Headers were already sent, so the HTTP status cannot change.
                     # The metric still keeps the transport cause (read timeout versus reset).
+                    # A known non-2xx rejection stays that outcome (auth stall).
                     error, _kind, _status_code, metric_kind = classify_transport(exc)
                     metrics.UPSTREAM_ERRORS.labels(kind=metric_kind).inc()
-                    result_label = error
+                    if stream_open:
+                        result_label = error
                     logger.info(
                         "model_proxy upstream error kind=%s job_id=%s",
                         type(exc).__name__,

@@ -276,11 +276,6 @@ def _drop_tool_output(message: str) -> str:
     return "\n".join(kept)
 
 
-def session_log_has_http_envelope(message: str) -> bool:
-    """True when the log contains a real HTTP 502/503 proxy envelope (AR51-001)."""
-    return _http_envelope_token(_drop_tool_output(message)) != ""
-
-
 def classify_codex_error(message: str) -> str:
     # Tool output is reviewed data. Diagnostics are Codex's own lines only.
     message = _drop_tool_output(message)

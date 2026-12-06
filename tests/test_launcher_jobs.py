@@ -204,6 +204,7 @@ def test_apply_proxy_job_result_prefers_byte_limit_over_disconnect() -> None:
     from app.launcher.jobs import apply_proxy_job_result
     from app.services.constants import CODEX_AUTH, CODEX_QUOTA, CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE
 
+    # A classified outage, including one taken from a 502/503 line, loses to the cap.
     assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "byte_limit") == CODEX_UNAVAILABLE
     assert apply_proxy_job_result(CODEX_UNAVAILABLE, "upstream_5xx") == CODEX_UPSTREAM_UNAVAILABLE
     # AR51-064: quota and auth win when Codex dropped the SSE marker.
@@ -216,7 +217,6 @@ def test_apply_proxy_job_result_prefers_byte_limit_over_disconnect() -> None:
     # Reviewed proxy-shaped text is not an outage when lookup is missing or succeeded.
     assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "") == CODEX_UNAVAILABLE
     assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "ok") == CODEX_UNAVAILABLE
-    assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "", http_envelope=True) == CODEX_UNAVAILABLE
     # AR51-068: pool saturation is the proxy's classification, including when the log omitted it.
     assert apply_proxy_job_result(CODEX_UNAVAILABLE, "upstream_pool_timeout") == CODEX_UPSTREAM_UNAVAILABLE
     assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "upstream_pool_timeout") == CODEX_UPSTREAM_UNAVAILABLE
@@ -282,6 +282,28 @@ def test_run_review_job_ignores_proxy_shaped_text_without_an_outcome(staged, log
     with pytest.raises(LauncherJobError, match="codex exit 1") as excinfo:
         run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)  # type: ignore[arg-type]
     assert excinfo.value.code == "CODEX_UNAVAILABLE"
+
+
+def test_run_review_job_keeps_byte_limit_over_an_http_envelope(staged, monkeypatch) -> None:
+    """Reviewed 503 text does not turn an authenticated byte limit into an outage."""
+    from app.services.constants import CODEX_UNAVAILABLE
+
+    base, job_id, ref = staged
+    fake = FakeDocker()
+    fake.wait_code = 1
+    fake.logs = lambda container_id, tail=200: "opr-review: codex exit 1"  # type: ignore[method-assign]
+    work = base / job_id / ".opr-work"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "codex-session.log").write_text(
+        'Error: unexpected status 503 Service Unavailable: {"error":"upstream_5xx","kind":"upstream_5xx"}'
+        " url=https://proxy.internal/v1/responses request_id=req_9\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("app.launcher.jobs.read_proxy_job_result", lambda *_a, **_k: "byte_limit")
+
+    with pytest.raises(LauncherJobError, match="codex exit 1") as excinfo:
+        run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)  # type: ignore[arg-type]
+    assert excinfo.value.code == CODEX_UNAVAILABLE
 
 
 def test_run_review_job_ignores_http_envelope_when_lookup_is_down(staged) -> None:

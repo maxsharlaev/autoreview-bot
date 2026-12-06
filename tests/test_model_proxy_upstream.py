@@ -1767,6 +1767,106 @@ def test_sse_429_quota_body_is_not_counted_as_rate_limit(
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="rate_limit") == before_rate
 
 
+class _StallAfterByte(httpx.AsyncByteStream):
+    def __init__(self, first: bytes, exc: BaseException | None = None) -> None:
+        self._first = first
+        self._exc = exc
+        self._release = asyncio.Event()
+
+    async def __aiter__(self):
+        yield self._first
+        if self._exc is not None:
+            raise self._exc
+        try:
+            await asyncio.wait_for(self._release.wait(), timeout=2)
+        except TimeoutError:
+            return
+
+    async def aclose(self) -> None:
+        self._release.set()
+
+
+def test_stalled_sse_401_stays_an_auth_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 401 whose body never finishes is still an auth rejection, not an outage."""
+    from app.launcher.jobs import apply_proxy_job_result
+    from app.services.constants import CODEX_AUTH, CODEX_UNAVAILABLE
+
+    metrics.reset_model_health_for_tests()
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    before_auth = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth")
+    before_idle = _sample(metrics.REQUESTS, result="idle_timeout")
+    before_err = _sample(metrics.UPSTREAM_ERRORS, kind="idle_timeout")
+    jid = "s" * 32
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                401,
+                headers={"content-type": "text/event-stream"},
+                stream=_StallAfterByte(b"data: "),
+            )
+
+    with _open_proxy(monkeypatch, PROXY_STREAM_IDLE_TIMEOUT_SECONDS="0.4") as client:
+        old = _rebind_upstream(
+            client,
+            http=httpx.AsyncClient(transport=_Transport(), http2=False, follow_redirects=False),
+        )
+        token = _issue(client, jid)
+        try:
+            with client.stream(
+                "POST",
+                "/v1/responses",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                },
+                content=b'{"model":"x","stream":true}',
+            ) as response:
+                assert response.status_code == 401
+                b"".join(response.iter_bytes())
+            outcome = client.get(
+                f"/internal/jobs/{jid}/outcome",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        finally:
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
+            client.app.state.http = old
+    assert outcome.status_code == 200
+    assert outcome.json() == {"result": "upstream_auth"}
+    assert apply_proxy_job_result(CODEX_UNAVAILABLE, "upstream_auth") == CODEX_AUTH
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth") == before_auth + 1
+    assert _sample(metrics.REQUESTS, result="idle_timeout") == before_idle
+    assert _sample(metrics.UPSTREAM_ERRORS, kind="idle_timeout") == before_err + 1
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+
+
+def test_sse_401_transport_error_stays_an_auth_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reset while reading a 401 body does not become a connectivity failure."""
+    metrics.reset_model_health_for_tests()
+    metrics.note_model_attempt("upstream_5xx", 0.01)
+    before_auth = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth")
+    before_reset = _sample(metrics.REQUESTS, result="upstream_reset")
+    before_err = _sample(metrics.UPSTREAM_ERRORS, kind="connection_reset")
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                401,
+                headers={"content-type": "text/event-stream"},
+                stream=_StallAfterByte(b"data: ", httpx.RemoteProtocolError("closed")),
+            )
+
+    status, _body = _post(monkeypatch, _Transport(), jid="t" * 32, stream=True)
+    assert status == 401
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth") == before_auth + 1
+    assert _sample(metrics.REQUESTS, result="upstream_reset") == before_reset
+    assert _sample(metrics.UPSTREAM_ERRORS, kind="connection_reset") == before_err + 1
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+
+
 def test_sse_401_server_error_body_stays_an_auth_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
     """A 401 stream whose SSE body says server_error must not page as an outage."""
     metrics.reset_model_health_for_tests()

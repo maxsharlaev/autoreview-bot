@@ -30,7 +30,7 @@ from app.launcher.timeouts import (
     max_review_timeout_seconds,
     validate_checkout_orphan_ttl,
 )
-from app.services.codex_runner import classify_codex_error, session_log_has_http_envelope
+from app.services.codex_runner import classify_codex_error
 from app.services.constants import CODEX_AUTH, CODEX_QUOTA, CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE
 
 _RUN_ID_RE = re.compile(r"\A[0-9a-fA-F-]{1,36}\Z")
@@ -99,12 +99,7 @@ def read_proxy_job_result(job_id: str, proxy_token: str, *, timeout_s: float = 1
     return result.strip() if isinstance(result, str) else ""
 
 
-def apply_proxy_job_result(
-    classified: str,
-    proxy_result: str,
-    *,
-    http_envelope: bool = False,
-) -> str:
+def apply_proxy_job_result(classified: str, proxy_result: str) -> str:
     """Prefer the proxy's own result over a session log that dropped the marker.
 
     Quota, authentication, and rate-limit outcomes win even when Codex only
@@ -117,10 +112,8 @@ def apply_proxy_job_result(
     if proxy_result == "upstream_auth":
         return CODEX_AUTH
     if proxy_result == "byte_limit":
-        # An HTTP envelope is the proxy body Codex logged. It is not replaced
-        # by the local cap (tokens.py sticky-limit finding).
-        if classified == CODEX_UPSTREAM_UNAVAILABLE and http_envelope:
-            return CODEX_UPSTREAM_UNAVAILABLE
+        # Authenticated metadata. A 502/503 line in the merged log is the same
+        # untrusted text as the classification and must not restore an outage.
         return CODEX_UNAVAILABLE
     # An explicit quota or auth line in the log still wins over throttling.
     # Rate-limit only replaces a disconnect / outage classification (AR51-055).
@@ -342,11 +335,7 @@ def run_review_job(
             if not full_text:
                 full_text = logs[-16000:] if logs else ""
             code = classify_codex_error(full_text) if full_text.strip() else "CODEX_SANDBOX"
-            code = apply_proxy_job_result(
-                code,
-                read_proxy_job_result(job_id, proxy_token),
-                http_envelope=session_log_has_http_envelope(full_text),
-            )
+            code = apply_proxy_job_result(code, read_proxy_job_result(job_id, proxy_token))
             if code not in (CODEX_QUOTA, CODEX_AUTH, CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE):
                 code = "CODEX_SANDBOX"
             logger.info(
