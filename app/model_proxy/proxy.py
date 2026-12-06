@@ -98,6 +98,9 @@ _UTF8_BOM = b"\xef\xbb\xbf"
 # Complete SSE frame only — never glued onto a truncated upstream event.
 # Top-level "error":"byte_limit" is what classify_codex_error trusts (AR51-046).
 _BYTE_LIMIT_SSE = b'event: error\ndata: {"error":"byte_limit"}\n\n'
+# Local storage failure. Distinct from the byte cap so operators are not sent
+# to raise PROXY_MAX_BYTES_PER_JOB when the state volume could not be written.
+_PERSIST_FAILED_SSE = b'event: error\ndata: {"error":"persist_failed"}\n\n'
 
 
 # Prebuilt frames only — never interpolate a label into SSE (security).
@@ -714,20 +717,22 @@ _SAFE_5XX_HEADERS = frozenset(
 )
 
 
-async def _durable_consume(store: TokenStore, rec: JobTokenRecord, n: int) -> int:
+async def _durable_consume(store: TokenStore, rec: JobTokenRecord, n: int) -> tuple[int, bool]:
     """Reserve outbound bytes and append the delta off the event loop.
 
-    A failed append rolls the reservation back and returns 0. Callers must not
-    forward bytes the next process would fail to count (security / resource-limits).
+    Returns ``(taken, persist_failed)``. A failed append rolls the reservation
+    back and reports persistence separately from an exhausted byte budget
+    (AR51-084). Callers must not forward bytes the next process would fail to
+    count.
     """
     taken, seq = store.stage_out(rec, n)
     if taken == 0 or seq == 0:
-        return taken
+        return taken, False
     ok = await asyncio.to_thread(store.append_journal_line, seq, rec.token_hash, taken)
     if not ok:
         store.rollback_out(rec, taken)
-        return 0
-    return taken
+        return 0, True
+    return taken, False
 
 
 async def _durable_refund(store: TokenStore, rec: JobTokenRecord, n: int) -> int:
@@ -1238,7 +1243,17 @@ async def forward_responses(
                 # enter hold; never forward uncharged upstream payload (security).
                 # Do not reserve trailer space that would truncate a fitting
                 # response (AR51-051).
-                accepted = await _durable_consume(store, rec, len(chunk))
+                accepted, persist_failed = await _durable_consume(store, rec, len(chunk))
+                if persist_failed:
+                    # The budget still has room. A full state volume is not a
+                    # byte cap (AR51-084).
+                    result_label = "persist_failed"
+                    await _durable_note(store, rec, "persist_failed", attempt_id)
+                    await _close_upstream()
+                    if store.try_consume_bytes_out(rec, len(_PERSIST_FAILED_SSE)):
+                        metrics.BYTES.labels(direction="out").inc(len(_PERSIST_FAILED_SSE))
+                        yield _PERSIST_FAILED_SSE
+                    return
                 if accepted > 0:
                     hold.extend(chunk[:accepted])
                 emitted, terminal_done = _drain_complete_frames()
@@ -1291,11 +1306,11 @@ async def forward_responses(
                 # Record even when cleanup is cancelled (AR51-059).
                 if terminal_forwarded:
                     cancelled = False
-                if cancelled and result_label != "byte_limit":
+                if cancelled and result_label not in {"byte_limit", "persist_failed"}:
                     result_label = "cancelled"
                 if attempt_recorded:
                     pass
-                elif result_label in ("expired", "byte_limit"):
+                elif result_label in ("expired", "byte_limit", "persist_failed"):
                     metrics.REQUESTS.labels(result=result_label).inc()
                 else:
                     metrics.note_model_attempt(result_label, time.monotonic() - started)
@@ -1444,7 +1459,21 @@ async def forward_responses(
                 break
             if not chunk:
                 continue
-            accepted = await _durable_consume(store, rec, len(chunk))
+            accepted, persist_failed = await _durable_consume(store, rec, len(chunk))
+            if persist_failed:
+                await _release_buffered()
+                metrics.REQUESTS.labels(result="persist_failed").inc()
+                await _durable_note(store, rec, "persist_failed", attempt_id)
+                body_out = b'{"error":"persist_failed"}'
+                if not store.try_consume_bytes_out(rec, len(body_out)):
+                    body_out = b""
+                else:
+                    metrics.BYTES.labels(direction="out").inc(len(body_out))
+                return Response(
+                    status_code=503,
+                    content=body_out,
+                    media_type="application/json",
+                )
             if accepted < len(chunk):
                 await _close_upstream()
                 # The accepted slice was reserved and is not forwarded. Give it

@@ -491,6 +491,22 @@ def test_refund_and_try_consume_out_is_atomic() -> None:
     store.note_result(pair, "upstream_5xx", attempt=later_sibling)
     assert pair.last_result == "upstream_5xx"
     store.end_request(pair)
+    # The first stream publishes the outage, the retry recovers it, then the
+    # first stream's cleanup must not restore the outage (AR51-046).
+    issued_retry = store.issue(job_id="r" * 32, timeout_seconds=60)
+    retry = store.resolve(issued_retry.token)
+    assert retry is not None
+    assert store.begin_request(retry, body_len=0) is None
+    first = store.open_attempt(retry)
+    store.note_result(retry, "upstream_5xx", attempt=first)
+    second = store.open_attempt(retry)
+    store.note_result(retry, "ok", attempt=second)
+    assert retry.last_result == "ok"
+    store.note_result(retry, "upstream_5xx", attempt=first)
+    assert retry.last_result == "ok"
+    store.note_result(retry, "byte_limit")
+    assert retry.last_result == "byte_limit"
+    store.end_request(retry)
 
 
 def test_job_outcome_survives_a_new_process(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -747,14 +763,14 @@ def test_failed_chunk_append_rolls_back_and_restart_keeps_the_journal(
     rec = store.resolve(issued.token)
     assert rec is not None
     assert store.begin_request(rec, body_len=10) is None
-    assert asyncio.run(_durable_consume(store, rec, 30)) == 30
+    assert asyncio.run(_durable_consume(store, rec, 30)) == (30, False)
     assert store.bytes_used(rec) == 40
 
     def fail_append(self: TokenStore, seq: int, token_hash: str, delta: int) -> bool:
         return False
 
     monkeypatch.setattr(TokenStore, "append_journal_line", fail_append)
-    assert asyncio.run(_durable_consume(store, rec, 20)) == 0
+    assert asyncio.run(_durable_consume(store, rec, 20)) == (0, True)
     assert store.bytes_used(rec) == 40
     monkeypatch.undo()
 
@@ -762,7 +778,7 @@ def test_failed_chunk_append_rolls_back_and_restart_keeps_the_journal(
     again = restarted.resolve(issued.token)
     assert again is not None
     assert restarted.bytes_used(again) == 40
-    assert asyncio.run(_durable_consume(restarted, again, 60)) == 60
+    assert asyncio.run(_durable_consume(restarted, again, 60)) == (60, False)
     assert restarted.bytes_used(again) == 100
 
 
@@ -808,7 +824,7 @@ async def test_slow_chunk_journal_does_not_stall_the_event_loop(tmp_path, monkey
     assert store.consume_bytes_out(other, 5) == 5
     assert time.monotonic() - t0 < 0.2
     release.set()
-    assert await task == 10
+    assert await task == (10, False)
 
 
 @pytest.mark.asyncio
@@ -907,6 +923,99 @@ async def test_cancelled_non_stream_refunds_accepted_chunk(monkeypatch: pytest.M
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
             await client.app.state.http.aclose()
+            client.app.state.http = old
+
+
+def test_journal_failure_is_storage_not_a_byte_limit(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """AR51-084: an unwritable journal is a 503, not a 429 byte cap."""
+    from app.model_proxy.tokens import TokenStore
+
+    def fail_append(self: TokenStore, seq: int, token_hash: str, delta: int) -> bool:
+        return False
+
+    monkeypatch.setattr(TokenStore, "append_journal_line", fail_append)
+    payload = b'{"ok":true,"pad":"yyyy"}'
+    with _open_proxy(
+        monkeypatch,
+        PROXY_JOB_STATE_PATH=str(tmp_path / "jobs.json"),
+        PROXY_MAX_BYTES_PER_JOB="100000",
+        PROXY_MAX_BODY_BYTES="1000",
+    ) as client:
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=payload, headers={"content-type": "application/json"})
+
+        old = _rebind_upstream(client, http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        jid = "s" * 32
+        tok = _issue(client, jid)
+        try:
+            response = client.post(
+                "/v1/responses",
+                headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                content=b'{"model":"x"}',
+            )
+            assert response.status_code == 503, response.text
+            assert response.json()["error"] == "persist_failed"
+            outcome = client.get(
+                f"/internal/jobs/{jid}/outcome",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert outcome.status_code == 200
+            assert outcome.json() == {"result": "persist_failed"}
+        finally:
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
+            client.app.state.http = old
+
+
+def test_stream_journal_failure_is_not_a_byte_limit_trailer(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """AR51-084: a streaming completion with room in the budget does not become byte_limit."""
+    from app.model_proxy.tokens import TokenStore
+
+    def fail_append(self: TokenStore, seq: int, token_hash: str, delta: int) -> bool:
+        return False
+
+    monkeypatch.setattr(TokenStore, "append_journal_line", fail_append)
+    frame = b"data: hi\n\n"
+    with _open_proxy(
+        monkeypatch,
+        PROXY_JOB_STATE_PATH=str(tmp_path / "jobs.json"),
+        PROXY_MAX_BYTES_PER_JOB="100000",
+        PROXY_MAX_BODY_BYTES="1000",
+    ) as client:
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=frame, headers={"content-type": "text/event-stream"})
+
+        old = _rebind_upstream(client, http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        jid = "t" * 32
+        tok = _issue(client, jid)
+        try:
+            with client.stream(
+                "POST",
+                "/v1/responses",
+                headers={
+                    "Authorization": f"Bearer {tok}",
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                },
+                content=b'{"model":"x","stream":true}',
+            ) as resp:
+                assert resp.status_code == 200
+                body = b"".join(resp.iter_bytes())
+            assert b'"error":"persist_failed"' in body
+            assert b'"error":"byte_limit"' not in body
+            assert b"data: hi" not in body
+            outcome = client.get(
+                f"/internal/jobs/{jid}/outcome",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert outcome.json() == {"result": "persist_failed"}
+        finally:
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
             client.app.state.http = old
 
 

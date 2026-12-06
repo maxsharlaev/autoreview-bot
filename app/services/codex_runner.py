@@ -309,7 +309,7 @@ def classify_codex_error(message: str) -> str:
     ):
         return CODEX_AUTH
     http_token = _http_envelope_token(message)
-    if http_token in {"byte_limit", "upstream_rate_limit"}:
+    if http_token in {"byte_limit", "persist_failed", "upstream_rate_limit"}:
         return CODEX_UNAVAILABLE
     if http_token == "upstream_quota":
         return CODEX_QUOTA
@@ -326,7 +326,7 @@ def classify_codex_error(message: str) -> str:
         if _bare_json_line(ln) and not bare_json_is_whole_message:
             continue
         token = _json_proxy_error(ln.lower()) if _proxy_shaped_line(ln.lower()) else ""
-        if token == "byte_limit":
+        if token in {"byte_limit", "persist_failed"}:
             return CODEX_UNAVAILABLE
         if token == "upstream_quota":
             return CODEX_QUOTA

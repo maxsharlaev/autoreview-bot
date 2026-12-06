@@ -82,6 +82,9 @@ class JobTokenRecord:
     outage_attempt: int | None = None
     # True when the attempt was opened after an outage was already published.
     attempt_after: dict[int, bool] = field(default_factory=dict)
+    # Attempt that published the current last_result. Older cleanups must not
+    # restore a label a newer attempt already replaced (AR51-046).
+    result_attempt: int | None = None
     # Thread-safe signal: set on expiry so async waiters wake immediately
     # even when upstream is silent (ARB32-006).
     invalidated: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
@@ -673,10 +676,12 @@ class TokenStore:
     def note_result(self, rec: JobTokenRecord, result: str, *, attempt: int | None = None) -> None:
         """Remember the outcome of one attempt (AR51-046 / AR51-041).
 
-        ``byte_limit`` sticks against ``ok`` and ``cancelled``. A provider
-        outage is not replaced by a sibling ``ok``, ``cancelled``, quota, auth,
-        or rate-limit. An attempt opened after that outage was published can
-        recover it. A later local cap then becomes the job outcome.
+        ``byte_limit`` and ``persist_failed`` stick against ``ok`` and
+        ``cancelled``. A provider outage is not replaced by a sibling ``ok``,
+        ``cancelled``, quota, auth, or rate-limit. An attempt opened after that
+        outage was published can recover it. Cleanup of an older attempt cannot
+        put the outage back (AR51-046). A later local cap then becomes the job
+        outcome.
         """
         label = (result or "").strip()
         if not label:
@@ -691,16 +696,20 @@ class TokenStore:
                 after = live.outage_attempt is not None
             else:
                 after = live.attempt_after.get(attempt, False)
-            if live.last_result == "byte_limit" and label in {"ok", "cancelled"}:
+            if live.result_attempt is not None and attempt < live.result_attempt:
+                return
+            if live.last_result in {"byte_limit", "persist_failed"} and label in {"ok", "cancelled"}:
                 return
             if label in _OUTAGE_RESULTS:
                 live.outage_attempt = attempt
                 live.last_result = label
+                live.result_attempt = attempt
                 self._persist_locked()
                 return
-            if label == "byte_limit":
+            if label in {"byte_limit", "persist_failed"}:
                 live.outage_attempt = None
                 live.last_result = label
+                live.result_attempt = attempt
                 self._persist_locked()
                 return
             sibling = live.outage_attempt is not None and not after
@@ -711,6 +720,7 @@ class TokenStore:
             if live.outage_attempt is not None and after and label in {"ok"} | _ACTIONABLE_RESULTS:
                 live.outage_attempt = None
             live.last_result = label
+            live.result_attempt = attempt
             self._persist_locked()
 
     def end_request(self, rec: JobTokenRecord, *, refund_request: bool = False) -> None:

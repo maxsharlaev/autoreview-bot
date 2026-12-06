@@ -139,9 +139,10 @@ def apply_proxy_job_result(classified: str, proxy_result: str) -> str:
         return CODEX_QUOTA
     if proxy_result == "upstream_auth":
         return CODEX_AUTH
-    if proxy_result == "byte_limit":
+    if proxy_result in {"byte_limit", "persist_failed"}:
         # Authenticated metadata. A 502/503 line in the merged log is the same
         # untrusted text as the classification and must not restore an outage.
+        # persist_failed is a local state-volume error, not a provider outage.
         return CODEX_UNAVAILABLE
     if proxy_result == "upstream_rate_limit":
         return CODEX_UNAVAILABLE

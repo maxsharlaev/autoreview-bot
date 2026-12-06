@@ -206,6 +206,7 @@ def test_apply_proxy_job_result_prefers_byte_limit_over_disconnect() -> None:
 
     # A classified outage, including one taken from a 502/503 line, loses to the cap.
     assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "byte_limit") == CODEX_UNAVAILABLE
+    assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "persist_failed") == CODEX_UNAVAILABLE
     assert apply_proxy_job_result(CODEX_UNAVAILABLE, "upstream_5xx") == CODEX_UPSTREAM_UNAVAILABLE
     # AR51-064: quota and auth win when Codex dropped the SSE marker.
     assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "upstream_quota") == CODEX_QUOTA
