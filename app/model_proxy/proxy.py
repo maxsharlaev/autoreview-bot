@@ -714,29 +714,39 @@ _SAFE_5XX_HEADERS = frozenset(
 )
 
 
-def _fit_generated_body(store: TokenStore, rec: JobTokenRecord, content: bytes) -> bytes:
-    """Charge a locally generated error body, or return empty when it does not fit.
+async def _durable_consume(store: TokenStore, rec: JobTokenRecord, n: int) -> int:
+    """Reserve outbound bytes and append the delta off the event loop.
 
-    The status and the recorded outcome stay. Uncharged error JSON must not
-    leave the proxy after the job byte cap is already spent (security / limits).
+    A failed append rolls the reservation back and returns 0. Callers must not
+    forward bytes the next process would fail to count (security / resource-limits).
     """
-    charged = _charge_outbound(store, rec, content)
-    if charged is None:
-        return b""
-    return charged
+    taken, seq = store.stage_out(rec, n)
+    if taken == 0 or seq == 0:
+        return taken
+    ok = await asyncio.to_thread(store.append_journal_line, seq, rec.token_hash, taken)
+    if not ok:
+        store.rollback_out(rec, taken)
+        return 0
+    return taken
 
 
-def _charge_outbound(store: TokenStore, rec: JobTokenRecord, payload: bytes) -> bytes | None:
-    """Charge ``payload`` against the job byte cap before sending it.
+async def _durable_refund(store: TokenStore, rec: JobTokenRecord, n: int) -> int:
+    """Return outbound bytes and journal the refund off the event loop."""
+    refunded, seq = store.stage_refund(rec, n)
+    if refunded == 0 or seq == 0:
+        return refunded
+    await asyncio.to_thread(store.append_journal_line, seq, rec.token_hash, -refunded)
+    return refunded
 
-    ``None`` means the bytes do not fit. Callers must not emit them: a
-    replacement body that skips the cap bypasses ``max_bytes_per_job``.
-    """
-    if not store.try_consume_bytes_out(rec, len(payload)):
-        return None
-    if payload:
-        metrics.BYTES.labels(direction="out").inc(len(payload))
-    return payload
+
+async def _durable_note(
+    store: TokenStore,
+    rec: JobTokenRecord,
+    result: str,
+    attempt: int | None,
+) -> None:
+    """Checkpoint the outcome off the event loop."""
+    await asyncio.to_thread(store.note_result, rec, result, attempt=attempt)
 
 
 def _5xx_forward_headers(response: httpx.Response) -> dict[str, str]:
@@ -808,7 +818,7 @@ async def forward_responses(
         pool=10.0,
     )
 
-    def _finish(result: str, *, error_kind: str | None = None) -> None:
+    async def _finish(result: str, *, error_kind: str | None = None) -> None:
         if error_kind:
             metrics.UPSTREAM_ERRORS.labels(kind=error_kind).inc()
         elapsed = time.monotonic() - started
@@ -820,7 +830,23 @@ async def forward_responses(
             int(elapsed * 1000),
             extra={"job_id": rec.job_id, "kind": result},
         )
-        store.note_result(rec, result, attempt=attempt_id)
+        await _durable_note(store, rec, result, attempt_id)
+
+    async def _durable_fit(content: bytes) -> bytes:
+        """Charge a generated body via the journal, or return empty when it does not fit."""
+        want = len(content)
+        if want == 0:
+            return content
+        taken, seq = store.stage_out(rec, want)
+        if taken != want:
+            if taken:
+                store.rollback_out(rec, taken)
+            return b""
+        if seq and not await asyncio.to_thread(store.append_journal_line, seq, rec.token_hash, taken):
+            store.rollback_out(rec, taken)
+            return b""
+        metrics.BYTES.labels(direction="out").inc(want)
+        return content
 
     response: httpx.Response | None = None
     try:
@@ -837,10 +863,10 @@ async def forward_responses(
         )
         budget = min(_remaining(overall_deadline), _token_remaining(rec))
         if budget <= 0:
-            _finish("upstream_timeout", error_kind="timeout")
+            await _finish("upstream_timeout", error_kind="timeout")
             return Response(
                 status_code=504,
-                content=_fit_generated_body(store, rec, error_body("upstream_timeout", "overall_timeout")),
+                content=await _durable_fit(error_body("upstream_timeout", "overall_timeout")),
                 media_type="application/json",
             )
         try:
@@ -860,10 +886,10 @@ async def forward_responses(
                     content='{"error":"expired"}',
                     media_type="application/json",
                 )
-            _finish("upstream_timeout", error_kind="timeout")
+            await _finish("upstream_timeout", error_kind="timeout")
             return Response(
                 status_code=504,
-                content=_fit_generated_body(store, rec, error_body("upstream_timeout", "overall_timeout")),
+                content=await _durable_fit(error_body("upstream_timeout", "overall_timeout")),
                 media_type="application/json",
             )
     except (httpx.TimeoutException, httpx.HTTPError) as exc:
@@ -872,10 +898,10 @@ async def forward_responses(
         # PoolTimeout is ordinary saturation: return backpressure and keep the
         # shared client. Rotating here would open a new 100-connection pool while
         # active streams still hold the retired one.
-        _finish(error, error_kind=metric_kind)
+        await _finish(error, error_kind=metric_kind)
         return Response(
             status_code=status_code,
-            content=_fit_generated_body(store, rec, error_body(error, kind)),
+            content=await _durable_fit(error_body(error, kind)),
             media_type="application/json",
         )
 
@@ -974,13 +1000,13 @@ async def forward_responses(
         terminal_forwarded = False
         outcome_published = False
 
-        def _publish_terminal() -> None:
+        async def _publish_terminal() -> None:
             """Store the terminal label before the client is sent the frame (AR51-079)."""
             nonlocal outcome_published
             if outcome_published:
                 return
             outcome_published = True
-            store.note_result(rec, result_label, attempt=attempt_id)
+            await _durable_note(store, rec, result_label, attempt_id)
 
         # A known non-2xx status was already counted when the body did not fit.
         attempt_recorded = False
@@ -1128,7 +1154,7 @@ async def forward_responses(
                     emitted, terminal_done = _drain_complete_frames(eof=True)
                     if terminal_done:
                         terminal_forwarded = True
-                        _publish_terminal()
+                        await _publish_terminal()
                     if emitted:
                         metrics.BYTES.labels(direction="out").inc(len(emitted))
                         yield emitted
@@ -1159,7 +1185,7 @@ async def forward_responses(
                     emitted, terminal_done = _drain_complete_frames(eof=True)
                     if terminal_done:
                         terminal_forwarded = True
-                        _publish_terminal()
+                        await _publish_terminal()
                     if emitted:
                         metrics.BYTES.labels(direction="out").inc(len(emitted))
                         yield emitted
@@ -1190,7 +1216,7 @@ async def forward_responses(
                     emitted, terminal_done = _drain_complete_frames(eof=True)
                     if terminal_done:
                         terminal_forwarded = True
-                        _publish_terminal()
+                        await _publish_terminal()
                     if emitted:
                         metrics.BYTES.labels(direction="out").inc(len(emitted))
                         yield emitted
@@ -1212,7 +1238,7 @@ async def forward_responses(
                 # enter hold; never forward uncharged upstream payload (security).
                 # Do not reserve trailer space that would truncate a fitting
                 # response (AR51-051).
-                accepted = store.consume_bytes_out(rec, len(chunk))
+                accepted = await _durable_consume(store, rec, len(chunk))
                 if accepted > 0:
                     hold.extend(chunk[:accepted])
                 emitted, terminal_done = _drain_complete_frames()
@@ -1220,7 +1246,7 @@ async def forward_responses(
                 # without treating an unsent hold inspection as success (security).
                 if terminal_done:
                     terminal_forwarded = True
-                    _publish_terminal()
+                    await _publish_terminal()
                 if emitted:
                     metrics.BYTES.labels(direction="out").inc(len(emitted))
                     yield emitted
@@ -1242,7 +1268,7 @@ async def forward_responses(
                         metrics.note_model_attempt(provider_result, time.monotonic() - started)
                         attempt_recorded = True
                     result_label = "byte_limit"
-                    store.note_result(rec, "byte_limit", attempt=attempt_id)
+                    await _durable_note(store, rec, "byte_limit", attempt_id)
                     await _close_upstream()
                     trailer = _byte_limit_trailer()
                     if trailer:
@@ -1273,7 +1299,7 @@ async def forward_responses(
                     metrics.REQUESTS.labels(result=result_label).inc()
                 else:
                     metrics.note_model_attempt(result_label, time.monotonic() - started)
-                store.note_result(rec, result_label, attempt=attempt_id)
+                await _durable_note(store, rec, result_label, attempt_id)
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 logger.info(
                     "model_proxy outcome job_id=%s kind=%s duration_ms=%s",
@@ -1292,18 +1318,18 @@ async def forward_responses(
         # cap, send nothing rather than an uncharged token (security).
         await _close_upstream()
         payload = error_body("upstream_5xx", "upstream_5xx")
-        charged = _charge_outbound(store, rec, payload)
-        if charged is None:
+        charged = await _durable_fit(payload)
+        if not charged:
             # The provider failed. Withholding the body is local; the status,
             # safe headers, and attempt stay the provider 5xx (AR51-063).
-            _finish("upstream_5xx")
+            await _finish("upstream_5xx")
             return Response(
                 status_code=response.status_code,
                 content=b"",
                 media_type="application/json",
                 headers=_5xx_forward_headers(response),
             )
-        _finish("upstream_5xx")
+        await _finish("upstream_5xx")
         return Response(
             status_code=response.status_code,
             content=charged,
@@ -1328,13 +1354,19 @@ async def forward_responses(
     # Non-stream: caller retains slot ownership; we never end_request here.
     chunks: list[bytes] = []
     aiter = response.aiter_bytes()
+    delivered = False
 
-    def _release_buffered() -> None:
-        """Return charged bytes that this response will not forward (AR51-075)."""
+    async def _release_buffered() -> None:
+        """Return charged bytes that this response will not forward.
+
+        Runs on timeout, transport errors, and cancellation, including after at
+        least one accepted chunk (security / resource-limits). Clearing first
+        makes a second call a no-op.
+        """
         discarded = sum(len(part) for part in chunks)
         chunks.clear()
         if discarded:
-            store.refund_bytes_out(rec, discarded)
+            await _durable_refund(store, rec, discarded)
 
     def _status_rejection() -> str:
         """HTTP status that already classifies the attempt, before the body is read."""
@@ -1343,16 +1375,16 @@ async def forward_responses(
         label, _outcome = classify_upstream_status(response.status_code)
         return label
 
-    def _keep_status_rejection(body_failure: str) -> Response | None:
+    async def _keep_status_rejection(body_failure: str) -> Response | None:
         """Record a body-read failure without replacing a known HTTP rejection."""
         known = _status_rejection()
         if not known:
             return None
         metrics.UPSTREAM_ERRORS.labels(kind=body_failure).inc()
-        _finish(known)
+        await _finish(known)
         return Response(
             status_code=response.status_code,
-            content=_fit_generated_body(store, rec, error_body(known, known)),
+            content=await _durable_fit(error_body(known, known)),
             media_type="application/json",
         )
 
@@ -1362,7 +1394,7 @@ async def forward_responses(
                 chunk = await _next_chunk(aiter)
             except TimeoutError as exc:
                 kind = str(exc) or "timeout"
-                _release_buffered()
+                await _release_buffered()
                 if kind == "expired":
                     metrics.REQUESTS.labels(result="expired").inc()
                     return Response(
@@ -1370,49 +1402,49 @@ async def forward_responses(
                         content='{"error":"expired"}',
                         media_type="application/json",
                     )
-                kept = _keep_status_rejection("idle_timeout" if kind == "idle" else "timeout")
+                kept = await _keep_status_rejection("idle_timeout" if kind == "idle" else "timeout")
                 if kept is not None:
                     return kept
                 if kind == "idle":
-                    _finish("idle_timeout", error_kind="idle_timeout")
+                    await _finish("idle_timeout", error_kind="idle_timeout")
                     return Response(
                         status_code=504,
-                        content=_fit_generated_body(store, rec, error_body("idle_timeout", "idle_timeout")),
+                        content=await _durable_fit(error_body("idle_timeout", "idle_timeout")),
                         media_type="application/json",
                     )
-                _finish("upstream_timeout", error_kind="timeout")
+                await _finish("upstream_timeout", error_kind="timeout")
                 return Response(
                     status_code=504,
-                    content=_fit_generated_body(store, rec, error_body("upstream_timeout", "overall_timeout")),
+                    content=await _durable_fit(error_body("upstream_timeout", "overall_timeout")),
                     media_type="application/json",
                 )
             except httpx.HTTPError as exc:
-                _release_buffered()
+                await _release_buffered()
                 error, fail_kind, status_code, metric_kind = classify_transport(exc)
-                kept = _keep_status_rejection(metric_kind)
+                kept = await _keep_status_rejection(metric_kind)
                 if kept is not None:
                     return kept
-                _finish(error, error_kind=metric_kind)
+                await _finish(error, error_kind=metric_kind)
                 logger.info("model_proxy upstream error kind=%s job_id=%s", type(exc).__name__, rec.job_id)
                 return Response(
                     status_code=status_code,
-                    content=_fit_generated_body(store, rec, error_body(error, fail_kind)),
+                    content=await _durable_fit(error_body(error, fail_kind)),
                     media_type="application/json",
                 )
             if chunk is None:
                 # ARB32-007: invalidation with buffered chunks → discard, explicit 401.
                 if not store.still_valid(rec):
-                    chunks.clear()
+                    await _release_buffered()
                     metrics.REQUESTS.labels(result="expired").inc()
                     return Response(
                         status_code=401,
-                        content=_fit_generated_body(store, rec, b'{"error":"expired"}'),
+                        content=await _durable_fit(b'{"error":"expired"}'),
                         media_type="application/json",
                     )
                 break
             if not chunk:
                 continue
-            accepted = store.consume_bytes_out(rec, len(chunk))
+            accepted = await _durable_consume(store, rec, len(chunk))
             if accepted < len(chunk):
                 await _close_upstream()
                 # The accepted slice was reserved and is not forwarded. Give it
@@ -1428,7 +1460,6 @@ async def forward_responses(
                     metrics.note_model_attempt(provider_result, time.monotonic() - started)
                 else:
                     metrics.REQUESTS.labels(result="byte_limit").inc()
-                store.note_result(rec, "byte_limit", attempt=attempt_id)
                 error_json = b'{"error":"byte_limit"}'
                 if store.refund_and_try_consume_out(rec, discarded, len(error_json)):
                     content: bytes = error_json
@@ -1436,12 +1467,15 @@ async def forward_responses(
                 else:
                     store.refund_bytes_out(rec, discarded)
                     content = b""
+                # Snapshot after the refund so a restart does not keep bytes
+                # that were never returned.
+                await _durable_note(store, rec, "byte_limit", attempt_id)
                 return Response(
                     status_code=429,
                     content=content,
                     media_type="application/json",
                 )
-            chunks.append(chunk)
+            chunks.append(chunk[:accepted])
             metrics.BYTES.labels(direction="out").inc(accepted)
 
         data = b"".join(chunks)
@@ -1454,8 +1488,9 @@ async def forward_responses(
             int((time.monotonic() - started) * 1000),
             extra={"job_id": rec.job_id, "kind": result},
         )
-        store.note_result(rec, result, attempt=attempt_id)
+        await _durable_note(store, rec, result, attempt_id)
         metrics.ACTIVE_JOBS.set(store.active_job_count())
+        delivered = True
         return Response(
             content=data,
             status_code=response.status_code,
@@ -1463,4 +1498,6 @@ async def forward_responses(
             media_type=content_type,
         )
     finally:
+        if not delivered:
+            await _release_buffered()
         await _close_upstream()

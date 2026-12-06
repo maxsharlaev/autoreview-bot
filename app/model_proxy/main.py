@@ -157,7 +157,7 @@ async def catch_all(full_path: str, request: Request) -> Response:
     settings = _settings(request)
     store = _store(request)
     try:
-        rec = resolve_job_bearer(store, request.headers.get("authorization"))
+        rec = await asyncio.to_thread(resolve_job_bearer, store, request.headers.get("authorization"))
     except HTTPException:
         metrics.AUTH_FAIL.labels(kind="job").inc()
         metrics.REQUESTS.labels(result="auth_fail").inc()
@@ -176,10 +176,15 @@ async def catch_all(full_path: str, request: Request) -> Response:
         except ValueError:
             pass
 
-    limit_err = store.begin_request(rec, body_len=0)
+    limit_err = await asyncio.to_thread(store.begin_request, rec, body_len=0)
     if limit_err:
         metrics.REQUESTS.labels(result=limit_err).inc()
-        code = 429 if limit_err in {"request_limit", "byte_limit", "concurrency_limit"} else 401
+        if limit_err == "persist_failed":
+            code = 503
+        elif limit_err in {"request_limit", "byte_limit", "concurrency_limit"}:
+            code = 429
+        else:
+            code = 401
         return Response(
             status_code=code,
             content=f'{{"error":"{limit_err}"}}',
@@ -205,10 +210,15 @@ async def catch_all(full_path: str, request: Request) -> Response:
             return err
         assert body is not None
 
-        byte_err = store.record_bytes_in(rec, len(body))
+        byte_err = await asyncio.to_thread(store.record_bytes_in, rec, len(body))
         if byte_err:
             metrics.REQUESTS.labels(result=byte_err).inc()
-            code = 429 if byte_err == "byte_limit" else 401
+            if byte_err == "persist_failed":
+                code = 503
+            elif byte_err == "byte_limit":
+                code = 429
+            else:
+                code = 401
             return Response(
                 status_code=code,
                 content=f'{{"error":"{byte_err}"}}',
@@ -255,5 +265,5 @@ async def catch_all(full_path: str, request: Request) -> Response:
                 await lease.release()
     finally:
         if slot_held:
-            store.end_request(rec, refund_request=refund_request)
+            await asyncio.to_thread(store.end_request, rec, refund_request=refund_request)
             metrics.ACTIVE_JOBS.set(store.active_job_count())

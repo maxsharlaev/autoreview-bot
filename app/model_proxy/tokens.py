@@ -102,9 +102,15 @@ class TokenStore:
     def __init__(self, settings: ProxySettings) -> None:
         self._settings = settings
         self._lock = threading.RLock()
+        # Serializes the state file and the journal. Never acquired while
+        # waiting for ``_lock`` (the chunk path releases ``_lock`` first).
+        self._io_lock = threading.Lock()
+        self._journal_seq = 0
+        self._snapshot_seq = 0
         self._by_hash: dict[str, JobTokenRecord] = {}
         self._by_job: dict[str, str] = {}  # job_id -> token_hash
         self._load_state()
+        self._replay_journal()
         self._probe_state_dir()
 
     def _state_path(self) -> str:
@@ -165,11 +171,51 @@ class TokenStore:
             self._by_hash[token_hash] = rec
             self._by_job[job_id] = token_hash
 
-    def _persist_locked(self) -> None:
-        """Write the live jobs. Caller holds ``_lock``. No-op without a state path."""
+    def _journal_paths(self) -> tuple[Path, Path] | None:
         path = self._state_path()
         if not path:
+            return None
+        dest = Path(path)
+        return Path(str(dest) + ".journal"), Path(str(dest) + ".seq")
+
+    def _replay_journal(self) -> None:
+        """Apply chunk deltas that were appended after the last snapshot."""
+        paths = self._journal_paths()
+        if paths is None:
             return
+        journal, seq_file = paths
+        base = 0
+        try:
+            base = int(seq_file.read_text(encoding="utf-8").strip() or "0")
+        except (OSError, ValueError):
+            base = 0
+        self._snapshot_seq = max(0, base)
+        high = self._snapshot_seq
+        try:
+            text = journal.read_text(encoding="utf-8")
+        except OSError:
+            self._journal_seq = high
+            return
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) != 3:
+                continue
+            try:
+                line_seq = int(parts[0])
+                delta = int(parts[2])
+            except ValueError:
+                continue
+            high = max(high, line_seq)
+            if line_seq <= self._snapshot_seq:
+                continue
+            rec = self._by_hash.get(parts[1])
+            if rec is None:
+                continue
+            rec.bytes_out = max(0, rec.bytes_out + delta)
+        self._journal_seq = high
+
+    def _payload_locked(self) -> dict[str, dict[str, object]]:
+        """Snapshot live jobs. Caller holds ``_lock``."""
         payload: dict[str, dict[str, object]] = {}
         for token_hash, rec in self._by_hash.items():
             if rec.invalidated.is_set():
@@ -187,15 +233,166 @@ class TokenStore:
                 "attempt_seq": rec.attempt_seq,
                 "outage_attempt": rec.outage_attempt,
             }
-        dest = Path(path)
+        return payload
+
+    def _filter_journal(self, journal: Path, seq: int) -> None:
+        """Drop journal lines already included in snapshot ``seq``. Caller holds ``_io_lock``."""
         try:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest.with_suffix(dest.suffix + ".tmp")
-            tmp.write_text(json.dumps(payload), encoding="utf-8")
-            os.replace(tmp, dest)
+            text = journal.read_text(encoding="utf-8")
+        except OSError:
+            return
+        kept: list[str] = []
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) != 3:
+                continue
+            try:
+                line_seq = int(parts[0])
+            except ValueError:
+                continue
+            if line_seq > seq:
+                kept.append(line)
+        data = ("\n".join(kept) + "\n") if kept else ""
+        tmp = journal.with_suffix(journal.suffix + ".tmp")
+        tmp.write_text(data, encoding="utf-8")
+        os.replace(tmp, journal)
+
+    def _write_snapshot(self, path: str, payload: dict[str, dict[str, object]], seq: int) -> bool:
+        """Replace the state file. Does not take ``_lock``.
+
+        An older snapshot must not overwrite a newer one. Journal lines newer
+        than ``seq`` stay, so a crash between the file replace and the seq
+        sidecar can only double-count (stricter), never restore spent allowance.
+        """
+        dest = Path(path)
+        paths = self._journal_paths()
+        if paths is None:
+            return True
+        journal, seq_file = paths
+        replaced = False
+        try:
+            with self._io_lock:
+                if seq < self._snapshot_seq:
+                    return True
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dest.with_suffix(dest.suffix + ".tmp")
+                with tmp.open("w", encoding="utf-8") as handle:
+                    handle.write(json.dumps(payload))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, dest)
+                replaced = True
+                seq_tmp = seq_file.with_suffix(seq_file.suffix + ".tmp")
+                with seq_tmp.open("w", encoding="utf-8") as handle:
+                    handle.write(str(seq))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(seq_tmp, seq_file)
+                self._filter_journal(journal, seq)
+                self._snapshot_seq = seq
+            return True
         except OSError:
             metrics.JOB_STATE_WRITE_FAILURES.inc()
             logger.error("model_proxy job state write failed path=%s", path)
+            if replaced:
+                # The jobs file already has this admission. Do not tell the
+                # caller to roll it back (security / resource-limits).
+                self._snapshot_seq = max(self._snapshot_seq, seq)
+                return True
+            return False
+
+    def _persist_locked(self) -> bool:
+        """Checkpoint live jobs. Caller holds ``_lock`` once.
+
+        The file write runs without ``_lock`` so a slow volume cannot stall
+        another job's in-memory accounting. Returns False only when the jobs
+        file was not replaced. No-op (True) without a state path.
+        """
+        path = self._state_path()
+        if not path:
+            return True
+        self._journal_seq += 1
+        seq = self._journal_seq
+        payload = self._payload_locked()
+        self._lock.release()
+        try:
+            return self._write_snapshot(path, payload, seq)
+        finally:
+            self._lock.acquire()
+
+    def stage_out(self, rec: JobTokenRecord, n: int) -> tuple[int, int]:
+        """Reserve up to ``n`` outbound bytes. Returns ``(taken, journal_seq)``.
+
+        ``journal_seq`` is 0 when nothing was reserved or the store is memory-only.
+        The caller journals ``taken`` before forwarding those bytes.
+        """
+        want = max(0, int(n))
+        if want == 0:
+            return 0, 0
+        with self._lock:
+            live = self._by_hash.get(rec.token_hash)
+            if live is None:
+                return 0, 0
+            remaining = max(0, int(self._settings.max_bytes_per_job) - (live.bytes_in + live.bytes_out))
+            take = min(want, remaining)
+            if take == 0:
+                return 0, 0
+            live.bytes_out += take
+            if not self._state_path():
+                return take, 0
+            self._journal_seq += 1
+            return take, self._journal_seq
+
+    def stage_refund(self, rec: JobTokenRecord, n: int) -> tuple[int, int]:
+        """Give back up to ``n`` outbound bytes. Returns ``(refunded, journal_seq)``."""
+        give = max(0, int(n))
+        if give == 0:
+            return 0, 0
+        with self._lock:
+            live = self._by_hash.get(rec.token_hash)
+            if live is None:
+                return 0, 0
+            take = min(give, max(0, int(live.bytes_out)))
+            if take == 0:
+                return 0, 0
+            live.bytes_out -= take
+            if not self._state_path():
+                return take, 0
+            self._journal_seq += 1
+            return take, self._journal_seq
+
+    def rollback_out(self, rec: JobTokenRecord, n: int) -> None:
+        """Undo a reservation whose journal append failed."""
+        give = max(0, int(n))
+        if give == 0:
+            return
+        with self._lock:
+            live = self._by_hash.get(rec.token_hash)
+            if live is None:
+                return
+            live.bytes_out = max(0, int(live.bytes_out) - give)
+
+    def append_journal_line(self, seq: int, token_hash: str, delta: int) -> bool:
+        """Append one outbound delta. Does not take ``_lock`` or rewrite the snapshot."""
+        paths = self._journal_paths()
+        if paths is None or seq <= 0 or delta == 0:
+            return True
+        if not token_hash.isalnum():
+            return False
+        journal, _seq_file = paths
+        line = f"{seq} {token_hash} {int(delta)}\n"
+        try:
+            with self._io_lock:
+                journal.parent.mkdir(parents=True, exist_ok=True)
+                with journal.open("a", encoding="utf-8") as handle:
+                    handle.write(line)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            return True
+        except OSError:
+            metrics.JOB_STATE_WRITE_FAILURES.inc()
+            logger.error("model_proxy job journal append failed path=%s", journal)
+            return False
 
     def _probe_state_dir(self) -> None:
         """Report a configured directory the process cannot write (AR51-001)."""
@@ -211,19 +408,21 @@ class TokenStore:
             metrics.JOB_STATE_WRITE_FAILURES.inc()
             logger.error("model_proxy job state directory is not writable path=%s", path)
 
-    def _drop_record(self, rec: JobTokenRecord) -> None:
+    def _drop_record(self, rec: JobTokenRecord, *, persist: bool = True) -> None:
         """Remove ``rec`` and signal waiters. Caller holds ``_lock``."""
         rec.invalidated.set()
         self._by_hash.pop(rec.token_hash, None)
         self._by_job.pop(rec.job_id, None)
-        self._persist_locked()
+        if persist:
+            self._persist_locked()
 
     def _purge_expired(self, now: float) -> None:
+        """Drop expired rows in memory. The caller's checkpoint writes the file."""
         expired = [h for h, rec in self._by_hash.items() if rec.expires_at <= now]
         for h in expired:
             rec = self._by_hash.get(h)
             if rec is not None:
-                self._drop_record(rec)
+                self._drop_record(rec, persist=False)
 
     def _mark_first_use_locked(self, rec: JobTokenRecord, now: float) -> None:
         """Fix first_used_at once and extend expiry. Caller holds ``_lock``."""
@@ -265,7 +464,7 @@ class TokenStore:
             if old_hash:
                 old = self._by_hash.get(old_hash)
                 if old is not None:
-                    self._drop_record(old)
+                    self._drop_record(old, persist=False)
             rec = JobTokenRecord(
                 token_hash=token_hash,
                 job_id=jid,
@@ -342,11 +541,28 @@ class TokenStore:
                 return "concurrency_limit"
             if inbound and live.bytes_in + live.bytes_out + inbound > self._settings.max_bytes_per_job:
                 return "byte_limit"
-            live.req_count += 1
-            live.bytes_in += inbound
-            live.active_streams += 1
-            self._persist_locked()
-            return None
+            before_req = live.req_count
+            before_in = live.bytes_in
+            before_streams = live.active_streams
+            live.req_count = before_req + 1
+            live.bytes_in = before_in + inbound
+            live.active_streams = before_streams + 1
+            if self._persist_locked():
+                return None
+            # The jobs file does not contain this admission. A restart must not
+            # see a lower counter than the process that already allowed the call
+            # (security / resource-limits).
+            current = self._by_hash.get(rec.token_hash)
+            if (
+                current is not None
+                and current.req_count == before_req + 1
+                and current.bytes_in == before_in + inbound
+                and current.active_streams == before_streams + 1
+            ):
+                current.req_count = before_req
+                current.bytes_in = before_in
+                current.active_streams = before_streams
+            return "persist_failed"
 
     def record_bytes_in(self, rec: JobTokenRecord, body_len: int) -> str | None:
         """Account inbound bytes after the body was read under a held slot."""
@@ -359,15 +575,23 @@ class TokenStore:
                 return "expired"
             if live.bytes_in + live.bytes_out + inbound > self._settings.max_bytes_per_job:
                 return "byte_limit"
-            live.bytes_in += inbound
-            self._persist_locked()
-            return None
+            before_in = live.bytes_in
+            live.bytes_in = before_in + inbound
+            if self._persist_locked():
+                return None
+            current = self._by_hash.get(rec.token_hash)
+            if current is not None and current.bytes_in == before_in + inbound:
+                current.bytes_in = before_in
+            return "persist_failed"
 
     def consume_bytes_out(self, rec: JobTokenRecord, n: int) -> int:
         """Atomically account for up to ``n`` outbound bytes.
 
         Returns how many bytes were accepted (0..n). Concurrent callers for the
         same job cannot jointly exceed ``max_bytes_per_job``.
+
+        This updates memory only. Callers that forward the bytes journal them
+        with ``stage_out`` so a slow volume is not rewritten under this lock.
         """
         want = max(0, int(n))
         if want == 0:
@@ -380,8 +604,6 @@ class TokenStore:
             remaining = max(0, int(self._settings.max_bytes_per_job) - used)
             take = min(want, remaining)
             live.bytes_out += take
-            if take:
-                self._persist_locked()
             return take
 
     def refund_bytes_out(self, rec: JobTokenRecord, n: int) -> int:
@@ -395,8 +617,6 @@ class TokenStore:
                 return 0
             take = min(give, max(0, int(live.bytes_out)))
             live.bytes_out -= take
-            if take:
-                self._persist_locked()
             return take
 
     def try_consume_bytes_out(self, rec: JobTokenRecord, n: int) -> bool:
@@ -413,7 +633,6 @@ class TokenStore:
             if want > remaining:
                 return False
             live.bytes_out += want
-            self._persist_locked()
             return True
 
     def refund_and_try_consume_out(self, rec: JobTokenRecord, refund_n: int, want_n: int) -> bool:
@@ -432,8 +651,6 @@ class TokenStore:
             if give:
                 live.bytes_out = max(0, before - min(give, max(0, before)))
             if want == 0:
-                if live.bytes_out != before:
-                    self._persist_locked()
                 return True
             used = live.bytes_in + live.bytes_out
             remaining = max(0, int(self._settings.max_bytes_per_job) - used)
@@ -441,7 +658,6 @@ class TokenStore:
                 live.bytes_out = before
                 return False
             live.bytes_out += want
-            self._persist_locked()
             return True
 
     def open_attempt(self, rec: JobTokenRecord) -> int:
