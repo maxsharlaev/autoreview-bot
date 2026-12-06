@@ -144,7 +144,8 @@ def job_outcome(
     job_id: str,
     request: Request,
     authorization: str | None = Header(default=None),
-) -> dict[str, str]:
+    include_attempts: bool = False,
+) -> dict[str, str | dict[str, str]]:
     """Trusted per-attempt result for the launcher. Job bearer only; no body."""
     from app.model_proxy.auth import resolve_job_bearer
 
@@ -155,7 +156,10 @@ def job_outcome(
         raise
     if rec.job_id != job_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="unknown job")
-    return {"result": rec.last_result}
+    result, attempts = _store(request).job_results(rec)
+    if include_attempts:
+        return {"result": result, "attempts": attempts}
+    return {"result": result}
 
 
 @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
@@ -176,11 +180,17 @@ async def catch_all(full_path: str, request: Request) -> Response:
         metrics.REQUESTS.labels(result="auth_fail").inc()
         raise
 
+    attempt_id = store.open_attempt(rec)
+
+    async def _local_result(result: str) -> None:
+        await asyncio.to_thread(store.note_result, rec, result, attempt=attempt_id)
+
     cl_raw = request.headers.get("content-length")
     if cl_raw is not None and cl_raw.strip() != "":
         try:
             if int(cl_raw) > settings.max_body_bytes:
                 metrics.REQUESTS.labels(result="body_too_large").inc()
+                await _local_result("body_too_large")
                 return Response(
                     status_code=413,
                     content='{"error":"body_too_large"}',
@@ -250,8 +260,7 @@ async def catch_all(full_path: str, request: Request) -> Response:
         keep_slot.set_result(limit_err is None)
     if limit_err:
         metrics.REQUESTS.labels(result=limit_err).inc()
-        if limit_err in {"byte_limit", "persist_failed"}:
-            await asyncio.to_thread(store.note_result, rec, limit_err)
+        await _local_result(limit_err)
         if limit_err == "persist_failed":
             code = 503
         elif limit_err in {"request_limit", "byte_limit", "concurrency_limit"}:
@@ -281,14 +290,14 @@ async def catch_all(full_path: str, request: Request) -> Response:
             store=store,
         )
         if err is not None:
+            await _local_result(err.result)
             return err
         assert body is not None
 
         byte_err = await asyncio.to_thread(store.record_bytes_in, rec, len(body))
         if byte_err:
             metrics.REQUESTS.labels(result=byte_err).inc()
-            if byte_err in {"byte_limit", "persist_failed"}:
-                await asyncio.to_thread(store.note_result, rec, byte_err)
+            await _local_result(byte_err)
             if byte_err == "persist_failed":
                 code = 503
             elif byte_err == "byte_limit":
@@ -330,6 +339,7 @@ async def catch_all(full_path: str, request: Request) -> Response:
                 upstream_api_key=upstream_key,
                 client=lease.client,
                 lease=lease,
+                attempt_id=attempt_id,
             )
             # Transfer ownership only after a successful return. The streaming
             # response releases the slot; non-stream leaves ownership here.

@@ -363,6 +363,44 @@ def classify_codex_error(message: str) -> str:
     return CODEX_UNAVAILABLE
 
 
+def codex_terminal_message(line: bytes) -> str:
+    """Extract the terminal error from Codex stdout in JSONL mode."""
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        return ""
+    if not isinstance(event, dict) or event.get("type") != "turn.failed":
+        return ""
+    error = event.get("error")
+    if not isinstance(error, dict) or not isinstance(error.get("message"), str):
+        return ""
+    return error["message"].strip()
+
+
+def codex_provider_diagnostic(message: str) -> str:
+    """Provider category from a trusted terminal message."""
+    low = message.lower()
+    tokens = set(re.findall(r"[a-z_0-9]+", low))
+    code = classify_codex_error(message)
+    if code == CODEX_QUOTA or "upstream_quota" in tokens:
+        return "upstream_quota"
+    if code == CODEX_AUTH or "upstream_auth" in tokens:
+        return "upstream_auth"
+    if (
+        low.startswith("rate limit")
+        or "429 too many requests" in low
+        or tokens & {"rate_limit_exceeded", "upstream_rate_limit"}
+    ):
+        return "upstream_rate_limit"
+    if (
+        code == CODEX_UPSTREAM_UNAVAILABLE
+        or "stream closed before response.completed" in low
+        or tokens & _EXACT_UPSTREAM_TOKENS
+    ):
+        return "outage"
+    return ""
+
+
 def _redact_secrets(text: str) -> str:
     return _SECRET_RE.sub("sk-***", text)
 
@@ -398,6 +436,7 @@ def build_codex_command(
         "--ask-for-approval",
         approval_policy,
         "exec",
+        "--json",
         "--sandbox",
         sandbox,
         "--ephemeral",
@@ -617,21 +656,33 @@ def _emit_codex_line(stream: str, text: str) -> None:
     CodexLogFilter().emit(text)
 
 
-async def _pump_stream(
-    stream: asyncio.StreamReader | None,
-    log_filter: CodexLogFilter,
-    collected: list[str] | None = None,
-) -> None:
+async def _pump_stream(stream: asyncio.StreamReader | None, log_filter: CodexLogFilter) -> None:
     if stream is None:
         return
-    while True:
-        line = await stream.readline()
-        if not line:
-            break
-        text = line.decode("utf-8", errors="replace")
-        log_filter.emit(text)
-        if collected is not None:
-            collected.append(text)
+    while line := await stream.readline():
+        log_filter.emit(line.decode("utf-8", errors="replace"))
+
+
+async def _pump_codex_events(stream: asyncio.StreamReader | None, terminal: list[str]) -> None:
+    if stream is None:
+        return
+    line = bytearray()
+    oversized = False
+    while chunk := await stream.read(65536):
+        parts = chunk.split(b"\n")
+        for index, part in enumerate(parts):
+            if not oversized:
+                if len(line) + len(part) <= 65536:
+                    line.extend(part)
+                else:
+                    oversized = True
+            if index < len(parts) - 1:
+                if not oversized and (message := codex_terminal_message(line)):
+                    terminal[:] = [message]
+                line.clear()
+                oversized = False
+    if not oversized and (message := codex_terminal_message(line)):
+        terminal[:] = [message]
 
 
 async def run_codex(
@@ -721,7 +772,7 @@ async def run_codex(
                 logger.info("codex still running (%ss elapsed)", int(time.monotonic() - started))
 
         heartbeat = asyncio.create_task(_heartbeat())
-        collected: list[str] = []
+        terminal: list[str] = []
         log_filter = CodexLogFilter()
         try:
             process.stdin.write(prompt.encode("utf-8"))
@@ -729,8 +780,8 @@ async def run_codex(
             process.stdin.close()
             await asyncio.wait_for(
                 asyncio.gather(
-                    _pump_stream(process.stdout, log_filter, collected),
-                    _pump_stream(process.stderr, log_filter, collected),
+                    _pump_codex_events(process.stdout, terminal),
+                    _pump_stream(process.stderr, log_filter),
                 ),
                 timeout=timeout_seconds,
             )
@@ -756,9 +807,14 @@ async def run_codex(
                 "linux sandbox became unavailable during the run (fail closed)",
             )
         if process.returncode != 0:
-            blob = "".join(collected)[-8000:]
-            code = classify_codex_error(blob)
-            snippet = _error_snippet(blob)
+            message = terminal[-1] if terminal else ""
+            family = codex_provider_diagnostic(message) if not allow_unsandboxed else ""
+            code = {
+                "upstream_quota": CODEX_QUOTA,
+                "upstream_auth": CODEX_AUTH,
+                "outage": CODEX_UPSTREAM_UNAVAILABLE,
+            }.get(family, CODEX_UNAVAILABLE)
+            snippet = _error_snippet(message) if message else "Codex emitted no terminal error event"
             record_codex_attempt(result=code, duration_s=elapsed)
             raise CodexRunnerError(code, f"codex exit {process.returncode} after {elapsed}s: {snippet}")
 

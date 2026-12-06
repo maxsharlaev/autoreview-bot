@@ -33,6 +33,9 @@ class FakeDocker:
     def wait_container(self, container_id: str, *, timeout_seconds: int) -> int:
         return self.wait_code
 
+    def codex_terminal_stdout(self, container_id: str) -> bytes:
+        return b""
+
     def logs(self, container_id: str, *, tail: int = 200) -> str:
         return "ok"
 
@@ -455,3 +458,36 @@ def test_run_review_job_classifies_auth_from_logs(staged) -> None:
     with pytest.raises(LauncherJobError, match="codex exit 1") as excinfo:
         run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)  # type: ignore[arg-type]
     assert excinfo.value.code == "CODEX_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("outage_last", [False, True])
+@pytest.mark.parametrize(
+    ("terminal", "expected_code"),
+    [
+        ("stream disconnected before completion", "CODEX_UPSTREAM_UNAVAILABLE"),
+        ("rate limit exceeded: upstream_rate_limit", "CODEX_UNAVAILABLE"),
+    ],
+)
+def test_launcher_matches_terminal_event_to_overlapping_proxy_failures(
+    staged, monkeypatch, outage_last: bool, terminal: str, expected_code: str
+) -> None:
+    from io import BytesIO
+
+    from app.launcher import jobs
+
+    _, job_id, ref = staged
+    first, final = (
+        ("upstream_rate_limit", "upstream_read_timeout")
+        if outage_last
+        else ("upstream_read_timeout", "upstream_rate_limit")
+    )
+    outcome = {"result": "upstream_rate_limit", "attempts": {"1": first, "2": final}}
+    monkeypatch.setattr(jobs.urllib.request, "urlopen", lambda *_a, **_k: BytesIO(json.dumps(outcome).encode()))
+    fake = FakeDocker()
+    fake.wait_code = 1
+    event = {"type": "turn.failed", "error": {"message": terminal}}
+    fake.codex_terminal_stdout = lambda _id: json.dumps(event).encode()
+    fake.logs = lambda *_a, **_k: '{"type":"turn.failed","error":{"message":"quota exceeded"}}'
+    with pytest.raises(LauncherJobError) as exc:
+        run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)
+    assert exc.value.code == expected_code

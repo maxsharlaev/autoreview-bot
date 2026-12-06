@@ -30,7 +30,8 @@ from app.launcher.timeouts import (
     max_review_timeout_seconds,
     validate_checkout_orphan_ttl,
 )
-from app.services.codex_runner import classify_codex_error
+from app.model_proxy.tokens import LOCAL_FAILURE_RESULTS, load_attempt_results
+from app.services.codex_runner import codex_provider_diagnostic, codex_terminal_message
 from app.services.constants import CODEX_AUTH, CODEX_QUOTA, CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE
 
 _RUN_ID_RE = re.compile(r"\A[0-9a-fA-F-]{1,36}\Z")
@@ -64,16 +65,12 @@ _PROXY_UPSTREAM_RESULTS = frozenset(
 )
 
 
-def read_proxy_job_result(job_id: str, proxy_token: str, *, timeout_s: float = 1.0) -> str:
-    """Trusted per-attempt result from model-proxy, or ``""`` when unreachable.
-
-    The launcher holds the job bearer. The body is only a result label
-    (AR51-046 / AR51-041).
-    """
+def read_proxy_job_result(job_id: str, proxy_token: str, *, timeout_s: float = 1.0, diagnostic: str = "") -> str:
+    """Get a recorded outcome consistent with the terminal Codex diagnostic."""
     base = model_proxy_base_url()
     if base.endswith("/v1"):
         base = base[: -len("/v1")]
-    url = f"{base}/internal/jobs/{job_id}/outcome"
+    url = f"{base}/internal/jobs/{job_id}/outcome?include_attempts=true"
     req = urllib.request.Request(
         url,
         headers={"Authorization": f"Bearer {proxy_token}"},
@@ -94,14 +91,34 @@ def read_proxy_job_result(job_id: str, proxy_token: str, *, timeout_s: float = 1
     ):
         # The proxy process is down. The outcome file is written by that
         # process and is not the review log (AR51-001).
-        return _read_persisted_job_result(job_id, proxy_token)
+        return _read_persisted_job_result(job_id, proxy_token, diagnostic=diagnostic)
     if not isinstance(payload, dict):
         return ""
-    result = payload.get("result")
-    return result.strip() if isinstance(result, str) else ""
+    return _select_proxy_result(payload.get("result"), payload.get("attempts"), diagnostic)
 
 
-def _read_persisted_job_result(job_id: str, proxy_token: str) -> str:
+def _select_proxy_result(result: object, history: object, diagnostic: str) -> str:
+    fallback = result if isinstance(result, str) else ""
+    attempts = load_attempt_results(history)
+    if fallback in LOCAL_FAILURE_RESULTS:
+        return fallback
+
+    def family(label: str) -> str:
+        return "outage" if label in _PROXY_UPSTREAM_RESULTS else label
+
+    if diagnostic:
+        for observed in reversed(attempts.values()):
+            if family(observed) == diagnostic:
+                return observed
+    # Older proxies may supply only an aggregate. With competing departures
+    # and no matching trusted terminal event, there is no definitive cause.
+    categories = {family(label) for label in attempts.values()}
+    if len(categories) > 1:
+        return ""
+    return fallback
+
+
+def _read_persisted_job_result(job_id: str, proxy_token: str, *, diagnostic: str = "") -> str:
     """Outcome row for this bearer, or ``""`` when the file is missing or stale."""
     path = os.environ.get("PROXY_JOB_STATE_PATH", "").strip()
     token = (proxy_token or "").strip()
@@ -123,8 +140,7 @@ def _read_persisted_job_result(job_id: str, proxy_token: str) -> str:
             return ""
     except (TypeError, ValueError):
         return ""
-    result = item.get("last_result")
-    return result.strip() if isinstance(result, str) else ""
+    return _select_proxy_result(item.get("last_result"), item.get("recent_failures"), diagnostic)
 
 
 def apply_proxy_job_result(classified: str, proxy_result: str) -> str:
@@ -139,7 +155,7 @@ def apply_proxy_job_result(classified: str, proxy_result: str) -> str:
         return CODEX_QUOTA
     if proxy_result == "upstream_auth":
         return CODEX_AUTH
-    if proxy_result in {"byte_limit", "persist_failed"}:
+    if proxy_result in LOCAL_FAILURE_RESULTS:
         # Authenticated metadata. A 502/503 line in the merged log is the same
         # untrusted text as the classification and must not restore an outage.
         # persist_failed is a local state-volume error, not a provider outage.
@@ -350,17 +366,18 @@ def run_review_job(
                     "CODEX_TIMEOUT",
                     f"review container timed out: {snippet[:240]}",
                 )
-            session_log = work / "codex-session.log"
-            full_text = ""
-            if session_log.is_file():
-                try:
-                    full_text = session_log.read_text(encoding="utf-8", errors="replace")[-16000:]
-                except OSError:
-                    pass
-            if not full_text:
-                full_text = logs[-16000:] if logs else ""
-            code = classify_codex_error(full_text) if full_text.strip() else "CODEX_SANDBOX"
-            code = apply_proxy_job_result(code, read_proxy_job_result(job_id, proxy_token))
+            diagnostic = ""
+            try:
+                if not allow_unsandboxed:
+                    for line in reversed(docker.codex_terminal_stdout(container_id).splitlines()):
+                        if message := codex_terminal_message(line):
+                            diagnostic = codex_provider_diagnostic(message)
+                            break
+            except DockerApiError:
+                pass
+            code = apply_proxy_job_result(
+                CODEX_UNAVAILABLE, read_proxy_job_result(job_id, proxy_token, diagnostic=diagnostic)
+            )
             if code not in (CODEX_QUOTA, CODEX_AUTH, CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE):
                 code = "CODEX_SANDBOX"
             logger.info(

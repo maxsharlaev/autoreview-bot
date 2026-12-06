@@ -3208,3 +3208,40 @@ async def test_asgi_task_group_disconnect_after_terminal_still_logs_outcome(
         finally:
             await client.app.state.http.aclose()
             client.app.state.http = old
+
+
+@pytest.mark.parametrize("limit", ["request_limit", "body_too_large", "chunked_body_too_large"])
+def test_retry_rejected_locally_replaces_previous_outage(monkeypatch: pytest.MonkeyPatch, limit: str) -> None:
+    class _Timeout(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectTimeout("unreachable")
+
+    with _open_proxy(
+        monkeypatch, PROXY_MAX_REQUESTS_PER_JOB="1" if limit == "request_limit" else "10", PROXY_MAX_BODY_BYTES="100"
+    ) as client:
+        old = _rebind_upstream(client, http=httpx.AsyncClient(transport=_Timeout()))
+        token = _issue(client, "request-limit")
+        headers = {"Authorization": f"Bearer {token}"}
+        url = "/internal/jobs/request-limit/outcome?include_attempts=true"
+        try:
+            assert client.post("/v1/responses", headers=headers, content=b"{}").status_code == 504
+            before = client.get(url, headers=headers).json()
+            assert before["result"] == "upstream_connect_timeout"
+            if limit == "request_limit":
+                content, code, label = b"{}", 429, "request_limit"
+            else:
+                oversized = b"x" * 101
+                content = iter([oversized]) if limit == "chunked_body_too_large" else oversized
+                code, label = 413, "body_too_large"
+            response = client.post("/v1/responses", headers=headers, content=content)
+            assert response.status_code == code and response.json() == {"error": label}
+            after = client.get(url, headers=headers).json()
+            assert after == {
+                "result": label,
+                "attempts": {"1": "upstream_connect_timeout", "2": label},
+            }
+        finally:
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
+            client.app.state.http = old

@@ -552,8 +552,13 @@ def test_overlapping_outage_preserves_terminal_provider_rejection(tmp_path, labe
     for attempt, result in results if rejection_last else reversed(results):
         store.note_result(rec, result, attempt=attempt)
     assert rec.last_result == label
-    restored = TokenStore(settings).resolve(issued.token)
-    assert restored is not None and restored.last_result == label
+    restored_store = TokenStore(settings)
+    restored = restored_store.resolve(issued.token)
+    assert restored is not None
+    assert restored_store.job_results(restored) == (
+        label,
+        {str(outage): "upstream_read_timeout", str(rejection): label},
+    )
     retry = store.open_attempt(rec)
     store.note_result(rec, "ok", attempt=retry)
     assert rec.last_result == "ok"
@@ -2038,9 +2043,9 @@ async def test_second_cancel_during_admission_releases_the_slot(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("phase", ["json_journal", "sse_journal", "5xx_checkpoint", "5xx_headers"])
 async def test_cancel_during_generated_error_journal_refunds(
-    monkeypatch: pytest.MonkeyPatch, tmp_path, stream: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path, phase: str
 ) -> None:
     """Cancelling twice while a generated error body is journaled returns those bytes."""
     from app.model_proxy.tokens import TokenStore
@@ -2048,23 +2053,34 @@ async def test_cancel_during_generated_error_journal_refunds(
     body = b'{"model":"x"}'
     started = threading.Event()
     release = threading.Event()
+    stream = phase == "sse_journal"
     real_append = TokenStore.append_journal_line
+    real_note = TokenStore.note_result
     blocked = {"done": False}
 
     def block_first(self, seq: int, token_hash: str, delta: int) -> bool:
-        if (delta < 0 if stream else delta > 0) and not blocked["done"]:
+        if phase.endswith("_journal") and (delta < 0 if stream else delta > 0) and not blocked["done"]:
             blocked["done"] = True
             started.set()
             assert release.wait(3)
         return real_append(self, seq, token_hash, delta)
 
+    def block_note(self, rec, result, *, attempt=None):
+        if phase == "5xx_checkpoint" and result == "upstream_5xx":
+            started.set()
+            assert release.wait(3)
+        return real_note(self, rec, result, attempt=attempt)
+
     monkeypatch.setattr(TokenStore, "append_journal_line", block_first)
+    monkeypatch.setattr(TokenStore, "note_result", block_note)
 
     class _Down(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
             if stream:
                 frames = b'data: {"type":"response.created"}\n\nevent: error\ndata: {"code":"api_error"}\n\n'
                 return httpx.Response(200, content=frames, headers={"content-type": "text/event-stream"})
+            if phase.startswith("5xx_"):
+                return httpx.Response(503, content=b'{"error":"unavailable"}')
             raise httpx.ConnectError("down")
 
     state = tmp_path / "jobs.json"
@@ -2108,7 +2124,9 @@ async def test_cancel_during_generated_error_journal_refunds(
             return {"type": "http.disconnect"}
 
         async def send(message):
-            return None
+            if phase == "5xx_headers" and message["type"] == "http.response.start":
+                started.set()
+                await asyncio.Event().wait()
 
         task = asyncio.create_task(client.app(scope, receive, send))
         try:
@@ -2417,6 +2435,48 @@ def test_job_checkpoint_keeps_journal_if_snapshot_directory_sync_fails(
     resumed = tokens.TokenStore(settings)
     restored = resumed.resolve(issued.token)
     assert restored is not None and resumed.bytes_used(restored) == charged
+
+
+@pytest.mark.parametrize("operation", ["replacement", "admission", "upload"])
+def test_job_state_acknowledgment_requires_durable_directory_entry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, operation: str
+) -> None:
+    from app.model_proxy import tokens
+
+    path = tmp_path / "jobs.json"
+    settings = _budget_settings(str(path))
+    store = tokens.TokenStore(settings)
+    original = store.issue(job_id="existing", timeout_seconds=60)
+    rec = store.resolve(original.token)
+    assert rec is not None
+    if operation == "upload":
+        assert store.begin_request(rec) is None
+    previous_snapshot = path.read_bytes()
+
+    def fail_sync(_path: Path) -> None:
+        raise OSError("directory write failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tokens, "_sync_parent", fail_sync)
+        if operation == "replacement":
+            with pytest.raises(tokens.TokenPersistError):
+                store.issue(job_id="existing", timeout_seconds=60)
+        elif operation == "admission":
+            assert store.begin_request(rec) == "persist_failed"
+        else:
+            assert store.record_bytes_in(rec, 1) == "persist_failed"
+        assert store.resolve(original.token) is None
+        assert not store.still_valid(rec)
+        assert store.begin_request(rec) == "persist_failed"
+        assert store.record_bytes_in(rec, 1) == "persist_failed"
+
+    # A restart can see the older snapshot after the directory sync failure.
+    path.write_bytes(previous_snapshot)
+    restored = tokens.TokenStore(settings).resolve(original.token)
+    assert restored is not None
+    assert restored.req_count == int(operation == "upload") and restored.bytes_in == 0
+    assert store.checkpoint()
+    assert store.resolve(original.token) is rec
 
 
 def test_job_checkpoint_compacts_only_after_syncing_the_snapshot(

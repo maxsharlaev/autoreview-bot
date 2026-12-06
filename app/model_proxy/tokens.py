@@ -45,6 +45,33 @@ _PROVIDER_RESULTS = frozenset(
     }
 )
 _OUTAGE_RESULTS = _PROVIDER_RESULTS - _ACTIONABLE_RESULTS
+LOCAL_FAILURE_RESULTS = frozenset(
+    {
+        "request_limit",
+        "concurrency_limit",
+        "byte_limit",
+        "persist_failed",
+        "body_too_large",
+        "upload_timeout",
+        "upload_idle_timeout",
+        "expired",
+    }
+)
+_MAX_ATTEMPT_RESULTS = 32
+
+
+def load_attempt_results(value: object) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        key: label
+        for key, label in list(value.items())[-_MAX_ATTEMPT_RESULTS:]
+        if isinstance(key, str)
+        and key.isascii()
+        and key.isdecimal()
+        and isinstance(label, str)
+        and label in _PROVIDER_RESULTS | LOCAL_FAILURE_RESULTS
+    }
 
 
 def _nonneg(value: object) -> int:
@@ -89,6 +116,7 @@ class JobTokenRecord:
     # First outcome already published by each attempt. A later note from that
     # attempt is cleanup. Bounded so a long job cannot grow it without limit.
     published: dict[int, str] = field(default_factory=dict)
+    recent_failures: dict[str, str] = field(default_factory=dict)
     # Thread-safe signal: set on expiry so async waiters wake immediately
     # even when upstream is silent (ARB32-006).
     invalidated: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
@@ -142,6 +170,7 @@ class TokenStore:
         self._snapshot_seq = 0
         self._durable_snapshot_seq = 0
         self._journal_entry_synced = False
+        self._uncertain_snapshot = threading.Event()
         # None until a snapshot file supplies ``_seq``. A sidecar alone is stale
         # if the jobs file was replaced and the process died before the sidecar.
         self._embedded_seq: int | None = None
@@ -213,6 +242,7 @@ class TokenStore:
                 attempt_seq=_nonneg(item.get("attempt_seq")),
                 outage_attempt=_optional_int(item.get("outage_attempt")),
                 result_attempt=_optional_int(item.get("result_attempt") or item.get("outage_attempt")),
+                recent_failures=load_attempt_results(item.get("recent_failures")),
             )
             self._by_hash[token_hash] = rec
             self._by_job[job_id] = token_hash
@@ -293,6 +323,7 @@ class TokenStore:
             "attempt_seq": rec.attempt_seq,
             "outage_attempt": rec.outage_attempt,
             "result_attempt": rec.result_attempt,
+            "recent_failures": dict(rec.recent_failures),
         }
 
     def _filter_journal(self, journal: Path, seq: int) -> None:
@@ -330,32 +361,32 @@ class TokenStore:
         if paths is None:
             return True
         journal, seq_file = paths
-        replaced = False
+        committed = False
         document = dict(payload)
         document["_seq"] = seq
         try:
             with self._io_lock:
                 if seq < self._snapshot_seq:
-                    return True
+                    return seq <= self._durable_snapshot_seq
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 _replace_synced(dest, json.dumps(document))
-                replaced = True
                 self._snapshot_seq = seq
-                # Old journal entries remain usable until the snapshot's
-                # directory entry is durable. The snapshot embeds its watermark.
-                _sync_parent(dest)
+                # The rename is visible before the directory commits. Fence
+                # authorization if the durability of the new snapshot is unknown.
+                try:
+                    _sync_parent(dest)
+                except OSError:
+                    self._uncertain_snapshot.set()
+                    raise
                 self._durable_snapshot_seq = seq
+                committed = True
                 _replace_synced(seq_file, str(seq))
                 self._filter_journal(journal, seq)
             return True
         except (OSError, UnicodeError):
             metrics.JOB_STATE_WRITE_FAILURES.inc()
             logger.error("model_proxy job state write failed path=%s", path)
-            if replaced:
-                # The jobs file already has this admission. Do not tell the
-                # caller to roll it back (security / resource-limits).
-                return True
-            return False
+            return committed
 
     def _snapshot_locked(self) -> tuple[dict[str, dict[str, object]], int]:
         self._journal_seq += 1
@@ -369,9 +400,12 @@ class TokenStore:
         payload, seq = self._snapshot_locked()
         self._lock.release()
         try:
-            return self._write_snapshot(path, payload, seq)
+            committed = self._write_snapshot(path, payload, seq)
         finally:
             self._lock.acquire()
+        if committed:
+            self._uncertain_snapshot.clear()
+        return committed
 
     def _persist_locked(self) -> bool:
         """Checkpoint live jobs without holding the state lock while waiting."""
@@ -399,7 +433,7 @@ class TokenStore:
             return 0, 0
         with self._lock:
             live = self._by_hash.get(rec.token_hash)
-            if live is None:
+            if live is None or self._uncertain_snapshot.is_set():
                 return 0, 0
             remaining = max(0, int(self._settings.max_bytes_per_job) - (live.bytes_in + live.bytes_out))
             take = min(want, remaining)
@@ -559,6 +593,7 @@ class TokenStore:
                     self._drop_record(old, persist=False)
                 self._by_hash[token_hash] = rec
                 self._by_job[jid] = token_hash
+                self._uncertain_snapshot.clear()
         logger.info(
             "model_proxy token issued job_id=%s owner_id=%s first_use_ttl=%s",
             jid,
@@ -580,6 +615,8 @@ class TokenStore:
         h = self.hash_token(raw)
         now = time.time()
         with self._lock:
+            if self._uncertain_snapshot.is_set():
+                return None
             self._purge_expired(now)
             rec = self._by_hash.get(h)
             if rec is None:
@@ -589,6 +626,8 @@ class TokenStore:
                 return None
             # First authenticated use: atomically fix first_used_at and extend TTL.
             self._mark_first_use_locked(rec, now)
+            if self._uncertain_snapshot.is_set():
+                return None
             # Re-check after extension (clock / concurrent edge).
             if rec.expires_at <= now or rec.invalidated.is_set():
                 self._drop_record(rec)
@@ -602,6 +641,8 @@ class TokenStore:
         now = time.time()
         with self._lock:
             live = self._by_hash.get(rec.token_hash)
+            if self._uncertain_snapshot.is_set():
+                return False
             if live is None or live.expires_at <= now or live.invalidated.is_set():
                 return False
             return True
@@ -615,6 +656,8 @@ class TokenStore:
         """
         inbound = max(0, int(body_len))
         with self._checkpoint_gate, self._lock:
+            if self._uncertain_snapshot.is_set():
+                return "persist_failed"
             live = self._by_hash.get(rec.token_hash)
             if live is None or live.expires_at <= time.time() or live.invalidated.is_set():
                 return "expired"
@@ -640,6 +683,8 @@ class TokenStore:
         if inbound == 0:
             return None
         with self._checkpoint_gate, self._lock:
+            if self._uncertain_snapshot.is_set():
+                return "persist_failed"
             live = self._by_hash.get(rec.token_hash)
             if live is None or live.expires_at <= time.time() or live.invalidated.is_set():
                 return "expired"
@@ -737,16 +782,16 @@ class TokenStore:
             live.failure_at_start[live.attempt_seq] = (
                 live.result_attempt if live.last_result in _PROVIDER_RESULTS else None
             )
+            if len(live.failure_at_start) > _MAX_ATTEMPT_RESULTS:
+                del live.failure_at_start[next(iter(live.failure_at_start))]
             return live.attempt_seq
 
     def note_result(self, rec: JobTokenRecord, result: str, *, attempt: int | None = None) -> None:
         """Remember the outcome of one attempt (AR51-046 / AR51-041).
 
-        ``byte_limit`` and ``persist_failed`` stick against ``ok`` and
-        ``cancelled``. A known provider rejection takes precedence over a
-        transport error from an overlapping attempt. A retry opened after a failure can
-        recover it. Cleanup from an older attempt preserves that recovery.
-        A later local cap can become the job outcome.
+        Keep the aggregate for clients that lack a terminal diagnostic.
+        Preserve competing failures for the launcher to match to Codex's
+        terminating event. An accepted retry success clears earlier failures.
         """
         label = (result or "").strip()
         if not label:
@@ -772,11 +817,11 @@ class TokenStore:
                 and attempt < live.result_attempt
                 and attempt not in live.published
                 and label not in _PROVIDER_RESULTS
-                and label not in {"byte_limit", "persist_failed"}
+                and label not in LOCAL_FAILURE_RESULTS
             ):
                 self._remember_published(live, attempt, label)
                 return
-            if live.last_result in {"byte_limit", "persist_failed"}:
+            if live.last_result in LOCAL_FAILURE_RESULTS:
                 if label in {"ok", "cancelled"} or (live.result_attempt is not None and attempt < live.result_attempt):
                     return
             if not after and (
@@ -784,6 +829,7 @@ class TokenStore:
                 or (live.last_result in _ACTIONABLE_RESULTS and label in _OUTAGE_RESULTS)
             ):
                 self._remember_published(live, attempt, label)
+                self._persist_locked()
                 return
             if label in _OUTAGE_RESULTS:
                 live.outage_attempt = attempt
@@ -792,7 +838,7 @@ class TokenStore:
                 self._remember_published(live, attempt, label)
                 self._persist_locked()
                 return
-            if label in {"byte_limit", "persist_failed"}:
+            if label in LOCAL_FAILURE_RESULTS:
                 live.outage_attempt = None
                 live.last_result = label
                 live.result_attempt = attempt
@@ -811,16 +857,30 @@ class TokenStore:
                 return
             if label in _ACTIONABLE_RESULTS or (after and label == "ok"):
                 live.outage_attempt = None
+            if label == "ok":
+                live.recent_failures.clear()
             live.last_result = label
             live.result_attempt = attempt
             self._remember_published(live, attempt, label)
             self._persist_locked()
 
+    def job_results(self, rec: JobTokenRecord) -> tuple[str, dict[str, str]]:
+        with self._lock:
+            return rec.last_result, dict(rec.recent_failures)
+
     @staticmethod
     def _remember_published(live: JobTokenRecord, attempt: int, label: str) -> None:
         """Keep a bounded map of the first label each attempt published."""
         live.published[attempt] = label
-        overflow = len(live.published) - 32
+        if label in _PROVIDER_RESULTS | LOCAL_FAILURE_RESULTS:
+            key = str(attempt)
+            live.recent_failures.pop(key, None)
+            live.recent_failures[key] = label
+            if len(live.recent_failures) > _MAX_ATTEMPT_RESULTS:
+                del live.recent_failures[next(iter(live.recent_failures))]
+        else:
+            live.recent_failures.pop(str(attempt), None)
+        overflow = len(live.published) - _MAX_ATTEMPT_RESULTS
         if overflow <= 0:
             return
         for old in sorted(live.published)[:overflow]:

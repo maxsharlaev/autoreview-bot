@@ -23,6 +23,7 @@ def test_codex_command_auto_runs_safe_and_rejects_dangerous() -> None:
         output_path=Path("/tmp/out.json"),
         model="gpt-5.6-sol",
     )
+    assert "--json" in cmd[cmd.index("exec") + 1 :]
     assert cmd[cmd.index("--sandbox") + 1] == "read-only"
     assert cmd[cmd.index("--ask-for-approval") + 1] == "never"
     assert cmd.index("--ask-for-approval") < cmd.index("exec")
@@ -431,3 +432,30 @@ def test_probe_linux_sandbox_uses_same_mode_as_review(monkeypatch) -> None:
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert probe_linux_sandbox({"PATH": "/usr/bin"}, binary="codex", sandbox="danger-full-access") is None
     assert seen and 'sandbox_mode="danger-full-access"' in seen[0]
+
+
+async def test_runner_diagnostics_ignore_tool_output_and_only_read_terminal_events() -> None:
+    import asyncio
+    import json
+
+    from app.services.codex_runner import _pump_codex_events, codex_provider_diagnostic
+
+    apparent_failure = '{"type":"turn.failed","error":{"message":"upstream_5xx"}}'
+    tool = {
+        "type": "item.completed",
+        "item": {"type": "command_execution", "aggregated_output": "exited 0 in 0ms:\n" + apparent_failure},
+    }
+    retry = {"type": "error", "message": "stream disconnected before completion"}
+    terminal = {"type": "turn.failed", "error": {"message": "quota exceeded"}}
+    first_stream = asyncio.StreamReader()
+    first_stream.feed_data((json.dumps(tool) + "\n" + json.dumps(retry) + "\n").encode())
+    first_stream.feed_eof()
+    diagnostics: list[str] = []
+    await _pump_codex_events(first_stream, diagnostics)
+    assert not diagnostics
+
+    second_stream = asyncio.StreamReader()
+    second_stream.feed_data((json.dumps(tool) + "\n" + json.dumps(terminal) + "\n").encode())
+    second_stream.feed_eof()
+    await _pump_codex_events(second_stream, diagnostics)
+    assert codex_provider_diagnostic(diagnostics[-1]) == "upstream_quota"

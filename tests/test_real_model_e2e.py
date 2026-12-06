@@ -347,7 +347,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         payload = self.rfile.read(int(self.headers["Content-Length"]))
-        code = b"server_error" if b"Synthetic retryable upstream" in payload else b"insufficient_quota"
+        if b"Synthetic retryable upstream" in payload:
+            code = b"server_error"
+        elif b"Synthetic throttling" in payload:
+            code = b"rate_limit_exceeded"
+        else:
+            code = b"insufficient_quota"
         event = (
             b'event: response.failed\\n'
             b'data: {"type":"response.failed","response":{"id":"resp_fixture",'
@@ -759,8 +764,6 @@ def test_pinned_codex_reports_sse_errors_via_launcher(real_model_stack, retryabl
     stack["tracker"].review_job_ids.append(job_id)
     _stage_fixture(stack["volume"], job_id, retryable=retryable)
     request_log = '"POST /v1/responses HTTP/1.1" 200'
-    before = _run([docker, "logs", stack["upstream_name"]])
-    assert before.returncode == 0
     issued = httpx.post(
         f"{stack['proxy_url']}/internal/jobs/{job_id}/token",
         headers={"Authorization": f"Bearer {stack['issuer']}"},
@@ -769,6 +772,19 @@ def test_pinned_codex_reports_sse_errors_via_launcher(real_model_stack, retryabl
     )
     assert issued.status_code == 200
     token = issued.json()["token"]
+    # Keep competing outcomes on the same bearer. The launcher must use
+    # Codex's terminal event even if the proxy aggregate favors a rejection.
+    seed = "Synthetic throttling" if retryable else "Synthetic retryable upstream"
+    seeded = httpx.post(
+        f"{stack['proxy_url']}/v1/responses",
+        headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"},
+        json={"model": DEFAULT_MODEL, "input": seed, "stream": True},
+        timeout=30,
+    )
+    assert seeded.status_code == 200
+    assert ("upstream_rate_limit" if retryable else "upstream_5xx") in seeded.text
+    before = _run([docker, "logs", stack["upstream_name"]])
+    assert before.returncode == 0
     response = httpx.post(
         f"{stack['launcher_url']}/v1/reviews",
         headers={"Authorization": f"Bearer {stack['launcher_token']}"},

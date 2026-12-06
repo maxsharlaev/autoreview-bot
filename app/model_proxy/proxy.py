@@ -30,6 +30,12 @@ from app.model_proxy.upstream_client import UpstreamLease
 logger = logging.getLogger(__name__)
 
 
+class LocalProxyRejection(Response):
+    def __init__(self, status_code: int, result: str) -> None:
+        super().__init__(status_code=status_code, content=f'{{"error":"{result}"}}', media_type="application/json")
+        self.result = result
+
+
 class BufferedProviderResponse(Response):
     """A charged provider body awaiting the final bearer check at ASGI send."""
 
@@ -522,7 +528,7 @@ async def read_bounded_body(
     overall_timeout: float,
     rec: JobTokenRecord | None = None,
     store: TokenStore | None = None,
-) -> tuple[bytes | None, Response | None]:
+) -> tuple[bytes | None, LocalProxyRejection | None]:
     """Read the request body with size + wall-clock bounds.
 
     Rejects oversized ``Content-Length`` before reading. For chunked / unknown
@@ -539,11 +545,7 @@ async def read_bounded_body(
             content_length = -1
         if content_length > max_bytes:
             metrics.REQUESTS.labels(result="body_too_large").inc()
-            return None, Response(
-                status_code=413,
-                content='{"error":"body_too_large"}',
-                media_type="application/json",
-            )
+            return None, LocalProxyRejection(413, "body_too_large")
 
     overall_deadline = time.monotonic() + float(overall_timeout)
     idle = float(idle_timeout)
@@ -554,35 +556,19 @@ async def read_bounded_body(
     while True:
         if store is not None and rec is not None and not store.still_valid(rec):
             metrics.REQUESTS.labels(result="expired").inc()
-            return None, Response(
-                status_code=401,
-                content='{"error":"expired"}',
-                media_type="application/json",
-            )
+            return None, LocalProxyRejection(401, "expired")
         remaining = _remaining(overall_deadline)
         if remaining <= 0:
             metrics.REQUESTS.labels(result="upload_timeout").inc()
-            return None, Response(
-                status_code=408,
-                content='{"error":"upload_timeout"}',
-                media_type="application/json",
-            )
+            return None, LocalProxyRejection(408, "upload_timeout")
         token_left = _token_remaining(rec) if rec is not None else remaining
         if rec is not None and token_left <= 0:
             metrics.REQUESTS.labels(result="expired").inc()
-            return None, Response(
-                status_code=401,
-                content='{"error":"expired"}',
-                media_type="application/json",
-            )
+            return None, LocalProxyRejection(401, "expired")
         wait = min(idle, remaining, token_left if rec is not None else remaining)
         if wait <= 0:
             metrics.REQUESTS.labels(result="upload_timeout").inc()
-            return None, Response(
-                status_code=408,
-                content='{"error":"upload_timeout"}',
-                media_type="application/json",
-            )
+            return None, LocalProxyRejection(408, "upload_timeout")
         try:
             if rec is not None:
                 chunk = await _anext_or_invalidated(aiter, rec, wait)
@@ -594,41 +580,21 @@ async def read_bounded_body(
         except TimeoutError:
             if rec is not None and (rec.invalidated.is_set() or _token_remaining(rec) <= 0):
                 metrics.REQUESTS.labels(result="expired").inc()
-                return None, Response(
-                    status_code=401,
-                    content='{"error":"expired"}',
-                    media_type="application/json",
-                )
+                return None, LocalProxyRejection(401, "expired")
             if _remaining(overall_deadline) <= 0 or wait < idle:
                 metrics.REQUESTS.labels(result="upload_timeout").inc()
-                return None, Response(
-                    status_code=408,
-                    content='{"error":"upload_timeout"}',
-                    media_type="application/json",
-                )
+                return None, LocalProxyRejection(408, "upload_timeout")
             metrics.REQUESTS.labels(result="upload_idle_timeout").inc()
-            return None, Response(
-                status_code=408,
-                content='{"error":"upload_idle_timeout"}',
-                media_type="application/json",
-            )
+            return None, LocalProxyRejection(408, "upload_idle_timeout")
         if store is not None and rec is not None and not store.still_valid(rec):
             metrics.REQUESTS.labels(result="expired").inc()
-            return None, Response(
-                status_code=401,
-                content='{"error":"expired"}',
-                media_type="application/json",
-            )
+            return None, LocalProxyRejection(401, "expired")
         if not chunk:
             continue
         total += len(chunk)
         if total > max_bytes:
             metrics.REQUESTS.labels(result="body_too_large").inc()
-            return None, Response(
-                status_code=413,
-                content='{"error":"body_too_large"}',
-                media_type="application/json",
-            )
+            return None, LocalProxyRejection(413, "body_too_large")
         chunks.append(chunk)
     return b"".join(chunks), None
 
@@ -905,6 +871,7 @@ async def forward_responses(
     upstream_api_key: str,
     client: httpx.AsyncClient,
     lease: UpstreamLease | None = None,
+    attempt_id: int | None = None,
 ) -> Response:
     """Forward POST /v1/responses under a slot owned by the caller.
 
@@ -926,7 +893,8 @@ async def forward_responses(
         return Response(status_code=413, content='{"error":"body_too_large"}', media_type="application/json")
 
     # Opened before the upstream result, so a sibling cannot be mistaken for a retry.
-    attempt_id = store.open_attempt(rec)
+    if attempt_id is None:
+        attempt_id = store.open_attempt(rec)
 
     target = provider.responses_target()
     headers = {
@@ -979,6 +947,30 @@ async def forward_responses(
         return content
 
     response: httpx.Response | None = None
+
+    async def _close_upstream() -> None:
+        if response is not None:
+            await _aclose_httpx_response(response)
+
+    async def _generated_response(
+        status_code: int, content: bytes, *, response_headers: dict[str, str] | None = None
+    ) -> BufferedProviderResponse:
+        # No awaited upstream cleanup may follow a newly charged response body.
+        await _close_upstream()
+        charged = await _durable_fit(content)
+        try:
+            return BufferedProviderResponse(
+                content=charged,
+                store=store,
+                rec=rec,
+                status_code=status_code,
+                headers=response_headers,
+                media_type="application/json",
+            )
+        except Exception:
+            await _durable_refund(store, rec, len(charged))
+            raise
+
     try:
         if not store.still_valid(rec):
             metrics.REQUESTS.labels(result="expired").inc()
@@ -994,11 +986,7 @@ async def forward_responses(
         budget = min(_remaining(overall_deadline), _token_remaining(rec))
         if budget <= 0:
             await _finish("upstream_timeout", error_kind="timeout")
-            return Response(
-                status_code=504,
-                content=await _durable_fit(error_body("upstream_timeout", "overall_timeout")),
-                media_type="application/json",
-            )
+            return await _generated_response(504, error_body("upstream_timeout", "overall_timeout"))
         try:
             # Shared cancellation-safe race: timeout / revoke / cancel always
             # cancel+await the upstream send and aclose any late response.
@@ -1017,11 +1005,7 @@ async def forward_responses(
                     media_type="application/json",
                 )
             await _finish("upstream_timeout", error_kind="timeout")
-            return Response(
-                status_code=504,
-                content=await _durable_fit(error_body("upstream_timeout", "overall_timeout")),
-                media_type="application/json",
-            )
+            return await _generated_response(504, error_body("upstream_timeout", "overall_timeout"))
     except (httpx.TimeoutException, httpx.HTTPError) as exc:
         logger.info("model_proxy upstream error kind=%s job_id=%s", type(exc).__name__, rec.job_id)
         error, kind, status_code, metric_kind = classify_transport(exc)
@@ -1029,23 +1013,13 @@ async def forward_responses(
         # shared client. Rotating here would open a new 100-connection pool while
         # active streams still hold the retired one.
         await _finish(error, error_kind=metric_kind)
-        return Response(
-            status_code=status_code,
-            content=await _durable_fit(error_body(error, kind)),
-            media_type="application/json",
-        )
+        return await _generated_response(status_code, error_body(error, kind))
 
     assert response is not None
     metrics.BYTES.labels(direction="in").inc(len(body))
     content_type = response.headers.get("content-type", "application/json")
     is_stream = "text/event-stream" in content_type.lower()
     out_headers = _forward_response_headers(response)
-
-    async def _close_upstream() -> None:
-        try:
-            await response.aclose()
-        except Exception:  # noqa: BLE001
-            pass
 
     ownership_released = False
 
@@ -1441,24 +1415,11 @@ async def forward_responses(
         # The replacement is still outbound traffic: if it does not fit the job
         # cap, send nothing rather than an uncharged token (security).
         await _close_upstream()
-        payload = error_body("upstream_5xx", "upstream_5xx")
-        charged = await _durable_fit(payload)
-        if not charged:
-            # The provider failed. Withholding the body is local; the status,
-            # safe headers, and attempt stay the provider 5xx (AR51-063).
-            await _finish("upstream_5xx")
-            return Response(
-                status_code=response.status_code,
-                content=b"",
-                media_type="application/json",
-                headers=_5xx_forward_headers(response),
-            )
         await _finish("upstream_5xx")
-        return Response(
-            status_code=response.status_code,
-            content=charged,
-            media_type="application/json",
-            headers=_5xx_forward_headers(response),
+        return await _generated_response(
+            response.status_code,
+            error_body("upstream_5xx", "upstream_5xx"),
+            response_headers=_5xx_forward_headers(response),
         )
 
     if is_stream:
@@ -1506,11 +1467,7 @@ async def forward_responses(
             return None
         metrics.UPSTREAM_ERRORS.labels(kind=body_failure).inc()
         await _finish(known)
-        return Response(
-            status_code=response.status_code,
-            content=await _durable_fit(error_body(known, known)),
-            media_type="application/json",
-        )
+        return await _generated_response(response.status_code, error_body(known, known))
 
     try:
         while True:
@@ -1531,17 +1488,9 @@ async def forward_responses(
                     return kept
                 if kind == "idle":
                     await _finish("idle_timeout", error_kind="idle_timeout")
-                    return Response(
-                        status_code=504,
-                        content=await _durable_fit(error_body("idle_timeout", "idle_timeout")),
-                        media_type="application/json",
-                    )
+                    return await _generated_response(504, error_body("idle_timeout", "idle_timeout"))
                 await _finish("upstream_timeout", error_kind="timeout")
-                return Response(
-                    status_code=504,
-                    content=await _durable_fit(error_body("upstream_timeout", "overall_timeout")),
-                    media_type="application/json",
-                )
+                return await _generated_response(504, error_body("upstream_timeout", "overall_timeout"))
             except httpx.HTTPError as exc:
                 await _release_buffered()
                 error, fail_kind, status_code, metric_kind = classify_transport(exc)
@@ -1550,21 +1499,13 @@ async def forward_responses(
                     return kept
                 await _finish(error, error_kind=metric_kind)
                 logger.info("model_proxy upstream error kind=%s job_id=%s", type(exc).__name__, rec.job_id)
-                return Response(
-                    status_code=status_code,
-                    content=await _durable_fit(error_body(error, fail_kind)),
-                    media_type="application/json",
-                )
+                return await _generated_response(status_code, error_body(error, fail_kind))
             if chunk is None:
                 # ARB32-007: invalidation with buffered chunks → discard, explicit 401.
                 if not store.still_valid(rec):
                     await _release_buffered()
                     metrics.REQUESTS.labels(result="expired").inc()
-                    return Response(
-                        status_code=401,
-                        content=await _durable_fit(b'{"error":"expired"}'),
-                        media_type="application/json",
-                    )
+                    return await _generated_response(401, b'{"error":"expired"}')
                 break
             if not chunk:
                 continue
@@ -1573,11 +1514,7 @@ async def forward_responses(
                 await _release_buffered()
                 metrics.REQUESTS.labels(result="persist_failed").inc()
                 await _durable_note(store, rec, "persist_failed", attempt_id)
-                return Response(
-                    status_code=503,
-                    content=await _durable_fit(b'{"error":"persist_failed"}'),
-                    media_type="application/json",
-                )
+                return await _generated_response(503, b'{"error":"persist_failed"}')
             chunks.append(chunk[:accepted])
             if accepted < len(chunk):
                 # The cleanup owner includes the partial slice before close can
@@ -1593,12 +1530,7 @@ async def forward_responses(
                     metrics.REQUESTS.labels(result="byte_limit").inc()
                 await _release_buffered()
                 await _durable_note(store, rec, "byte_limit", attempt_id)
-                content = await _durable_fit(b'{"error":"byte_limit"}')
-                return Response(
-                    status_code=429,
-                    content=content,
-                    media_type="application/json",
-                )
+                return await _generated_response(429, b'{"error":"byte_limit"}')
             metrics.BYTES.labels(direction="out").inc(accepted)
 
         data = b"".join(chunks)
