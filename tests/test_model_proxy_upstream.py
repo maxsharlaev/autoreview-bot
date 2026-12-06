@@ -473,6 +473,38 @@ def test_proxy_4xx_counts_as_an_attempt_but_not_a_connectivity_failure(monkeypat
     assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
 
 
+def test_proxy_5xx_replacement_does_not_bypass_the_job_byte_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replacement 5xx bodies are outbound bytes and must fit the job cap."""
+    from app.model_proxy.failures import error_body
+
+    metrics.reset_model_health_for_tests()
+    before_5xx = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx")
+    request = b'{"model":"x"}'
+    status, body = _post(
+        monkeypatch,
+        _Status(503, b'{"error":"overloaded","pad":"' + (b"x" * 200) + b'"}'),
+        jid="2" * 32,
+        PROXY_MAX_BYTES_PER_JOB=str(len(request)),
+    )
+    assert status == 429
+    assert body == b""
+    assert b"upstream_5xx" not in body
+    assert b"overloaded" not in body
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") == before_5xx
+    assert _sample(metrics.REQUESTS, result="byte_limit") >= 1
+
+    # The same token is delivered once the cap can hold it.
+    payload = error_body("upstream_5xx", "upstream_5xx")
+    status, body = _post(
+        monkeypatch,
+        _Status(503, b'{"error":"overloaded"}'),
+        jid="3" * 32,
+        PROXY_MAX_BYTES_PER_JOB=str(len(request) + len(payload)),
+    )
+    assert status == 503
+    assert body == payload
+
+
 def test_proxy_5xx_is_a_connectivity_failure_with_a_stable_token(monkeypatch: pytest.MonkeyPatch) -> None:
     metrics.reset_model_health_for_tests()
     before = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx")

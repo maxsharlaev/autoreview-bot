@@ -149,6 +149,26 @@ def test_classify_codex_upstream_unavailable() -> None:
         )
         == CODEX_UNAVAILABLE
     )
+    # A reviewed line that merely contains the launcher prefix, or a data: frame
+    # with trailing source, must not impersonate a proxy failure (security).
+    assert (
+        classify_codex_error(
+            'classify_codex_error(\'provider error {"error":"upstream_connect_timeout"}\')\n'
+            "Error: failed to write review result"
+        )
+        == CODEX_UNAVAILABLE
+    )
+    assert (
+        classify_codex_error(
+            'data: {"error":"upstream_5xx"} copied from the file under review\nError: failed to write review result'
+        )
+        == CODEX_UNAVAILABLE
+    )
+    assert (
+        classify_codex_error('{"error":"upstream_5xx","kind":"upstream_5xx"}\nError: failed to write review result')
+        == CODEX_UNAVAILABLE
+    )
+    assert classify_codex_error('note provider error {"error":"upstream_5xx"}') == CODEX_UNAVAILABLE
     assert (
         classify_codex_error('error_handler = "upstream_5xx"\nError: failed to write review result')
         == CODEX_UNAVAILABLE

@@ -720,6 +720,19 @@ _SAFE_5XX_HEADERS = frozenset(
 )
 
 
+def _charge_outbound(store: TokenStore, rec: JobTokenRecord, payload: bytes) -> bytes | None:
+    """Charge ``payload`` against the job byte cap before sending it.
+
+    ``None`` means the bytes do not fit. Callers must not emit them: a
+    replacement body that skips the cap bypasses ``max_bytes_per_job``.
+    """
+    if not store.try_consume_bytes_out(rec, len(payload)):
+        return None
+    if payload:
+        metrics.BYTES.labels(direction="out").inc(len(payload))
+    return payload
+
+
 def _5xx_forward_headers(response: httpx.Response) -> dict[str, str]:
     out: dict[str, str] = {}
     for key, value in response.headers.items():
@@ -1166,11 +1179,25 @@ async def forward_responses(
         # with the stable token so the review becomes CODEX_UPSTREAM_UNAVAILABLE.
         # Preserve retry/correlation headers; drop everything that described the
         # original body (content-length / encoding are set for the new JSON).
+        # The replacement is still outbound traffic: if it does not fit the job
+        # cap, send nothing rather than an uncharged token (security).
         await _close_upstream()
+        payload = error_body("upstream_5xx", "upstream_5xx")
+        charged = _charge_outbound(store, rec, payload)
+        if charged is None:
+            metrics.REQUESTS.labels(result="byte_limit").inc()
+            store.note_result(rec, "byte_limit")
+            logger.info(
+                "model_proxy outcome job_id=%s kind=%s duration_ms=%s",
+                rec.job_id,
+                "byte_limit",
+                int((time.monotonic() - started) * 1000),
+            )
+            return Response(status_code=429, content=b"", media_type="application/json")
         _finish("upstream_5xx")
         return Response(
             status_code=response.status_code,
-            content=error_body("upstream_5xx", "upstream_5xx"),
+            content=charged,
             media_type="application/json",
             headers=_5xx_forward_headers(response),
         )

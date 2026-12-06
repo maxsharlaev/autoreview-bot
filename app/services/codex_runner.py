@@ -78,19 +78,20 @@ _EXACT_PROXY_ERRORS = frozenset(
 )
 
 
-def _json_proxy_error(line: str) -> str:
-    """Exact ``error`` / ``kind`` string from one JSON object, or ``""``.
+def _proxy_object_token(payload_text: str) -> str:
+    """Token from a JSON object that occupies ``payload_text`` with no leftover.
 
-    Substring matches are rejected: a fixture that merely contains the token
-    must not become a provider outage (P1 / security).
+    A ``{...}`` slice pulled out of a longer reviewed line is rejected: trailing
+    source, a second statement, or text around the braces is not a proxy frame.
     """
-    start = line.find("{")
-    end = line.rfind("}")
-    if start < 0 or end <= start:
+    raw = payload_text.strip()
+    if not raw.startswith("{"):
         return ""
     try:
-        payload = json.loads(line[start : end + 1])
+        payload, end = json.JSONDecoder().raw_decode(raw)
     except (json.JSONDecodeError, ValueError, RecursionError):
+        return ""
+    if raw[end:].strip():
         return ""
     if not isinstance(payload, dict):
         return ""
@@ -101,15 +102,38 @@ def _json_proxy_error(line: str) -> str:
     return ""
 
 
+def _json_proxy_error(line: str) -> str:
+    """Exact ``error`` / ``kind`` string from one pure proxy frame, or ``""``.
+
+    Accepted shapes are a whole-line JSON object or the same object after a
+    ``data:``, ``provider error``, or ``proxy error`` prefix. Reviewed source
+    that merely contains those words, or a brace pair with trailing text, must
+    not become a provider outage (P1 / security).
+    """
+    stripped = line.strip()
+    for prefix in ("data:", "provider error", "proxy error"):
+        if stripped.startswith(prefix):
+            return _proxy_object_token(stripped[len(prefix) :])
+    if stripped.startswith("{"):
+        return _proxy_object_token(stripped)
+    return ""
+
+
 def _proxy_shaped_line(low: str) -> bool:
     stripped = low.lstrip()
     return (
         stripped.startswith("data:")
         or stripped.startswith("{")
         or stripped.startswith("event: error")
-        or "provider error" in low
-        or "proxy error" in low
+        or stripped.startswith("provider error")
+        or stripped.startswith("proxy error")
     )
+
+
+def _bare_json_line(line: str) -> bool:
+    """True when the line is a JSON object without a proxy prefix."""
+    stripped = line.lstrip()
+    return stripped.startswith("{") and not stripped.startswith("data:")
 
 
 def _picked_diagnostic_lines(message: str) -> str:
@@ -199,7 +223,13 @@ def classify_codex_error(message: str) -> str:
     ):
         return CODEX_AUTH
     # Exact JSON tokens on proxy-shaped lines only (P1 / security).
+    # A bare JSON object is the proxy body only when it is the whole message.
+    # The same line inside a session log is reviewed output and must not win.
+    content_lines = [ln for ln in message.splitlines() if ln.strip()]
+    bare_json_is_whole_message = len(content_lines) == 1
     for ln in picked.splitlines():
+        if _bare_json_line(ln) and not bare_json_is_whole_message:
+            continue
         token = _json_proxy_error(ln.lower()) if _proxy_shaped_line(ln.lower()) else ""
         if token == "byte_limit":
             return CODEX_UNAVAILABLE
