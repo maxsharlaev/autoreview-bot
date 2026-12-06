@@ -19,11 +19,12 @@ from app.model_proxy.proxy import (
     BufferedProviderResponse,
     _track_settlement,
     allowlist_check,
+    drain_settlements,
     forward_responses,
     read_bounded_body,
 )
 from app.model_proxy.settings import ProxySettings, validate_settings
-from app.model_proxy.tokens import TokenPersistError, TokenStore
+from app.model_proxy.tokens import TokenPersistError, TokenStore, open_job_store
 from app.model_proxy.upstream_client import close_upstream_clients, lease_app_client, open_upstream_client
 
 logger = logging.getLogger(__name__)
@@ -50,26 +51,29 @@ async def lifespan(app: FastAPI):
         os.environ["OPEN_PR_REVIEW_SERVICE"] = "model-proxy"
     metrics.init_attempt_metrics()
     settings = validate_settings()
-    store = TokenStore(settings)
-    provider = build_provider(settings)
-    client = open_upstream_client()
-    app.state.settings = settings
-    app.state.store = store
-    app.state.provider = provider
-    app.state.http = client
-    app.state.http_lock = asyncio.Lock()
-    build = os.environ.get("OPEN_PR_REVIEW_BUILD") or os.environ.get("GIT_COMMIT") or "unknown"
-    logger.info(
-        "model_proxy starting provider=%s upstream_host=%s max_review=%s build=%s",
-        settings.provider,
-        settings.upstream_host,
-        settings.max_review_timeout_seconds,
-        build,
-    )
-    try:
-        yield
-    finally:
-        await close_upstream_clients()
+    with open_job_store(settings) as store:
+        provider = build_provider(settings)
+        client = open_upstream_client()
+        app.state.settings = settings
+        app.state.store = store
+        app.state.provider = provider
+        app.state.http = client
+        app.state.http_lock = asyncio.Lock()
+        build = os.environ.get("OPEN_PR_REVIEW_BUILD") or os.environ.get("GIT_COMMIT") or "unknown"
+        logger.info(
+            "model_proxy starting provider=%s upstream_host=%s max_review=%s build=%s",
+            settings.provider,
+            settings.upstream_host,
+            settings.max_review_timeout_seconds,
+            build,
+        )
+        try:
+            yield
+        finally:
+            try:
+                await close_upstream_clients()
+            finally:
+                await drain_settlements()
 
 
 app = FastAPI(title="autoreview-bot model-proxy", version="0.1.0", lifespan=lifespan)
@@ -359,7 +363,10 @@ async def catch_all(full_path: str, request: Request) -> Response:
     finally:
         if slot_held:
             try:
-                await asyncio.to_thread(store.end_request, rec, refund_request=refund_request)
+                if refund_request:
+                    await asyncio.to_thread(store.end_request, rec, refund_request=True)
+                else:
+                    store.end_request(rec)
             except BaseException:
                 if buffered is not None:
                     _track_settlement(asyncio.create_task(buffered.discard()))

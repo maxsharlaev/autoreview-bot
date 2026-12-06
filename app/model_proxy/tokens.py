@@ -10,7 +10,9 @@ import re
 import secrets
 import threading
 import time
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from app.model_proxy import metrics
@@ -46,6 +48,8 @@ _PROVIDER_RESULTS = frozenset(
     }
 )
 _OUTAGE_RESULTS = _PROVIDER_RESULTS - _ACTIONABLE_RESULTS
+_GENERIC_TERMINAL_RESULTS = frozenset({"upstream_status", "response_failed", "response_incomplete"})
+
 LOCAL_FAILURE_RESULTS = frozenset(
     {
         "request_limit",
@@ -71,7 +75,7 @@ def load_attempt_results(value: object) -> dict[str, str]:
         and key.isascii()
         and key.isdecimal()
         and isinstance(label, str)
-        and label in _PROVIDER_RESULTS | LOCAL_FAILURE_RESULTS
+        and label in _PROVIDER_RESULTS | LOCAL_FAILURE_RESULTS | _GENERIC_TERMINAL_RESULTS
     }
 
 
@@ -169,6 +173,41 @@ def _replace_synced(path: Path, contents: str) -> None:
     os.replace(tmp, path)
 
 
+@contextmanager
+def open_job_store(settings: ProxySettings) -> Iterator[TokenStore]:
+    """Hold exclusive ownership for the proxy's entire service lifetime."""
+    if not settings.job_state_path:
+        yield TokenStore(settings)
+        return
+
+    path = Path(settings.job_state_path).resolve()
+    lock_path = path.with_name(path.name + ".lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock = lock_path.open("a+b")
+    except OSError as exc:
+        raise TokenPersistError(f"cannot open model-proxy job state lock: {lock_path}") from exc
+
+    with lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise TokenPersistError(f"cannot acquire exclusive model-proxy job state lock: {lock_path}") from exc
+        store = TokenStore(replace(settings, job_state_path=str(path)))
+        try:
+            yield store
+        finally:
+            store.stop_writes()
+
+
 class TokenStore:
     """Hashed job tokens. A configured state file reloads them after a process restart."""
 
@@ -178,6 +217,7 @@ class TokenStore:
         # Serializes the state file and the journal. Never acquired while
         # holding ``_lock`` (the chunk path releases ``_lock`` first).
         self._io_lock = threading.Lock()
+        self._closed = False
         # Serialize snapshot capture with durable token replacement. Accounting
         # and validity checks only need _lock, even during filesystem writes.
         self._checkpoint_gate = threading.Lock()
@@ -195,6 +235,11 @@ class TokenStore:
         self._load_state()
         self._replay_journal()
         self._probe_state_dir()
+
+    def stop_writes(self) -> None:
+        """Fence outstanding disk work before the lifetime lock is released."""
+        with self._io_lock:
+            self._closed = True
 
     def _state_path(self) -> str:
         return (getattr(self._settings, "job_state_path", "") or "").strip()
@@ -401,6 +446,8 @@ class TokenStore:
         document["_seq"] = seq
         try:
             with self._io_lock:
+                if self._closed:
+                    return False
                 if seq < self._snapshot_seq:
                     return seq <= self._durable_snapshot_seq
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -520,6 +567,8 @@ class TokenStore:
         line = f"{seq} {token_hash} {int(delta)}\n".encode("ascii")
         try:
             with self._io_lock:
+                if self._closed:
+                    return False
                 self._repair_journal(journal)
                 if seq <= self._durable_snapshot_seq:
                     return True
@@ -866,6 +915,8 @@ class TokenStore:
                 and label not in LOCAL_FAILURE_RESULTS
             ):
                 self._remember_published(live, attempt, label)
+                if label in _GENERIC_TERMINAL_RESULTS:
+                    self._persist_locked()
                 return
             if live.last_result in LOCAL_FAILURE_RESULTS:
                 if label in {"ok", "cancelled"} or (live.result_attempt is not None and attempt < live.result_attempt):
@@ -929,7 +980,7 @@ class TokenStore:
     def _remember_published(live: JobTokenRecord, attempt: int, label: str) -> None:
         """Keep a bounded map of the first label each attempt published."""
         live.published[attempt] = label
-        if label in _PROVIDER_RESULTS | LOCAL_FAILURE_RESULTS:
+        if label in _PROVIDER_RESULTS | LOCAL_FAILURE_RESULTS | _GENERIC_TERMINAL_RESULTS:
             key = str(attempt)
             live.recent_failures.pop(key, None)
             live.recent_failures[key] = label

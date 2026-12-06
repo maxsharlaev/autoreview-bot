@@ -107,20 +107,18 @@ def _select_proxy_result(result: object, history: object, request_ids: object, d
     observed_ids = load_attempt_request_ids(request_ids, attempts)
     if request_id:
         matched = [attempts[key] for key, observed_id in observed_ids.items() if request_id == observed_id]
-        if len(matched) == 1:
-            return matched[0]
+        return matched[0] if len(matched) == 1 else ""
     if fallback in LOCAL_FAILURE_RESULTS:
         return fallback
 
     def family(label: str) -> str:
         return "outage" if label in _PROXY_UPSTREAM_RESULTS else label
 
-    if diagnostic and diagnostic != "disconnect" and not request_id:
+    if diagnostic and diagnostic != "disconnect":
         for observed in reversed(attempts.values()):
             if family(observed) == diagnostic:
                 return observed
-    # A disconnect without a matching request id is inconclusive when recent
-    # attempts disagree. The same applies to an unknown or duplicated id.
+    # A disconnect without a request id is inconclusive when attempts disagree.
     if len({family(label) for label in attempts.values()}) > 1:
         return ""
     return fallback

@@ -3248,3 +3248,44 @@ def test_retry_rejected_locally_replaces_previous_outage(monkeypatch: pytest.Mon
 
             anyio.run(client.app.state.http.aclose)
             client.app.state.http = old
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_provider_401_counts_once_when_journal_fails(monkeypatch: pytest.MonkeyPatch, tmp_path, stream: bool) -> None:
+    from app.model_proxy.tokens import TokenStore
+
+    monkeypatch.setattr(TokenStore, "append_journal_line", lambda *_args: False)
+    metrics.reset_model_health_for_tests()
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    before_auth = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth")
+    before_storage = _sample(metrics.REQUESTS, result="persist_failed")
+    with _open_proxy(monkeypatch, PROXY_JOB_STATE_PATH=str(tmp_path / "jobs.json")) as client:
+        old = _rebind_upstream(
+            client,
+            http=httpx.AsyncClient(
+                transport=_Status(
+                    401,
+                    b'event: error\ndata: {"code":"invalid_api_key"}\n\n' if stream else b'{"error":"invalid_api_key"}',
+                    content_type="text/event-stream" if stream else "application/json",
+                )
+            ),
+        )
+        jid = "auth-storage"
+        token = _issue(client, jid)
+        headers = {"Authorization": f"Bearer {token}"}
+        try:
+            response = client.post("/v1/responses", content=b"{}", headers=headers)
+            assert response.status_code == (401 if stream else 503)
+            assert response.content == b""
+            outcome = client.get(f"/internal/jobs/{jid}/outcome", headers=headers)
+            assert outcome.json() == {"result": "persist_failed"}
+            assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth") == before_auth + 1
+            assert _sample(metrics.REQUESTS, result="persist_failed") == before_storage + 1
+            assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+            metrics.note_model_attempt("upstream_read_timeout", 0.01)
+            assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 1
+        finally:
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
+            client.app.state.http = old

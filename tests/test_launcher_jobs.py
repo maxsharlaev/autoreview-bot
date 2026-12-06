@@ -535,3 +535,26 @@ def test_launcher_uses_proxy_outcome_when_terminal_logs_fail(staged, monkeypatch
             run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)
     assert log_reads == ["true", "false"]
     assert exc.value.code == "CODEX_UPSTREAM_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("client_error_last", [False, True])
+@pytest.mark.parametrize("recorded_id", [True, False])
+def test_terminal_client_rejection_does_not_match_a_sibling_timeout(client_error_last: bool, recorded_id: bool) -> None:
+    from app.launcher.jobs import _select_proxy_result
+
+    attempts = [
+        ("1", "upstream_read_timeout"),
+        ("2", "upstream_status"),
+    ]
+    if not client_error_last:
+        attempts.reverse()
+    ids = {"1": "req_timeout"}
+    if recorded_id:
+        ids["2"] = "req_client_error"
+    assert _select_proxy_result("upstream_read_timeout", dict(attempts), ids, "", "req_client_error") == (
+        "upstream_status" if recorded_id else ""
+    )
+    assert (
+        _select_proxy_result("upstream_read_timeout", {"1": "upstream_read_timeout"}, ids, "outage", "req_client_error")
+        == ""
+    )

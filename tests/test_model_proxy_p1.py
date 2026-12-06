@@ -569,6 +569,32 @@ def test_overlapping_outage_preserves_terminal_provider_rejection(tmp_path, labe
     assert rec.last_result == "ok"
 
 
+@pytest.mark.parametrize("client_error_last", [False, True])
+def test_generic_provider_outcome_keeps_its_request_id_after_reload(tmp_path, client_error_last: bool) -> None:
+    from app.model_proxy.tokens import TokenStore
+
+    settings = _budget_settings(str(tmp_path / "jobs.json"))
+    store = TokenStore(settings)
+    issued = store.issue(job_id="generic-outcome", timeout_seconds=60)
+    rec = store.resolve(issued.token)
+    assert rec is not None
+    client_error = store.open_attempt(rec)
+    timeout = store.open_attempt(rec)
+    ids = {
+        str(client_error): store.register_request_id(rec, client_error, "req_client_error"),
+        str(timeout): store.register_request_id(rec, timeout, "req_timeout"),
+    }
+    outcomes = [(timeout, "upstream_read_timeout"), (client_error, "upstream_status")]
+    for attempt, result in outcomes if client_error_last else reversed(outcomes):
+        store.note_result(rec, result, attempt=attempt)
+    restarted = TokenStore(settings)
+    restored = restarted.resolve(issued.token)
+    assert restored is not None
+    _, attempts, request_ids = restarted.job_results(restored)
+    assert attempts == {str(timeout): "upstream_read_timeout", str(client_error): "upstream_status"}
+    assert request_ids == ids
+
+
 def test_job_outcome_survives_a_new_process(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """AR51-001: a restarted proxy still returns the outcome for the same bearer."""
     state = tmp_path / "jobs.json"
@@ -773,6 +799,91 @@ def _budget_settings(path: str, *, max_requests: int = 2, max_bytes: int = 100):
         upstream_timeout_seconds=5.0,
         job_state_path=path,
     )
+
+
+def test_proxy_lifespan_rejects_second_process_on_same_job_state(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    import subprocess
+    import sys
+
+    script = (
+        "from fastapi.testclient import TestClient\n"
+        "from app.model_proxy.main import app\n"
+        "with TestClient(app) as client:\n"
+        "    assert client.get('/healthz').status_code == 200\n"
+    )
+    with _open_proxy(monkeypatch, PROXY_JOB_STATE_PATH=str(tmp_path / "jobs.json")) as client:
+        assert client.get("/healthz").status_code == 200
+        second = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=15)
+        assert second.returncode != 0
+        assert "cannot acquire exclusive model-proxy job state lock" in second.stderr
+
+    restarted = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=15)
+    assert restarted.returncode == 0, restarted.stderr
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_journal_wait_respects_upstream_deadline(monkeypatch: pytest.MonkeyPatch, tmp_path, stream: bool) -> None:
+    from app.model_proxy.tokens import TokenStore
+
+    body = b'{"model":"x"}'
+    entered = threading.Event()
+    release = threading.Event()
+    closed = asyncio.Event()
+    original_append = TokenStore.append_journal_line
+
+    def slow_append(self, seq, token_hash, delta):
+        if delta > 0 and not entered.is_set():
+            with self._io_lock:
+                entered.set()
+                assert release.wait(5)
+        return original_append(self, seq, token_hash, delta)
+
+    monkeypatch.setattr(TokenStore, "append_journal_line", slow_append)
+
+    class _Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"data: chunk\n\n" if stream else b'{"value":1}'
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            closed.set()
+
+    path = tmp_path / "jobs.json"
+    with _open_proxy(monkeypatch, PROXY_JOB_STATE_PATH=str(path), PROXY_UPSTREAM_TIMEOUT_SECONDS="0.5") as client:
+        outgoing = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream" if stream else "application/json"},
+                    stream=_Body(),
+                )
+            )
+        )
+        old = _rebind_upstream(client, http=outgoing)
+        token = _issue(client, "storage-deadline")
+        store = client.app.state.store
+        rec = store.resolve(token)
+        assert rec is not None
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://test") as ac:
+                sent = await asyncio.wait_for(
+                    ac.post("/v1/responses", content=body, headers={"Authorization": f"Bearer {token}"}),
+                    timeout=2,
+                )
+                assert entered.is_set() and not release.is_set()
+                assert sent.status_code == (200 if stream else 503) and sent.content == b""
+                assert closed.is_set()
+                assert store.active_stream_count(rec) == 0
+            release.set()
+            await _wait_settled(store, rec, len(body))
+            restarted = TokenStore(store._settings)
+            restored = restarted.resolve(token)
+            assert restored is not None and restarted.bytes_used(restored) == len(body)
+        finally:
+            release.set()
+            await outgoing.aclose()
+            client.app.state.http = old
 
 
 def test_failed_checkpoint_does_not_restore_spent_allowance(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
