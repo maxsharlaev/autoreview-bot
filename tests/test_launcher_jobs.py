@@ -199,6 +199,15 @@ def test_run_review_job_classifies_quota_from_session_log(staged) -> None:
     assert excinfo.value.code == "CODEX_QUOTA"
 
 
+def test_apply_proxy_job_result_prefers_byte_limit_over_disconnect() -> None:
+    """AR51-046: a proxy byte_limit beats a session log that only saw a disconnect."""
+    from app.launcher.jobs import apply_proxy_job_result
+    from app.services.constants import CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE
+
+    assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "byte_limit") == CODEX_UNAVAILABLE
+    assert apply_proxy_job_result(CODEX_UNAVAILABLE, "upstream_5xx") == CODEX_UPSTREAM_UNAVAILABLE
+
+
 def test_run_review_job_classifies_upstream_from_session_log(staged) -> None:
     """A proxy transport token in the session log stays CODEX_UPSTREAM_UNAVAILABLE."""
     base, job_id, ref = staged

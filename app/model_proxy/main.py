@@ -126,6 +126,25 @@ def issue_token(
     )
 
 
+@app.get("/internal/jobs/{job_id}/outcome")
+def job_outcome(
+    job_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, str]:
+    """Trusted per-attempt result for the launcher. Job bearer only; no body."""
+    from app.model_proxy.auth import resolve_job_bearer
+
+    try:
+        rec = resolve_job_bearer(_store(request), authorization)
+    except HTTPException:
+        metrics.AUTH_FAIL.labels(kind="job").inc()
+        raise
+    if rec.job_id != job_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="unknown job")
+    return {"result": rec.last_result}
+
+
 @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
 async def catch_all(full_path: str, request: Request) -> Response:
     """Public surface for review containers: only POST /v1/responses is allowed."""

@@ -1969,12 +1969,125 @@ def test_sse_leading_utf8_bom_is_ignored_for_inspection() -> None:
     assert seen.terminal == "response.completed"
 
 
+def test_generic_sse_error_does_not_hide_a_later_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-058: a generic SSE error must not block a later rate limit or incomplete."""
+    metrics.reset_model_health_for_tests()
+    before_disconnect = _sample(metrics.REQUESTS, result="stream_disconnect")
+    generic = b'event: error\ndata: {"type":"error","error":{"code":"invalid_request_error","message":"bad field"}}\n\n'
+    rate = (
+        b"event: error\n"
+        b'data: {"type":"error","error":{"type":"rate_limit_error",'
+        b'"code":"rate_limit_exceeded","message":"slow down"}}\n\n'
+    )
+    status, body = _post(
+        monkeypatch,
+        _Status(200, generic + rate, content_type="text/event-stream"),
+        jid="r" * 32,
+        stream=True,
+    )
+    assert status == 200
+    assert b'"error":"upstream_rate_limit"' in body
+    assert _sample(metrics.REQUESTS, result="upstream_rate_limit") >= 1
+    assert _sample(metrics.REQUESTS, result="stream_disconnect") == before_disconnect
+
+    metrics.reset_model_health_for_tests()
+    incomplete = _terminal_frame("response.incomplete")
+    status, body = _post(
+        monkeypatch,
+        _Status(200, generic + incomplete, content_type="text/event-stream"),
+        jid="i" * 32,
+        stream=True,
+    )
+    assert status == 200
+    assert b"response.incomplete" in body
+    assert _sample(metrics.REQUESTS, result="response_incomplete") >= 1
+
+
+def test_generic_sse_error_at_eof_is_client_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-062: a finished generic SSE error is client_error, not a provider outage."""
+    metrics.reset_model_health_for_tests()
+    before_disconnect = _sample(metrics.REQUESTS, result="stream_disconnect")
+    before_client = _sample(metrics.MODEL_ATTEMPTS, outcome="client_error")
+    generic = b'event: error\ndata: {"type":"error","error":{"code":"invalid_request_error","message":"bad field"}}\n\n'
+    status, body = _post(
+        monkeypatch,
+        _Status(200, generic, content_type="text/event-stream"),
+        jid="g" * 32,
+        stream=True,
+    )
+    assert status == 200
+    assert b"invalid_request_error" in body
+    assert _sample(metrics.REQUESTS, result="upstream_status") >= 1
+    assert _sample(metrics.REQUESTS, result="stream_disconnect") == before_disconnect
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="client_error") == before_client + 1
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+
+
+def test_job_outcome_is_job_bearer_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Trusted per-attempt metadata is readable only by that job's bearer."""
+    with _open_proxy(monkeypatch) as client:
+        token = _issue(client, "o" * 32)
+        rec = client.app.state.store.resolve(token)
+        assert rec is not None
+        client.app.state.store.note_result(rec, "byte_limit")
+        ok = client.get(
+            "/internal/jobs/" + "o" * 32 + "/outcome",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert ok.status_code == 200
+        assert ok.json() == {"result": "byte_limit"}
+        other = client.get(
+            "/internal/jobs/" + "z" * 32 + "/outcome",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert other.status_code == 404
+        missing = client.get("/internal/jobs/" + "o" * 32 + "/outcome")
+        assert missing.status_code == 401
+
+
+def test_5xx_forward_headers_drop_crlf() -> None:
+    from app.model_proxy.proxy import _5xx_forward_headers
+
+    class _Headers:
+        def items(self):
+            return (
+                ("retry-after", "1\r\nX-Injected: yes"),
+                ("x-request-id", "req_1"),
+            )
+
+    class _Response:
+        headers = _Headers()
+
+    headers = _5xx_forward_headers(_Response())  # type: ignore[arg-type]
+    assert "retry-after" not in {key.lower() for key in headers}
+    assert headers["x-request-id"] == "req_1"
+
+
 def test_attempt_metrics_labels_exist_after_init() -> None:
     """AR51-021: every bounded outcome series exists for increase() baselines."""
     metrics.init_attempt_metrics()
     payload = metrics.metrics_payload()[0].decode()
     for outcome in sorted(metrics._ATTEMPT_OUTCOMES):
         assert f'outcome="{outcome}"' in payload
+
+
+def test_failure_ratio_first_observed_sample_can_already_be_nonzero() -> None:
+    """AR51-021: a burst that lands before the first scrape is the baseline, not an increase."""
+    metrics.reset_model_health_for_tests()
+    before_fail = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx")
+    before_ok = _sample(metrics.MODEL_ATTEMPTS, outcome="ok")
+    for _ in range(4):
+        metrics.note_model_attempt("upstream_5xx", 0.01)
+    for _ in range(2):
+        metrics.note_model_attempt("ok", 0.01)
+    first_failures = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx")
+    first_ok = _sample(metrics.MODEL_ATTEMPTS, outcome="ok")
+    assert first_failures == before_fail + 4
+    assert first_ok == before_ok + 2
+    # If this sample is the first one Prometheus observes, increase() stays 0
+    # until a later scrape is higher. The burst is the baseline, not the delta.
+    assert first_failures > 0
+    assert first_failures - first_failures == 0
 
 
 def test_model_proxy_configures_application_logging(

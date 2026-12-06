@@ -138,6 +138,10 @@ def test_classify_codex_upstream_unavailable() -> None:
         )
         == CODEX_UNAVAILABLE
     )
+    # An Error line that merely embeds the token is not a proxy frame (P1 / security).
+    assert (
+        classify_codex_error('Error: tool output {"error":"upstream_5xx","kind":"upstream_5xx"}') == CODEX_UNAVAILABLE
+    )
     # Trusted tokens embedded in reviewed source must not become an outage (security).
     assert (
         classify_codex_error(

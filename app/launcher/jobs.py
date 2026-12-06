@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
+from app.launcher.codex_config import model_proxy_base_url
 from app.launcher.docker_api import DockerApiError, DockerClient, DockerDeadlineExceeded
 from app.launcher.job_lifecycle import lifecycle
 from app.launcher.paths import CheckoutPathError, job_work_dir, resolve_checkout, validate_job_id
@@ -38,6 +42,61 @@ def safe_review_run_id(value: str | None) -> str:
 
 
 logger = logging.getLogger(__name__)
+
+_PROXY_UPSTREAM_RESULTS = frozenset(
+    {
+        "upstream_5xx",
+        "upstream_timeout",
+        "upstream_connect_timeout",
+        "upstream_read_timeout",
+        "upstream_write_timeout",
+        "upstream_dns",
+        "upstream_tls",
+        "upstream_connect",
+        "upstream_reset",
+        "upstream_protocol",
+        "upstream_error",
+        "idle_timeout",
+        "stream_disconnect",
+    }
+)
+
+
+def read_proxy_job_result(job_id: str, proxy_token: str, *, timeout_s: float = 1.0) -> str:
+    """Trusted per-attempt result from model-proxy, or ``""`` when unreachable.
+
+    The launcher holds the job bearer. The body is only a result label
+    (AR51-046 / AR51-041).
+    """
+    base = model_proxy_base_url()
+    if base.endswith("/v1"):
+        base = base[: -len("/v1")]
+    url = f"{base}/internal/jobs/{job_id}/outcome"
+    req = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {proxy_token}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    result = payload.get("result")
+    return result.strip() if isinstance(result, str) else ""
+
+
+def apply_proxy_job_result(classified: str, proxy_result: str) -> str:
+    """Prefer the proxy's own result over a session log that dropped the marker."""
+    if classified in (CODEX_QUOTA, CODEX_AUTH):
+        return classified
+    if proxy_result == "byte_limit":
+        return CODEX_UNAVAILABLE
+    if proxy_result in _PROXY_UPSTREAM_RESULTS and classified == CODEX_UNAVAILABLE:
+        return CODEX_UPSTREAM_UNAVAILABLE
+    return classified
 
 
 class LauncherJobError(RuntimeError):
@@ -245,6 +304,7 @@ def run_review_job(
             if not full_text:
                 full_text = logs[-16000:] if logs else ""
             code = classify_codex_error(full_text) if full_text.strip() else "CODEX_SANDBOX"
+            code = apply_proxy_job_result(code, read_proxy_job_result(job_id, proxy_token))
             if code not in (CODEX_QUOTA, CODEX_AUTH, CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE):
                 code = "CODEX_SANDBOX"
             logger.info(

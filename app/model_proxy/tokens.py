@@ -30,6 +30,8 @@ class JobTokenRecord:
     bytes_in: int = 0
     bytes_out: int = 0
     active_streams: int = 0
+    # Last terminal proxy result for this job (launcher metadata, AR51-046).
+    last_result: str = ""
     # Thread-safe signal: set on expiry so async waiters wake immediately
     # even when upstream is silent (ARB32-006).
     invalidated: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
@@ -272,6 +274,17 @@ class TokenStore:
                 return False
             live.bytes_out += want
             return True
+
+    def note_result(self, rec: JobTokenRecord, result: str) -> None:
+        """Remember the latest terminal result for this job (AR51-046 / AR51-041)."""
+        label = (result or "").strip()
+        if not label:
+            return
+        with self._lock:
+            live = self._by_hash.get(rec.token_hash)
+            if live is None:
+                return
+            live.last_result = label
 
     def end_request(self, rec: JobTokenRecord, *, refund_request: bool = False) -> None:
         """Release one concurrent slot; optionally refund request count (upload abort).

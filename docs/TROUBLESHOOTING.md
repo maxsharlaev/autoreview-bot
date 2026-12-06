@@ -194,7 +194,7 @@ Logs contain the exception type and these tokens, not the URL, the token, the pr
 
 Check the running build from the `model_proxy starting … build=` line (`OPEN_PR_REVIEW_BUILD` or `GIT_COMMIT`). The image that is running can be older than the commit that was just merged.
 
-These alerts do not restart anything. Consecutive failures live in process memory and go back to 0 on restart. `increase()` on the attempt counter still works across that restart. Quota stays `CODEX_QUOTA` and is a separate alert.
+These alerts do not restart anything. Consecutive failures live in process memory and go back to 0 on restart. `increase()` on the attempt counter still works across that restart. Quota stays `CODEX_QUOTA` and is a separate alert. `increase()` uses the first scraped sample as its baseline, so a burst that finishes before that scrape does not move the failure-ratio alert. The process creates zero-valued series at startup; scrape once before traffic so that baseline is zero (AR51-021).
 
 <!-- section: restarts-and-data -->
 ## Restarts and data

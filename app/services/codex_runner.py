@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import re
 import shutil
@@ -33,35 +34,6 @@ class CodexRunnerError(RuntimeError):
         self.code = code
 
 
-_TRUSTED_UPSTREAM_JSON = (
-    '"error":"upstream_connect_timeout"',
-    '"error":"upstream_pool_timeout"',
-    '"error":"upstream_read_timeout"',
-    '"error":"upstream_write_timeout"',
-    '"error":"upstream_timeout"',
-    '"error":"upstream_dns"',
-    '"error":"upstream_tls"',
-    '"error":"upstream_connect"',
-    '"error":"upstream_reset"',
-    '"error":"upstream_protocol"',
-    '"error":"upstream_error"',
-    '"error":"upstream_5xx"',
-    '"error":"upstream_rate_limit"',
-    '"kind":"upstream_connect_timeout"',
-    '"kind":"upstream_pool_timeout"',
-    '"kind":"upstream_read_timeout"',
-    '"kind":"upstream_write_timeout"',
-    '"kind":"upstream_timeout"',
-    '"kind":"upstream_dns"',
-    '"kind":"upstream_tls"',
-    '"kind":"upstream_connect"',
-    '"kind":"upstream_reset"',
-    '"kind":"upstream_protocol"',
-    '"kind":"upstream_error"',
-    '"kind":"upstream_5xx"',
-    '"kind":"upstream_rate_limit"',
-)
-
 _EXACT_UPSTREAM_TOKENS = frozenset(
     {
         "upstream_connect_timeout",
@@ -82,20 +54,70 @@ _EXACT_UPSTREAM_TOKENS = frozenset(
 )
 
 
-def _has_trusted_proxy_token(low: str) -> bool:
+_EXACT_PROXY_ERRORS = frozenset(
+    {
+        "upstream_connect_timeout",
+        "upstream_pool_timeout",
+        "upstream_read_timeout",
+        "upstream_write_timeout",
+        "upstream_timeout",
+        "upstream_dns",
+        "upstream_tls",
+        "upstream_connect",
+        "upstream_reset",
+        "upstream_protocol",
+        "upstream_error",
+        "upstream_5xx",
+        "upstream_rate_limit",
+        "upstream_quota",
+        "upstream_auth",
+        "byte_limit",
+        "idle_timeout",
+        "stream_disconnect",
+    }
+)
+
+
+def _json_proxy_error(line: str) -> str:
+    """Exact ``error`` / ``kind`` string from one JSON object, or ``""``.
+
+    Substring matches are rejected: a fixture that merely contains the token
+    must not become a provider outage (P1 / security).
+    """
+    start = line.find("{")
+    end = line.rfind("}")
+    if start < 0 or end <= start:
+        return ""
+    try:
+        payload = json.loads(line[start : end + 1])
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("error", "kind", "code", "type"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip().lower() in _EXACT_PROXY_ERRORS:
+            return value.strip().lower()
+    return ""
+
+
+def _proxy_shaped_line(low: str) -> bool:
+    stripped = low.lstrip()
     return (
-        '"error":"upstream_' in low
-        or '"error":"byte_limit"' in low
-        or '"kind":"upstream_' in low
-        or '"kind":"byte_limit"' in low
+        stripped.startswith("data:")
+        or stripped.startswith("{")
+        or stripped.startswith("event: error")
+        or "provider error" in low
+        or "proxy error" in low
     )
 
 
 def _picked_diagnostic_lines(message: str) -> str:
     """Error / SSE / proxy lines from a session log (AR51-053 / security).
 
-    Only Codex diagnostic lines and trusted proxy tokens — never arbitrary
-    source lines that merely contain ``error`` or a JSON fixture substring.
+    Proxy tokens are accepted only on proxy-shaped lines whose JSON ``error``
+    or ``kind`` is an exact known value. A source line that merely contains
+    the substring is ignored.
     """
     picked: list[str] = []
     for ln in message.splitlines():
@@ -103,9 +125,8 @@ def _picked_diagnostic_lines(message: str) -> str:
             continue
         low = ln.lower()
         stripped = low.lstrip()
-        if stripped.startswith("data:"):
-            if _has_trusted_proxy_token(low):
-                picked.append(ln)
+        if _proxy_shaped_line(low) and _json_proxy_error(low):
+            picked.append(ln)
             continue
         if stripped.startswith("event: error"):
             picked.append(ln)
@@ -115,16 +136,6 @@ def _picked_diagnostic_lines(message: str) -> str:
             picked.append(ln)
             continue
         if " error:" in low:
-            picked.append(ln)
-            continue
-        # Whole-line non-stream JSON body from the proxy.
-        if stripped.startswith("{") and _has_trusted_proxy_token(low):
-            picked.append(ln)
-            continue
-        # Codex / launcher echoes like ``provider error {"error":"upstream_…"}``.
-        if _has_trusted_proxy_token(low) and (
-            "provider error" in low or "proxy error" in low or stripped.startswith("opr-")
-        ):
             picked.append(ln)
             continue
         if "stream disconnect" in low:
@@ -172,7 +183,6 @@ def classify_codex_error(message: str) -> str:
             "exceeded your current quota",
             "quota exceeded",
             "add credits",
-            '"error":"upstream_quota"',
         )
     ):
         return CODEX_QUOTA
@@ -185,43 +195,31 @@ def classify_codex_error(message: str) -> str:
             "invalid or expired api key",
             "you didn't provide an api key",
             "openai_api_key is empty",
-            '"error":"upstream_auth"',
         )
     ):
         return CODEX_AUTH
-    # Trusted proxy JSON tokens — picked lines only (P1 / security).
-    if picked_low and any(needle in picked_low for needle in _TRUSTED_UPSTREAM_JSON):
-        return CODEX_UPSTREAM_UNAVAILABLE
+    # Exact JSON tokens on proxy-shaped lines only (P1 / security).
+    for ln in picked.splitlines():
+        token = _json_proxy_error(ln.lower()) if _proxy_shaped_line(ln.lower()) else ""
+        if token == "byte_limit":
+            return CODEX_UNAVAILABLE
+        if token == "upstream_quota":
+            return CODEX_QUOTA
+        if token == "upstream_auth":
+            return CODEX_AUTH
+        if token in _EXACT_UPSTREAM_TOKENS or token == "upstream_rate_limit":
+            return CODEX_UPSTREAM_UNAVAILABLE
+        bare = ln.strip().lower().removeprefix("error:").strip().strip('"')
+        if bare in _EXACT_UPSTREAM_TOKENS:
+            return CODEX_UPSTREAM_UNAVAILABLE
     if any(needle in phrases for needle in ("504 gateway timeout", "gateway timeout")):
         return CODEX_UPSTREAM_UNAVAILABLE
-    # Exact proxy result tokens on their own line (non-stream JSON / labels).
+    # Exact proxy result tokens on their own line (non-stream label, no JSON).
     scan_lines = picked.splitlines() if picked else [ln for ln in message.splitlines() if ln.strip()][-20:]
     for ln in scan_lines:
         token = ln.strip().lower().removeprefix("error:").strip().strip('"')
         if token in _EXACT_UPSTREAM_TOKENS:
             return CODEX_UPSTREAM_UNAVAILABLE
-    # Trusted local job-budget signal from the proxy trailer only (AR51-046/049).
-    if any(
-        needle in picked_low
-        for needle in (
-            '"error":"byte_limit"',
-            '"code":"byte_limit"',
-            '"type":"byte_limit"',
-            "code=byte_limit",
-        )
-    ):
-        return CODEX_UNAVAILABLE
-    if not picked_low:
-        last = _tail_diagnostic_text(message)
-        if any(
-            needle in last
-            for needle in (
-                '"error":"byte_limit"',
-                '"code":"byte_limit"',
-                '"type":"byte_limit"',
-            )
-        ):
-            return CODEX_UNAVAILABLE
     if any(
         needle in phrases
         for needle in (

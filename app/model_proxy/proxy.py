@@ -100,20 +100,23 @@ _UTF8_BOM = b"\xef\xbb\xbf"
 _BYTE_LIMIT_SSE = b'event: error\ndata: {"error":"byte_limit"}\n\n'
 
 
+# Prebuilt frames only — never interpolate a label into SSE (security).
+_TRUSTED_SSE: dict[str, bytes] = {
+    "upstream_5xx": b'event: error\ndata: {"error":"upstream_5xx"}\n\n',
+    "upstream_quota": b'event: error\ndata: {"error":"upstream_quota"}\n\n',
+    "upstream_rate_limit": b'event: error\ndata: {"error":"upstream_rate_limit"}\n\n',
+    "upstream_auth": b'event: error\ndata: {"error":"upstream_auth"}\n\n',
+}
+_COMMITTABLE_SSE_ERRORS = frozenset(_TRUSTED_SSE)
+
+
 def _trusted_outcome_sse(label: str) -> bytes:
     """Trusted SSE error frame Codex consumes for a classified provider failure.
 
     Replaces the original terminal event so classification is not stuck on a
     trailing marker Codex may never read (AR51-041).
     """
-    if label in {
-        "upstream_5xx",
-        "upstream_quota",
-        "upstream_rate_limit",
-        "upstream_auth",
-    }:
-        return f'event: error\ndata: {{"error":"{label}"}}\n\n'.encode()
-    return b""
+    return _TRUSTED_SSE.get(label, b"")
 
 
 # Test hook: number of bytes examined by ``_next_line_break`` (AR51-018).
@@ -343,6 +346,10 @@ class _SseTerminals:
         self.terminal = ""
         self.error_result = ""
         self.overflow = False
+        # A structured client error that must not block a later terminal and
+        # must not be counted as a broken stream when it is the last event
+        # (AR51-058 / AR51-062).
+        self.client_error = False
 
     def _reset_scan(self) -> None:
         self._line_start = 0
@@ -364,6 +371,17 @@ class _SseTerminals:
 
     def _commit_frame(self, frame: bytes) -> None:
         name, error_result = _frame_terminal(frame)
+        if name == "error":
+            if error_result in _COMMITTABLE_SSE_ERRORS:
+                # A later explicit provider error replaces an earlier one, but
+                # never a completed response (AR51-058).
+                if self.terminal != "response.completed":
+                    self.terminal = name
+                    self.error_result = error_result
+                return
+            if error_result == "upstream_status":
+                self.client_error = True
+            return
         if _SSE_TERMINAL_RANK.get(name, 0) > _SSE_TERMINAL_RANK.get(self.terminal, 0):
             self.terminal = name
             self.error_result = error_result
@@ -706,8 +724,12 @@ def _5xx_forward_headers(response: httpx.Response) -> dict[str, str]:
     out: dict[str, str] = {}
     for key, value in response.headers.items():
         low = key.lower()
-        if low in _SAFE_5XX_HEADERS or low.endswith("-request-id"):
-            out[key] = value
+        if low not in _SAFE_5XX_HEADERS and not low.endswith("-request-id"):
+            continue
+        # Drop CR/LF so a provider header cannot inject a second header (security).
+        if any(ch in value for ch in "\r\n\x00"):
+            continue
+        out[key] = value
     return out
 
 
@@ -776,6 +798,7 @@ async def forward_responses(
             int(elapsed * 1000),
             extra={"job_id": rec.job_id, "kind": result},
         )
+        store.note_result(rec, result)
 
     response: httpx.Response | None = None
     try:
@@ -1066,7 +1089,11 @@ async def forward_responses(
                     if not store.still_valid(rec):
                         result_label = "expired"
                     elif not _apply_terminal():
-                        if result_label == "stream_disconnect":
+                        if seen.client_error and result_label == "stream_disconnect":
+                            # A finished generic SSE error is a client rejection,
+                            # not a broken provider stream (AR51-062).
+                            result_label = "upstream_status"
+                        elif result_label == "stream_disconnect":
                             metrics.UPSTREAM_ERRORS.labels(kind="stream_disconnect").inc()
                     return
                 if not chunk:
@@ -1108,23 +1135,31 @@ async def forward_responses(
                 cancelled = True
             raise
         finally:
-            await _release_stream_ownership()
-            if terminal_forwarded:
-                cancelled = False
-            if cancelled:
-                result_label = "cancelled"
-            elif result_label in ("expired", "byte_limit"):
-                metrics.REQUESTS.labels(result=result_label).inc()
-            else:
-                metrics.note_model_attempt(result_label, time.monotonic() - started)
-            elapsed_ms = int((time.monotonic() - started) * 1000)
-            logger.info(
-                "model_proxy outcome job_id=%s kind=%s duration_ms=%s",
-                rec.job_id,
-                result_label,
-                elapsed_ms,
-            )
-            metrics.ACTIVE_JOBS.set(store.active_job_count())
+            # Refund bytes that were charged but never yielded (security).
+            dropped = hold.clear()
+            if dropped:
+                store.refund_bytes_out(rec, dropped)
+            try:
+                await _release_stream_ownership()
+            finally:
+                # Record even when cleanup is cancelled (AR51-059).
+                if terminal_forwarded:
+                    cancelled = False
+                if cancelled:
+                    result_label = "cancelled"
+                elif result_label in ("expired", "byte_limit"):
+                    metrics.REQUESTS.labels(result=result_label).inc()
+                else:
+                    metrics.note_model_attempt(result_label, time.monotonic() - started)
+                store.note_result(rec, result_label)
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                logger.info(
+                    "model_proxy outcome job_id=%s kind=%s duration_ms=%s",
+                    rec.job_id,
+                    result_label,
+                    elapsed_ms,
+                )
+                metrics.ACTIVE_JOBS.set(store.active_job_count())
 
     if response.status_code >= 500:
         # Codex only classifies the body it can log. Keep the status, replace the body
