@@ -21,6 +21,7 @@ TOKEN_PREFIX = "opr_job_"
 _JOB_ID_RE_MIN = 1
 _JOB_ID_RE_MAX = 128
 # A sibling cancellation must not erase the failure that ended the review.
+_ACTIONABLE_RESULTS = frozenset({"upstream_quota", "upstream_auth", "upstream_rate_limit"})
 _PROVIDER_RESULTS = frozenset(
     {
         "upstream_5xx",
@@ -42,6 +43,24 @@ _PROVIDER_RESULTS = frozenset(
         "stream_disconnect",
     }
 )
+_OUTAGE_RESULTS = _PROVIDER_RESULTS - _ACTIONABLE_RESULTS
+
+
+def _nonneg(value: object) -> int:
+    try:
+        parsed = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+    return max(0, parsed)
+
+
+def _optional_int(value: object) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass
@@ -58,6 +77,11 @@ class JobTokenRecord:
     active_streams: int = 0
     # Last terminal proxy result for this job (launcher metadata, AR51-046).
     last_result: str = ""
+    attempt_seq: int = 0
+    # Attempt that published an unrecovered provider outage. None after recovery.
+    outage_attempt: int | None = None
+    # True when the attempt was opened after an outage was already published.
+    attempt_after: dict[int, bool] = field(default_factory=dict)
     # Thread-safe signal: set on expiry so async waiters wake immediately
     # even when upstream is silent (ARB32-006).
     invalidated: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
@@ -135,6 +159,8 @@ class TokenStore:
                 bytes_in=bytes_in,
                 bytes_out=bytes_out,
                 last_result=str(item.get("last_result") or ""),
+                attempt_seq=_nonneg(item.get("attempt_seq")),
+                outage_attempt=_optional_int(item.get("outage_attempt")),
             )
             self._by_hash[token_hash] = rec
             self._by_job[job_id] = token_hash
@@ -158,6 +184,8 @@ class TokenStore:
                 "req_count": rec.req_count,
                 "bytes_in": rec.bytes_in,
                 "bytes_out": rec.bytes_out,
+                "attempt_seq": rec.attempt_seq,
+                "outage_attempt": rec.outage_attempt,
             }
         dest = Path(path)
         try:
@@ -416,13 +444,23 @@ class TokenStore:
             self._persist_locked()
             return True
 
-    def note_result(self, rec: JobTokenRecord, result: str) -> None:
-        """Remember the latest terminal result for this job (AR51-046 / AR51-041).
+    def open_attempt(self, rec: JobTokenRecord) -> int:
+        """Reserve an attempt id before the upstream result is known (AR51-046)."""
+        with self._lock:
+            live = self._by_hash.get(rec.token_hash)
+            if live is None:
+                return 0
+            live.attempt_seq += 1
+            live.attempt_after[live.attempt_seq] = live.outage_attempt is not None
+            return live.attempt_seq
 
-        ``byte_limit`` sticks against ``ok`` and ``cancelled`` on the same
-        attempt. A provider diagnostic sticks against a later sibling ``ok`` or
-        ``cancelled``: that completion must not erase the failure that ended
-        the review (AR51-046). A later provider result still replaces either.
+    def note_result(self, rec: JobTokenRecord, result: str, *, attempt: int | None = None) -> None:
+        """Remember the outcome of one attempt (AR51-046 / AR51-041).
+
+        ``byte_limit`` sticks against ``ok`` and ``cancelled``. A provider
+        outage is not replaced by a sibling ``ok``, ``cancelled``, quota, auth,
+        or rate-limit. An attempt opened after that outage was published can
+        recover it. A later local cap then becomes the job outcome.
         """
         label = (result or "").strip()
         if not label:
@@ -431,10 +469,31 @@ class TokenStore:
             live = self._by_hash.get(rec.token_hash)
             if live is None:
                 return
+            if attempt is None:
+                live.attempt_seq += 1
+                attempt = live.attempt_seq
+                after = live.outage_attempt is not None
+            else:
+                after = live.attempt_after.get(attempt, False)
             if live.last_result == "byte_limit" and label in {"ok", "cancelled"}:
                 return
-            if label in {"ok", "cancelled"} and live.last_result in _PROVIDER_RESULTS:
+            if label in _OUTAGE_RESULTS:
+                live.outage_attempt = attempt
+                live.last_result = label
+                self._persist_locked()
                 return
+            if label == "byte_limit":
+                live.outage_attempt = None
+                live.last_result = label
+                self._persist_locked()
+                return
+            sibling = live.outage_attempt is not None and not after
+            if sibling and label in {"ok", "cancelled"} | _ACTIONABLE_RESULTS:
+                return
+            if label == "cancelled" and live.outage_attempt is not None:
+                return
+            if live.outage_attempt is not None and after and label in {"ok"} | _ACTIONABLE_RESULTS:
+                live.outage_attempt = None
             live.last_result = label
             self._persist_locked()
 

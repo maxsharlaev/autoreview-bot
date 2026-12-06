@@ -783,6 +783,9 @@ async def forward_responses(
         metrics.REQUESTS.labels(result="body_too_large").inc()
         return Response(status_code=413, content='{"error":"body_too_large"}', media_type="application/json")
 
+    # Opened before the upstream result, so a sibling cannot be mistaken for a retry.
+    attempt_id = store.open_attempt(rec)
+
     target = provider.responses_target()
     headers = {
         "Authorization": f"Bearer {upstream_api_key}",
@@ -817,7 +820,7 @@ async def forward_responses(
             int(elapsed * 1000),
             extra={"job_id": rec.job_id, "kind": result},
         )
-        store.note_result(rec, result)
+        store.note_result(rec, result, attempt=attempt_id)
 
     response: httpx.Response | None = None
     try:
@@ -969,6 +972,16 @@ async def forward_responses(
         hold = _SseHold()
         # Frames already inspected/committed; cleared cancelled only for these.
         terminal_forwarded = False
+        outcome_published = False
+
+        def _publish_terminal() -> None:
+            """Store the terminal label before the client is sent the frame (AR51-079)."""
+            nonlocal outcome_published
+            if outcome_published:
+                return
+            outcome_published = True
+            store.note_result(rec, result_label, attempt=attempt_id)
+
         # A known non-2xx status was already counted when the body did not fit.
         attempt_recorded = False
 
@@ -1115,6 +1128,7 @@ async def forward_responses(
                     emitted, terminal_done = _drain_complete_frames(eof=True)
                     if terminal_done:
                         terminal_forwarded = True
+                        _publish_terminal()
                     if emitted:
                         metrics.BYTES.labels(direction="out").inc(len(emitted))
                         yield emitted
@@ -1145,6 +1159,7 @@ async def forward_responses(
                     emitted, terminal_done = _drain_complete_frames(eof=True)
                     if terminal_done:
                         terminal_forwarded = True
+                        _publish_terminal()
                     if emitted:
                         metrics.BYTES.labels(direction="out").inc(len(emitted))
                         yield emitted
@@ -1175,6 +1190,7 @@ async def forward_responses(
                     emitted, terminal_done = _drain_complete_frames(eof=True)
                     if terminal_done:
                         terminal_forwarded = True
+                        _publish_terminal()
                     if emitted:
                         metrics.BYTES.labels(direction="out").inc(len(emitted))
                         yield emitted
@@ -1204,6 +1220,7 @@ async def forward_responses(
                 # without treating an unsent hold inspection as success (security).
                 if terminal_done:
                     terminal_forwarded = True
+                    _publish_terminal()
                 if emitted:
                     metrics.BYTES.labels(direction="out").inc(len(emitted))
                     yield emitted
@@ -1225,7 +1242,7 @@ async def forward_responses(
                         metrics.note_model_attempt(provider_result, time.monotonic() - started)
                         attempt_recorded = True
                     result_label = "byte_limit"
-                    store.note_result(rec, "byte_limit")
+                    store.note_result(rec, "byte_limit", attempt=attempt_id)
                     await _close_upstream()
                     trailer = _byte_limit_trailer()
                     if trailer:
@@ -1256,7 +1273,7 @@ async def forward_responses(
                     metrics.REQUESTS.labels(result=result_label).inc()
                 else:
                     metrics.note_model_attempt(result_label, time.monotonic() - started)
-                store.note_result(rec, result_label)
+                store.note_result(rec, result_label, attempt=attempt_id)
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 logger.info(
                     "model_proxy outcome job_id=%s kind=%s duration_ms=%s",
@@ -1411,7 +1428,7 @@ async def forward_responses(
                     metrics.note_model_attempt(provider_result, time.monotonic() - started)
                 else:
                     metrics.REQUESTS.labels(result="byte_limit").inc()
-                store.note_result(rec, "byte_limit")
+                store.note_result(rec, "byte_limit", attempt=attempt_id)
                 error_json = b'{"error":"byte_limit"}'
                 if store.refund_and_try_consume_out(rec, discarded, len(error_json)):
                     content: bytes = error_json
@@ -1430,7 +1447,6 @@ async def forward_responses(
         data = b"".join(chunks)
         result, _outcome = classify_upstream_status(response.status_code, data)
         metrics.note_model_attempt(result, time.monotonic() - started)
-        store.note_result(rec, result)
         logger.info(
             "model_proxy outcome job_id=%s kind=%s duration_ms=%s",
             rec.job_id,
@@ -1438,6 +1454,7 @@ async def forward_responses(
             int((time.monotonic() - started) * 1000),
             extra={"job_id": rec.job_id, "kind": result},
         )
+        store.note_result(rec, result, attempt=attempt_id)
         metrics.ACTIVE_JOBS.set(store.active_job_count())
         return Response(
             content=data,

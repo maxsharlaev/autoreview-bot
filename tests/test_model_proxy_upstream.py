@@ -1240,6 +1240,85 @@ def test_sse_server_error_event_counts_as_upstream_5xx(monkeypatch: pytest.Monke
     assert _sample(metrics.LAST_UPSTREAM_FAILURE) > 0
 
 
+def test_terminal_sse_outcome_is_published_before_upstream_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AR51-079: the launcher can read the error while upstream close is still blocked."""
+    frame = (
+        b"event: response.failed\n"
+        b'data: {"type":"response.failed","response":{"id":"resp_fail","status":"failed",'
+        b'"error":{"type":"server_error","code":"server_error","message":"boom"}}}\n\n'
+    )
+    close_started = threading.Event()
+    release = threading.Event()
+
+    class _HoldClose(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield frame
+
+        async def aclose(self) -> None:
+            close_started.set()
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_HoldClose(),
+            )
+
+    received: list[bytes] = []
+    errors: list[BaseException] = []
+    with _open_proxy(monkeypatch) as client:
+        old = _rebind_upstream(
+            client,
+            http=httpx.AsyncClient(transport=_Transport(), http2=False, follow_redirects=False),
+        )
+        jid = "h" * 32
+        token = _issue(client, jid)
+
+        def worker() -> None:
+            try:
+                with client.stream(
+                    "POST",
+                    "/v1/responses",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json",
+                        "Accept": "text/event-stream",
+                    },
+                    content=b'{"model":"x","stream":true}',
+                ) as response:
+                    assert response.status_code == 200
+                    for chunk in response.iter_bytes():
+                        received.append(chunk)
+            except BaseException as exc:  # noqa: BLE001 — reported below
+                errors.append(exc)
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        try:
+            assert close_started.wait(5)
+            outcome = client.get(
+                f"/internal/jobs/{jid}/outcome",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert outcome.status_code == 200
+            assert outcome.json() == {"result": "upstream_5xx"}
+        finally:
+            release.set()
+            thread.join(timeout=5)
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
+            client.app.state.http = old
+    assert not thread.is_alive()
+    assert not errors
+    assert b'"error":"upstream_5xx"' in b"".join(received)
+
+
 def test_sse_response_failed_server_error_counts_as_upstream_5xx(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

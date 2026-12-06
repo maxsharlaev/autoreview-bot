@@ -459,20 +459,35 @@ def test_refund_and_try_consume_out_is_atomic() -> None:
     store.note_result(later, "cancelled")
     store.note_result(later, "upstream_5xx")
     assert later.last_result == "upstream_5xx"
+    # A later attempt that succeeds recovers the outage. The local cap after that
+    # is the failure the launcher should see.
     store.note_result(later, "ok")
-    assert later.last_result == "upstream_5xx"
+    assert later.last_result == "ok"
+    store.note_result(later, "byte_limit")
+    assert later.last_result == "byte_limit"
     issued_ok = store.issue(job_id="o" * 32, timeout_seconds=60)
     completed = store.resolve(issued_ok.token)
     assert completed is not None
     assert store.begin_request(completed, body_len=0) is None
     store.note_result(completed, "ok")
-    store.note_result(completed, "upstream_5xx")
-    assert completed.last_result == "upstream_5xx"
-    store.note_result(completed, "ok")
+    sibling_a = store.open_attempt(completed)
+    sibling_b = store.open_attempt(completed)
+    store.note_result(completed, "upstream_5xx", attempt=sibling_a)
+    store.note_result(completed, "upstream_rate_limit", attempt=sibling_b)
     assert completed.last_result == "upstream_5xx"
     store.end_request(rec)
     store.end_request(later)
     store.end_request(completed)
+    issued_pair = store.issue(job_id="q" * 32, timeout_seconds=60)
+    pair = store.resolve(issued_pair.token)
+    assert pair is not None
+    assert store.begin_request(pair, body_len=0) is None
+    earlier = store.open_attempt(pair)
+    later_sibling = store.open_attempt(pair)
+    store.note_result(pair, "upstream_quota", attempt=earlier)
+    store.note_result(pair, "upstream_5xx", attempt=later_sibling)
+    assert pair.last_result == "upstream_5xx"
+    store.end_request(pair)
 
 
 def test_job_outcome_survives_a_new_process(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
