@@ -375,6 +375,7 @@ _DOCUMENTED_MODEL_PROXY_SETTINGS = (
     "PROXY_MAX_CONCURRENT_PER_JOB",
     "PROXY_STREAM_IDLE_TIMEOUT_SECONDS",
     "PROXY_UPSTREAM_TIMEOUT_SECONDS",
+    "PROXY_JOB_STATE_PATH",
 )
 
 _WORKER_PROXY_SETTINGS = (
@@ -431,6 +432,14 @@ def test_overlay_lists_model_proxy_service() -> None:
         assert not other, f"{svc_name} must not use env_file (secrets stay on model-proxy)"
     volumes = proxy.get("volumes") or []
     assert not any("docker.sock" in str(v) for v in volumes), "model-proxy must not mount Docker socket"
+    assert any("model_proxy_jobs" in str(v) for v in volumes), "model-proxy must persist job outcomes"
+    launcher_volumes = _service(overlay, "launcher").get("volumes") or []
+    assert any("model_proxy_jobs" in str(v) and ":ro" in str(v) for v in launcher_volumes), launcher_volumes
+    worker_volumes = _service(overlay, "worker").get("volumes") or []
+    assert not any("model_proxy_jobs" in str(v) for v in worker_volumes)
+    dockerfile = (ROOT / "Dockerfile.model-proxy").read_text(encoding="utf-8")
+    assert "mkdir -p /var/lib/model-proxy" in dockerfile
+    assert "chown -R modelproxy:modelproxy /app /var/lib/model-proxy" in dockerfile
     nets = _network_names(proxy)
     assert "internal" in nets
     assert "review_egress" in nets

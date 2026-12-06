@@ -1,0 +1,12 @@
+# Optional scrape job for deployments that run model-proxy (codex.runner_backend=container).
+# Merge alongside prometheus-scrape.yml. Do not load this file for --in-process.
+# Pair with observability/alerts-model-proxy.yml so OpenPrReviewModelProxyDown pages
+# whenever the target is absent or down, without depending on application gauges.
+
+scrape_configs:
+  - job_name: open-pr-review-model-proxy
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["model-proxy:8081"]
+        labels:
+          service: model-proxy

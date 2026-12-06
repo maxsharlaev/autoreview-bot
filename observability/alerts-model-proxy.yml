@@ -1,0 +1,18 @@
+# Load only for deployments that run model-proxy (with prometheus-scrape-model-proxy.yml).
+# Do not load for --in-process: the shared static target would otherwise page forever.
+groups:
+  - name: open-pr-review-model-proxy
+    rules:
+      - alert: OpenPrReviewModelProxyDown
+        # Monitoring config is the expectation signal (AR51-040): this rule file is
+        # only loaded when model-proxy is part of the deployment. No application
+        # gauge lookback, so a cold start and a multi-day outage both page.
+        # Normalize absent and up==0 onto one unlabeled identity so a transition
+        # between missing scrape data and up=0 cannot reset for: 2m (AR51-050).
+        expr: (max(up{job="open-pr-review-model-proxy"}) or on() vector(0)) == 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: model-proxy is not being scraped
+          description: Prometheus has no model-proxy target or every known target is down. Load this rule only for container deployments that run model-proxy; in_process must omit alerts-model-proxy.yml. This is process liveness, not model health. An HTTP 401 from the provider only shows that the network path works. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.

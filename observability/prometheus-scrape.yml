@@ -24,10 +24,6 @@ scrape_configs:
       - target_label: service
         replacement: worker
 
-  - job_name: open-pr-review-model-proxy
-    metrics_path: /metrics
-    static_configs:
-      - targets: ["model-proxy:8081"]
-        labels:
-          service: model-proxy
+  # model-proxy scrape: merge prometheus-scrape-model-proxy.yml for container
+  # deployments only (pair with alerts-model-proxy.yml).
 

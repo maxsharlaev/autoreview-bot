@@ -18,7 +18,7 @@ No observability URLs in `.env`. The platform scraper connects inbound.
 
 Point scrape jobs at the API and worker. Do not publish `/metrics` to the internet.
 
-Merge [observability/prometheus-scrape.yml](../observability/prometheus-scrape.yml) into your Prometheus (or Alloy) config. Hostnames:
+Merge [observability/prometheus-scrape.yml](../observability/prometheus-scrape.yml) into your Prometheus (or Alloy) config. For `codex.runner_backend=container`, also merge [prometheus-scrape-model-proxy.yml](../observability/prometheus-scrape-model-proxy.yml) and load [alerts-model-proxy.yml](../observability/alerts-model-proxy.yml). For `in_process`, omit those two files. Hostnames:
 
 - Same Docker network: `api:8000`, `worker:9100`
 - Published host ports: `localhost:8000` for the API only. The worker's `:9100` is exposed only on the Docker network, so Prometheus must join that network (or run in it). The bundled worker job uses `dns_sd_configs` on the `worker` service name, which returns one address per replica, so scaled workers are all scraped (Swarm: `tasks.worker`). A static `worker:9100` target would scrape only one replica.
@@ -42,7 +42,7 @@ For local checks only, [docker-compose.observability.yml](../docker-compose.obse
 <!-- section: dev-prometheus -->
 ### Prometheus
 
-[observability/dev/prometheus.yml](../observability/dev/prometheus.yml) pulls in the same scrape jobs (`prometheus-scrape.yml`) and alert rules (`alerts.yml`) as above. The UI is on `http://127.0.0.1:9090` only: targets at `/targets`, alerts at `/alerts`. Reload rules after editing `alerts.yml` by restarting the container. CI runs `promtool check config` on this assembled config (same image and mounts as the overlay) and `promtool check rules` on `alerts.yml`.
+[observability/dev/prometheus.yml](../observability/dev/prometheus.yml) loads `prometheus-scrape.yml` and `alerts.yml` for `./scripts/stack.sh --observability --in-process`. With the container backend, stack helpers also apply [docker-compose.observability-model-proxy.yml](../docker-compose.observability-model-proxy.yml), which switches to [prometheus-model-proxy.yml](../observability/dev/prometheus-model-proxy.yml) (`prometheus-scrape-model-proxy.yml` plus `alerts-model-proxy.yml`). The UI is on `http://127.0.0.1:9090` only: targets at `/targets`, alerts at `/alerts`. Reload rules after editing alert files by restarting the container. CI runs `promtool check config` on both assembled configs and `promtool check rules` on both alert files.
 
 <!-- section: dev-grafana -->
 ### Grafana
@@ -109,5 +109,28 @@ Ship container stdout with **your** agent. Compose sets `OPEN_PR_REVIEW_SERVICE=
 `open_pr_review_arq_queue_jobs`, `open_pr_review_review_in_flight`, `open_pr_review_review_stale_in_flight`, and `open_pr_review_review_recent_failures` are global (shared Redis / Postgres). The API and every worker export the same values, so the bundled dashboard and alerts wrap them in `max(...)` (or `max by (error_code)`) to show one number and fire one alert.
 
 `CODEX_QUOTA` while you retry PRs is empty OpenAI credits: API still returns 202, the worker fails fast. That is not a hang.
+
+<!-- section: model-proxy -->
+## Model proxy
+
+model-proxy exports these on its own `/metrics` (scrape job `open-pr-review-model-proxy`). Labels are bounded (`result`, `outcome`, `kind`). They never include a job id, repository, URL, or error text.
+
+| Metric | Meaning |
+| --- | --- |
+| `model_proxy_requests_total{result}` | Every terminal proxy result, including allowlist and token rejects |
+| `model_proxy_model_attempts_total{outcome}` | One sample per real upstream attempt: `ok`, `timeout`, `pool_timeout`, `transport`, `upstream_5xx`, `stream_failed`, `rate_limit`, `quota`, `upstream_auth`, `client_error`, `incomplete`, `response_failed` |
+| `model_proxy_upstream_errors_total{kind}` | Timeout and transport subtype (`connect_timeout`, `pool_timeout`, `read_timeout`, `write_timeout`, `dns`, `tls`, `connect`, `connection_reset`, `stream_disconnect`, …) |
+| `model_proxy_request_duration_seconds` | Duration of that same terminal attempt |
+| `model_proxy_consecutive_upstream_failures` | In-process streak of timeout / transport / 5xx / broken stream. Resets to 0 on process restart and when a completed attempt is not one of those failures. Local `pool_timeout` does not advance it |
+| `model_proxy_last_upstream_success_timestamp_seconds` | Unix time of the last Responses `status: completed` success. Stays 0 until one is observed |
+| `model_proxy_last_upstream_failure_timestamp_seconds` | Unix time of the last connectivity-failure attempt. Stays 0 until one is observed; gates the consecutive-failure alert so idle traffic after evidence ages out does not page |
+
+`ok` is only a usable Responses body (or SSE terminal) with `status: completed`, a response `id`, and an `output` list (empty output is allowed). An SSE stream that opens with HTTP 2xx is not `ok` until that terminal is committed. Queued / malformed / empty 2xx bodies are `client_error`, not a successful model call. A redirect is not followed and is `client_error`. A provider `401` is `upstream_auth`: the path works, and it is not a successful model call. Quota, rate limit, other completed 4xx responses (`client_error`), provider auth, and terminal SSE events `response.incomplete` / ordinary `response.failed` are counted in the attempt total. They reset the consecutive-failure streak and do not move the last-success gauge. A structured SSE `error` or nested `response.failed` error with `server_error` counts as `upstream_5xx`. Local connection-pool saturation is `pool_timeout` and stays out of the provider-outage streak and failure-ratio numerator. The failure-ratio alert keeps non-connectivity outcomes in the denominator only. A terminal SSE event ends the attempt only after the whole event, including its blank line, has been forwarded. The same text inside another event does not end it, and a later idle or reset does not replace a finished event. `stream_failed` is only an SSE stream that ended before any complete terminal event. No attempts at all leaves the last-success gauge at 0, which means unknown, not healthy and not an outage.
+
+The startup log line `model_proxy starting … build=` reads `OPEN_PR_REVIEW_BUILD`, then `GIT_COMMIT`, otherwise `unknown`. A merged commit is not evidence of what the running container is.
+
+Correlate a failed run by `review_run_id` in the worker log (`container review start review_run_id=… job_id=…`) and the same `job_id` in `model_proxy outcome`. The proxy does not receive the review run id.
+
+Alerts: `OpenPrReviewModelProxyDown` (in [alerts-model-proxy.yml](../observability/alerts-model-proxy.yml), loaded only with [prometheus-scrape-model-proxy.yml](../observability/prometheus-scrape-model-proxy.yml) for container deployments), `OpenPrReviewModelProxyConsecutiveFailures` (one replica has streak ≥ 3 with fresh failure evidence on that same replica, no pending delay), `OpenPrReviewModelProxyFailureRatio` (more than half of at least 5 provider attempts over 10m, for 2m; `pool_timeout` excluded). `in_process` must omit the model-proxy scrape and down-alert files. Idle traffic does not fire the ratio or keep a stale consecutive page after evidence ages out. Nothing here restarts the proxy.
 
 On-call steps: [TROUBLESHOOTING.md](TROUBLESHOOTING.md).

@@ -2,20 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
 
-import httpx
 from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.logging_setup import configure_logging
 from app.model_proxy import metrics
 from app.model_proxy.auth import require_issuer_auth, resolve_job_bearer
 from app.model_proxy.providers import build_provider
-from app.model_proxy.proxy import allowlist_check, forward_responses, read_bounded_body
+from app.model_proxy.proxy import (
+    BufferedProviderResponse,
+    _track_settlement,
+    allowlist_check,
+    forward_responses,
+    read_bounded_body,
+)
 from app.model_proxy.settings import ProxySettings, validate_settings
-from app.model_proxy.tokens import TokenStore
+from app.model_proxy.tokens import TokenPersistError, TokenStore
+from app.model_proxy.upstream_client import close_upstream_clients, lease_app_client, open_upstream_client
 
 logger = logging.getLogger(__name__)
 
@@ -34,24 +43,33 @@ class IssueTokenResponse(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Uvicorn only configures its own loggers; application INFO (banner + outcomes)
+    # must be wired before the first startup line or Compose logs stay silent.
+    configure_logging(os.environ.get("LOG_LEVEL", "INFO"), os.environ.get("LOG_FORMAT"))
+    if not os.environ.get("OPEN_PR_REVIEW_SERVICE"):
+        os.environ["OPEN_PR_REVIEW_SERVICE"] = "model-proxy"
+    metrics.init_attempt_metrics()
     settings = validate_settings()
     store = TokenStore(settings)
     provider = build_provider(settings)
-    client = httpx.AsyncClient(http2=False, follow_redirects=False)
+    client = open_upstream_client()
     app.state.settings = settings
     app.state.store = store
     app.state.provider = provider
     app.state.http = client
+    app.state.http_lock = asyncio.Lock()
+    build = os.environ.get("OPEN_PR_REVIEW_BUILD") or os.environ.get("GIT_COMMIT") or "unknown"
     logger.info(
-        "model_proxy starting provider=%s upstream_host=%s max_review=%s",
+        "model_proxy starting provider=%s upstream_host=%s max_review=%s build=%s",
         settings.provider,
         settings.upstream_host,
         settings.max_review_timeout_seconds,
+        build,
     )
     try:
         yield
     finally:
-        await client.aclose()
+        await close_upstream_clients()
 
 
 app = FastAPI(title="autoreview-bot model-proxy", version="0.1.0", lifespan=lifespan)
@@ -82,7 +100,7 @@ def issue_token(
     body: IssueTokenRequest,
     request: Request,
     authorization: str | None = Header(default=None),
-) -> IssueTokenResponse:
+) -> IssueTokenResponse | Response:
     settings = _settings(request)
     try:
         require_issuer_auth(settings, authorization)
@@ -104,6 +122,13 @@ def issue_token(
     except ValueError as exc:
         metrics.TOKEN_ISSUE.labels(result="invalid").inc()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except TokenPersistError:
+        metrics.TOKEN_ISSUE.labels(result="persist_failed").inc()
+        return Response(
+            status_code=503,
+            content='{"error":"persist_failed"}',
+            media_type="application/json",
+        )
     metrics.TOKEN_ISSUE.labels(result="ok").inc()
     metrics.ACTIVE_JOBS.set(_store(request).active_job_count())
     return IssueTokenResponse(
@@ -112,6 +137,29 @@ def issue_token(
         expires_in=issued.expires_in,
         owner_id=issued.owner_id,
     )
+
+
+@app.get("/internal/jobs/{job_id}/outcome")
+def job_outcome(
+    job_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    include_attempts: bool = False,
+) -> dict[str, str | dict[str, str]]:
+    """Trusted per-attempt result for the launcher. Job bearer only; no body."""
+    from app.model_proxy.auth import resolve_job_bearer
+
+    try:
+        rec = resolve_job_bearer(_store(request), authorization)
+    except HTTPException:
+        metrics.AUTH_FAIL.labels(kind="job").inc()
+        raise
+    if rec.job_id != job_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="unknown job")
+    result, attempts, request_ids = _store(request).job_results(rec)
+    if include_attempts:
+        return {"result": result, "attempts": attempts, "request_ids": request_ids}
+    return {"result": result}
 
 
 @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
@@ -126,17 +174,23 @@ async def catch_all(full_path: str, request: Request) -> Response:
     settings = _settings(request)
     store = _store(request)
     try:
-        rec = resolve_job_bearer(store, request.headers.get("authorization"))
+        rec = await asyncio.to_thread(resolve_job_bearer, store, request.headers.get("authorization"))
     except HTTPException:
         metrics.AUTH_FAIL.labels(kind="job").inc()
         metrics.REQUESTS.labels(result="auth_fail").inc()
         raise
+
+    attempt_id = store.open_attempt(rec)
+
+    async def _local_result(result: str) -> None:
+        await asyncio.to_thread(store.note_result, rec, result, attempt=attempt_id)
 
     cl_raw = request.headers.get("content-length")
     if cl_raw is not None and cl_raw.strip() != "":
         try:
             if int(cl_raw) > settings.max_body_bytes:
                 metrics.REQUESTS.labels(result="body_too_large").inc()
+                await _local_result("body_too_large")
                 return Response(
                     status_code=413,
                     content='{"error":"body_too_large"}',
@@ -145,10 +199,74 @@ async def catch_all(full_path: str, request: Request) -> Response:
         except ValueError:
             pass
 
-    limit_err = store.begin_request(rec, body_len=0)
+    # Await a gate so cancelling this request does not cancel the admission
+    # thread. A second cancellation must still release a slot this request
+    # never claimed (AR51-083).
+    loop = asyncio.get_running_loop()
+    gate: asyncio.Future[str | None] = loop.create_future()
+    keep_slot: asyncio.Future[bool] = loop.create_future()
+
+    async def _admit() -> str | None:
+        return await asyncio.to_thread(store.begin_request, rec, body_len=0)
+
+    admission = asyncio.create_task(_admit())
+
+    def _finish_admission(task: asyncio.Task[str | None]) -> None:
+        if gate.done():
+            return
+        if task.cancelled():
+            gate.set_exception(asyncio.CancelledError())
+            return
+        exc = task.exception()
+        if exc is not None:
+            gate.set_exception(exc)
+            return
+        gate.set_result(task.result())
+
+    admission.add_done_callback(_finish_admission)
+
+    async def _reap_unclaimed() -> None:
+        try:
+            err = await admission
+        except asyncio.CancelledError:
+            return
+        try:
+            claimed = await keep_slot
+        except asyncio.CancelledError:
+            claimed = False
+        if err is None and not claimed:
+            await asyncio.to_thread(store.end_request, rec, refund_request=True)
+
+    reap = asyncio.create_task(_reap_unclaimed())
+    _track_settlement(reap)
+    try:
+        limit_err = await gate
+    except asyncio.CancelledError:
+        if not keep_slot.done():
+            keep_slot.set_result(False)
+        current = asyncio.current_task()
+        if current is not None:
+            while current.uncancel():
+                pass
+        try:
+            await asyncio.shield(reap)
+        except asyncio.CancelledError:
+            # The reap task is already running and still releases the slot.
+            pass
+        if current is not None:
+            current.cancel()
+        raise
+    if not keep_slot.done():
+        keep_slot.set_result(limit_err is None)
     if limit_err:
         metrics.REQUESTS.labels(result=limit_err).inc()
-        code = 429 if limit_err in {"request_limit", "byte_limit", "concurrency_limit"} else 401
+        await _local_result(limit_err)
+        if limit_err == "persist_failed":
+            code = 503
+        elif limit_err in {"request_limit", "byte_limit", "concurrency_limit"}:
+            code = 429
+        else:
+            code = 401
         return Response(
             status_code=code,
             content=f'{{"error":"{limit_err}"}}',
@@ -156,10 +274,12 @@ async def catch_all(full_path: str, request: Request) -> Response:
         )
 
     # ARB32-008: single ownership via finally. Slot stays held until either
-    # (a) we transfer to StreamingResponse (stream_body.finally releases), or
+    # (a) we transfer to the streaming response, which releases even if its body
+    # generator never starts, or
     # (b) this finally runs after a non-stream return / error / cancellation.
     slot_held = True
     refund_request = True
+    buffered: BufferedProviderResponse | None = None
     try:
         body, err = await read_bounded_body(
             request,
@@ -170,13 +290,20 @@ async def catch_all(full_path: str, request: Request) -> Response:
             store=store,
         )
         if err is not None:
+            await _local_result(err.result)
             return err
         assert body is not None
 
-        byte_err = store.record_bytes_in(rec, len(body))
+        byte_err = await asyncio.to_thread(store.record_bytes_in, rec, len(body))
         if byte_err:
             metrics.REQUESTS.labels(result=byte_err).inc()
-            code = 429 if byte_err == "byte_limit" else 401
+            await _local_result(byte_err)
+            if byte_err == "persist_failed":
+                code = 503
+            elif byte_err == "byte_limit":
+                code = 429
+            else:
+                code = 401
             return Response(
                 status_code=code,
                 content=f'{{"error":"{byte_err}"}}',
@@ -200,22 +327,41 @@ async def catch_all(full_path: str, request: Request) -> Response:
         )
         # Committed to upstream: do not refund request count on release.
         refund_request = False
-        resp = await forward_responses(
-            request=request,
-            body=body,
-            settings=settings,
-            provider=request.app.state.provider,
-            store=store,
-            rec=rec,
-            upstream_api_key=upstream_key,
-            client=request.app.state.http,
-        )
-        # Transfer ownership only after a successful return. StreamingResponse
-        # releases in stream_body.finally; non-stream leaves ownership here.
-        if isinstance(resp, StreamingResponse):
-            slot_held = False
-        return resp
+        lease = await lease_app_client(request.app)
+        try:
+            resp = await forward_responses(
+                request=request,
+                body=body,
+                settings=settings,
+                provider=request.app.state.provider,
+                store=store,
+                rec=rec,
+                upstream_api_key=upstream_key,
+                client=lease.client,
+                lease=lease,
+                attempt_id=attempt_id,
+            )
+            # Transfer ownership only after a successful return. The streaming
+            # response releases the slot; non-stream leaves ownership here.
+            if isinstance(resp, StreamingResponse):
+                slot_held = False
+            elif isinstance(resp, BufferedProviderResponse):
+                buffered = resp
+            return resp
+        finally:
+            if not lease.owned_by_stream:
+                try:
+                    await lease.release()
+                except BaseException:
+                    if buffered is not None:
+                        _track_settlement(asyncio.create_task(buffered.discard()))
+                    raise
     finally:
         if slot_held:
-            store.end_request(rec, refund_request=refund_request)
+            try:
+                await asyncio.to_thread(store.end_request, rec, refund_request=refund_request)
+            except BaseException:
+                if buffered is not None:
+                    _track_settlement(asyncio.create_task(buffered.discard()))
+                raise
             metrics.ACTIVE_JOBS.set(store.active_job_count())

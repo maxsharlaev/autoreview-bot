@@ -1,6 +1,7 @@
 """Opt-in real-model E2E: container backend + model-proxy happy path (M4 PR2).
 
-The happy-path test is skipped unless ``OPR_REAL_MODEL_E2E=1`` (and Docker is
+The synthetic error test uses a local upstream and runs with
+`OPR_SYNTHETIC_MODEL_E2E=1`. The happy-path test is skipped unless ``OPR_REAL_MODEL_E2E=1`` (and Docker is
 available). Forced skip when a CI indicator is set, even with the flag. Only one
 run per host (OS exclusive lock). Upstream key is read **only** from
 ``model-proxy.env`` (ambient ``OPENAI_API_KEY`` is ignored). The key value is
@@ -340,11 +341,47 @@ def upstream_key() -> str:
     return key
 
 
+_SYNTHETIC_UPSTREAM = """
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        payload = self.rfile.read(int(self.headers["Content-Length"]))
+        if b"Synthetic retryable upstream" in payload:
+            code = b"server_error"
+        elif b"Synthetic throttling" in payload:
+            code = b"rate_limit_exceeded"
+        else:
+            code = b"insufficient_quota"
+        event = (
+            b'event: response.failed\\n'
+            b'data: {"type":"response.failed","response":{"id":"resp_fixture",'
+            b'"status":"failed","error":{"code":"' + code + b'","message":"Synthetic provider failure"}}}\\n\\n'
+        )
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(event)))
+        self.end_headers()
+        self.wfile.write(event)
+
+HTTPServer(("0.0.0.0", 8082), Handler).serve_forever()
+"""
+
+
 @pytest.fixture(scope="module")
-def real_model_stack(upstream_key: str):
-    reason = real_model_e2e_skip_reason()
-    if reason:
-        pytest.skip(reason)
+def real_model_stack(request: pytest.FixtureRequest):
+    synthetic = getattr(request, "param", None) == "synthetic"
+    if synthetic:
+        if not _env_truthy(os.environ.get("OPR_SYNTHETIC_MODEL_E2E")):
+            pytest.skip("Set OPR_SYNTHETIC_MODEL_E2E=1 to run with Docker and a local provider")
+        if docker is None:
+            pytest.fail("Docker is required for the synthetic provider test")
+        upstream_key = "synthetic-key-never-sent-externally"
+    else:
+        reason = real_model_e2e_skip_reason()
+        if reason:
+            pytest.skip(reason)
+        upstream_key = request.getfixturevalue("upstream_key")
 
     # ARB37-010: one run per host; reap all opr.e2e leftovers only after lock.
     host_lock = prepare_real_model_e2e_host()
@@ -353,6 +390,8 @@ def real_model_stack(upstream_key: str):
     volume = f"opr_e2e_real_co_{suffix}"
     net_review = f"opr_e2e_real_review_{suffix}"
     net_proxy = f"opr_e2e_real_proxy_{suffix}"
+    net_management = f"opr_e2e_real_management_{suffix}"
+    upstream_name = f"opr-upstream-e2e-{suffix}"
     proxy_name = f"opr-proxy-e2e-{suffix}"
     launcher_name = f"opr-launcher-e2e-{suffix}"
     review_image = f"opr-review:e2e-real-{suffix}"
@@ -371,7 +410,16 @@ def real_model_stack(upstream_key: str):
         assert created.returncode == 0, created.stderr[-300:]
         tracker.networks.append(net_review)
 
-        created = _run([docker, "network", "create", net_proxy])
+        # Docker doesn't publish host ports from an internal-only network.
+        # Attach the launcher/proxy separately for host test requests.
+        created = _run([docker, "network", "create", net_management])
+        assert created.returncode == 0, created.stderr[-300:]
+        tracker.networks.append(net_management)
+
+        proxy_network = [docker, "network", "create"]
+        if synthetic:
+            proxy_network.append("--internal")
+        created = _run([*proxy_network, net_proxy])
         assert created.returncode == 0, created.stderr[-300:]
         tracker.networks.append(net_proxy)
 
@@ -399,6 +447,28 @@ def real_model_stack(upstream_key: str):
         assert built_proxy.returncode == 0, built_proxy.stderr[-800:]
         tracker.images.append(proxy_image)
 
+        if synthetic:
+            tracker.containers.append(upstream_name)
+            stub = _run(
+                [
+                    docker,
+                    "run",
+                    "-d",
+                    "--name",
+                    upstream_name,
+                    "--network",
+                    net_proxy,
+                    "--label",
+                    f"{E2E_LABEL}={E2E_LABEL_VALUE}",
+                    "python:3.12-slim",
+                    "python",
+                    "-u",
+                    "-c",
+                    _SYNTHETIC_UPSTREAM,
+                ]
+            )
+            assert stub.returncode == 0, stub.stderr[-500:]
+
         # ARB37-002: -e OPENAI_API_KEY without =value; key only in subprocess env.
         proxy_cli_env = docker_env_passing_openai_key(os.environ, upstream_key)
         proxy_argv = [
@@ -408,7 +478,7 @@ def real_model_stack(upstream_key: str):
             "--name",
             proxy_name,
             "--network",
-            net_review,
+            net_management,
             "-e",
             f"PROXY_ISSUER_TOKEN={issuer}",
             "-e",
@@ -416,7 +486,9 @@ def real_model_stack(upstream_key: str):
             "-e",
             "PROXY_PROVIDER=openai",
             "-e",
-            "PROXY_UPSTREAM_HOST=api.openai.com",
+            f"PROXY_UPSTREAM_HOST={upstream_name + ':8082' if synthetic else 'api.openai.com'}",
+            "-e",
+            f"PROXY_UPSTREAM_SCHEME={'http' if synthetic else 'https'}",
             "-p",
             "127.0.0.1::8081",
             "--label",
@@ -442,7 +514,7 @@ def real_model_stack(upstream_key: str):
                 "--name",
                 launcher_name,
                 "--network",
-                net_review,
+                net_management,
                 "-e",
                 f"LAUNCHER_TOKEN={launcher_token}",
                 "-e",
@@ -469,6 +541,10 @@ def real_model_stack(upstream_key: str):
             ]
         )
         assert launcher_run.returncode == 0, launcher_run.stderr[-500:]
+
+        for container in (proxy_name, launcher_name):
+            connect = _run([docker, "network", "connect", net_review, container])
+            assert connect.returncode == 0, connect.stderr[-300:]
 
         proxy_port = _published_port(proxy_name, 8081)
         launcher_port = _published_port(launcher_name, 8080)
@@ -506,6 +582,7 @@ def real_model_stack(upstream_key: str):
             "proxy_url": proxy_url,
             "review_image": review_image,
             "upstream_key": upstream_key,
+            "upstream_name": upstream_name,
             "tracker": tracker,
         }
     finally:
@@ -515,7 +592,7 @@ def real_model_stack(upstream_key: str):
             host_lock.release()
 
 
-def _stage_fixture(volume: str, job_id: str) -> None:
+def _stage_fixture(volume: str, job_id: str, *, retryable: bool = False) -> None:
     prompt = (
         f"Return ONLY JSON matching the schema. reviewed_head_sha must be {HEAD_SHA}. "
         "previous_reviewed_head_sha must be null. findings must be []. previous_findings must be []. "
@@ -523,6 +600,8 @@ def _stage_fixture(volume: str, job_id: str) -> None:
         "coverage: files_total 1, files_reviewed 1, truncated false, skipped_paths []. "
         "summary: e2e real-model ok. Briefly note /checkout/math_util.py."
     )
+    if retryable:
+        prompt = "Synthetic retryable upstream. " + prompt
     job = {
         "model": DEFAULT_MODEL,
         "timeout_seconds": E2E_JOB_TIMEOUT_SECONDS,
@@ -533,6 +612,8 @@ def _stage_fixture(volume: str, job_id: str) -> None:
     }
     with tempfile.TemporaryDirectory() as td:
         stage = Path(td)
+        init = _run(["git", "init", "--quiet", str(stage)])
+        assert init.returncode == 0, init.stderr[-500:]
         (stage / "math_util.py").write_text(
             "def add(a, b):\n    return a - b  # intentional off-by-sign for e2e\n",
             encoding="utf-8",
@@ -556,7 +637,7 @@ def _stage_fixture(volume: str, job_id: str) -> None:
                 (
                     f"mkdir -p /var/opr/checkouts/{job_id}/repo "
                     f"/var/opr/checkouts/{job_id}/.opr-work && "
-                    f"cp /stage/math_util.py /var/opr/checkouts/{job_id}/repo/ && "
+                    f"cp -r /stage/.git /stage/math_util.py /var/opr/checkouts/{job_id}/repo/ && "
                     f"cp /stage/prompt.txt /stage/schema.json /stage/job.json "
                     f"/var/opr/checkouts/{job_id}/"
                 ),
@@ -673,3 +754,49 @@ async def test_real_model_review_via_proxy_happy_path(real_model_stack) -> None:
     metrics = httpx.get(f"{stack['proxy_url']}/metrics", timeout=10.0)
     assert metrics.status_code == 200
     _assert_secret_absent(metrics.text, upstream_key, where="model-proxy /metrics")
+
+
+@pytest.mark.parametrize("real_model_stack", ["synthetic"], indirect=True)
+@pytest.mark.parametrize(("retryable", "expected_code"), [(False, "CODEX_QUOTA"), (True, "CODEX_UPSTREAM_UNAVAILABLE")])
+def test_pinned_codex_reports_sse_errors_via_launcher(real_model_stack, retryable: bool, expected_code: str) -> None:
+    stack = real_model_stack
+    job_id = uuid.uuid4().hex
+    stack["tracker"].review_job_ids.append(job_id)
+    _stage_fixture(stack["volume"], job_id, retryable=retryable)
+    request_log = '"POST /v1/responses HTTP/1.1" 200'
+    issued = httpx.post(
+        f"{stack['proxy_url']}/internal/jobs/{job_id}/token",
+        headers={"Authorization": f"Bearer {stack['issuer']}"},
+        json={"timeout_seconds": E2E_JOB_TIMEOUT_SECONDS},
+        timeout=30,
+    )
+    assert issued.status_code == 200
+    token = issued.json()["token"]
+    # Keep competing outcomes on the same bearer. The launcher must use
+    # Codex's terminal event even if the proxy aggregate favors a rejection.
+    seed = "Synthetic throttling" if retryable else "Synthetic retryable upstream"
+    seeded = httpx.post(
+        f"{stack['proxy_url']}/v1/responses",
+        headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"},
+        json={"model": DEFAULT_MODEL, "input": seed, "stream": True},
+        timeout=30,
+    )
+    assert seeded.status_code == 200
+    assert ("upstream_rate_limit" if retryable else "upstream_5xx") in seeded.text
+    before = _run([docker, "logs", stack["upstream_name"]])
+    assert before.returncode == 0
+    response = httpx.post(
+        f"{stack['launcher_url']}/v1/reviews",
+        headers={"Authorization": f"Bearer {stack['launcher_token']}"},
+        json={"job_id": job_id, "checkout_ref": f"{job_id}/repo", "proxy_token": token},
+        timeout=240,
+    )
+    assert response.status_code == 502, response.text
+    assert response.json()["detail"]["code"] == expected_code, response.json()
+    logs = _run([docker, "logs", stack["upstream_name"]])
+    assert logs.returncode == 0
+    attempts = logs.stderr.count(request_log) - before.stderr.count(request_log)
+    if retryable:
+        assert attempts > 1
+    else:
+        assert attempts == 1

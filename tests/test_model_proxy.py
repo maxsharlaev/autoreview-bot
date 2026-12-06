@@ -274,7 +274,7 @@ def test_request_limit(proxy_client: TestClient) -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls["n"] += 1
-        return httpx.Response(200, json={"id": "ok", "status": "completed"})
+        return httpx.Response(200, json={"id": "ok", "status": "completed", "output": []})
 
     transport = httpx.MockTransport(handler)
     old = proxy_client.app.state.http

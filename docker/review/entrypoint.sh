@@ -64,6 +64,7 @@ CMD=(
   "$BINARY"
   --ask-for-approval "$APPROVAL"
   exec
+  --json
   --sandbox "$SANDBOX"
   --ephemeral
   --output-schema "$SCHEMA"
@@ -85,8 +86,11 @@ export TERM="${TERM:-dumb}"
 SESSION_LOG="${OPR_SESSION_LOG:-$WORK/codex-session.log}"
 
 set +e
-timeout --signal=KILL "$TIMEOUT" "${CMD[@]}" <"$PROMPT_FILE" >"$SESSION_LOG" 2>&1
-RC=$?
+# Only the terminal JSON event goes to container stdout. Stderr is a separate
+# diagnostic stream and reviewed tool output stays nested inside JSON events.
+timeout --signal=KILL "$TIMEOUT" "${CMD[@]}" <"$PROMPT_FILE" 2>"$SESSION_LOG" |
+  grep -E '^\{"type":"turn\.failed",'
+RC=${PIPESTATUS[0]}
 set -e
 if [[ "$RC" -eq 124 || "$RC" -eq 137 ]]; then
   echo "opr-review: timed out after ${TIMEOUT}s" >&2

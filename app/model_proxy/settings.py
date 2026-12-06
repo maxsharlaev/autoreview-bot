@@ -83,6 +83,8 @@ class ProxySettings:
     max_concurrent_per_job: int
     stream_idle_timeout_seconds: float
     upstream_timeout_seconds: float
+    # Empty keeps outcomes in process memory only. A path survives a proxy restart.
+    job_state_path: str = ""
 
     @property
     def max_token_ttl_seconds(self) -> int:
@@ -269,6 +271,7 @@ def load_settings() -> ProxySettings:
         max_concurrent_per_job=max_conc,
         stream_idle_timeout_seconds=idle,
         upstream_timeout_seconds=upstream_timeout,
+        job_state_path=os.environ.get("PROXY_JOB_STATE_PATH", "").strip(),
     )
 
 

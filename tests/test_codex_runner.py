@@ -13,7 +13,7 @@ from app.services.codex_runner import (
     classify_codex_error,
     probe_linux_sandbox,
 )
-from app.services.constants import CODEX_AUTH, CODEX_QUOTA, CODEX_UNAVAILABLE
+from app.services.constants import CODEX_AUTH, CODEX_QUOTA, CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE
 
 
 def test_codex_command_auto_runs_safe_and_rejects_dangerous() -> None:
@@ -23,6 +23,7 @@ def test_codex_command_auto_runs_safe_and_rejects_dangerous() -> None:
         output_path=Path("/tmp/out.json"),
         model="gpt-5.6-sol",
     )
+    assert "--json" in cmd[cmd.index("exec") + 1 :]
     assert cmd[cmd.index("--sandbox") + 1] == "read-only"
     assert cmd[cmd.index("--ask-for-approval") + 1] == "never"
     assert cmd.index("--ask-for-approval") < cmd.index("exec")
@@ -62,6 +63,211 @@ def test_classify_codex_auth() -> None:
 
 def test_classify_codex_other() -> None:
     assert classify_codex_error("codex CLI is not installed") == CODEX_UNAVAILABLE
+    assert classify_codex_error("upstream_rate_limit") == CODEX_UNAVAILABLE
+    assert classify_codex_error("upload_idle_timeout") == CODEX_UNAVAILABLE
+    assert classify_codex_error("upload_idle_timeout\nstream_disconnect") == CODEX_UPSTREAM_UNAVAILABLE
+    assert (
+        classify_codex_error("upload_idle_timeout\nstream disconnected before completion") == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    assert classify_codex_error("upload_idle_timeout\nError: 504 Gateway Timeout") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("upload_idle_timeout\ngateway timeout") == CODEX_UPSTREAM_UNAVAILABLE
+
+
+def test_classify_codex_upstream_unavailable() -> None:
+    assert classify_codex_error('{"error":"upstream_connect_timeout"}') == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("upstream_pool_timeout") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("upstream_read_timeout") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("upstream_write_timeout") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("upstream_timeout") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("idle_timeout") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("upstream_dns") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("upstream_tls") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("upstream_connect") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("upstream_reset") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("upstream_protocol") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("upstream_error") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("upstream_5xx") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("stream_disconnect") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("stream disconnected before completion") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("Error: 504 Gateway Timeout") == CODEX_UPSTREAM_UNAVAILABLE
+    assert classify_codex_error("unexpected status 504 Gateway Timeout") == CODEX_UPSTREAM_UNAVAILABLE
+    # Raw provider SSE fixtures are not trusted without a proxy token (AR51-053).
+    assert (
+        classify_codex_error(
+            'data: {"type":"error","error":{"type":"server_error","code":"server_error","message":"boom"}}'
+        )
+        == CODEX_UNAVAILABLE
+    )
+    assert (
+        classify_codex_error(
+            'data: {"type":"error","error":{"type":"api_error","code":"api_error","message":"temporary"}}'
+        )
+        == CODEX_UNAVAILABLE
+    )
+    assert (
+        classify_codex_error('error: {"type": "internal_error", "code": "internal_error", "message":"boom"}')
+        == CODEX_UNAVAILABLE
+    )
+    assert classify_codex_error('{"error":"byte_limit","kind":"byte_limit"}') == CODEX_UNAVAILABLE
+    assert classify_codex_error('event: error\ndata: {"error":"byte_limit"}\n\n') == CODEX_UNAVAILABLE
+    # Bare reviewed-code text must not override an explicit provider failure (AR51-049).
+    assert classify_codex_error("mentions byte_limit in source\nupstream_5xx") == CODEX_UPSTREAM_UNAVAILABLE
+    assert (
+        classify_codex_error("stream disconnected before completion\nbyte_limit in source")
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    # Ordinary session text with bare identifiers is a local failure (AR51-053).
+    assert (
+        classify_codex_error(
+            "reviewed source mentions internal_error and api_error\nError: failed to write review result"
+        )
+        == CODEX_UNAVAILABLE
+    )
+    # JSON error fixture in ordinary output must not win over a local failure (AR51-053).
+    assert (
+        classify_codex_error(
+            'fixture = {"error":{"type":"internal_error","code":"internal_error"}}\n'
+            "Error: failed to write review result"
+        )
+        == CODEX_UNAVAILABLE
+    )
+    # SSE-looking tool output then a local write failure stays local (AR51-053).
+    assert (
+        classify_codex_error(
+            'data: {"type":"error","error":{"type":"internal_error","code":"internal_error","message":"boom"}}\n'
+            "Error: failed to write review result"
+        )
+        == CODEX_UNAVAILABLE
+    )
+    # An Error line that merely embeds the token is not a proxy frame (P1 / security).
+    assert (
+        classify_codex_error('Error: tool output {"error":"upstream_5xx","kind":"upstream_5xx"}') == CODEX_UNAVAILABLE
+    )
+    # Trusted tokens embedded in reviewed source must not become an outage (security).
+    assert (
+        classify_codex_error(
+            'const fixture = {"error":"upstream_5xx","kind":"upstream_5xx"};\nError: failed to write review result'
+        )
+        == CODEX_UNAVAILABLE
+    )
+    # A reviewed line that merely contains the launcher prefix, or a data: frame
+    # with trailing source, must not impersonate a proxy failure (security).
+    assert (
+        classify_codex_error(
+            'classify_codex_error(\'provider error {"error":"upstream_connect_timeout"}\')\n'
+            "Error: failed to write review result"
+        )
+        == CODEX_UNAVAILABLE
+    )
+    assert (
+        classify_codex_error(
+            'data: {"error":"upstream_5xx"} copied from the file under review\nError: failed to write review result'
+        )
+        == CODEX_UNAVAILABLE
+    )
+    assert (
+        classify_codex_error('{"error":"upstream_5xx","kind":"upstream_5xx"}\nError: failed to write review result')
+        == CODEX_UNAVAILABLE
+    )
+    assert classify_codex_error('note provider error {"error":"upstream_5xx"}') == CODEX_UNAVAILABLE
+    assert (
+        classify_codex_error('error_handler = "upstream_5xx"\nError: failed to write review result')
+        == CODEX_UNAVAILABLE
+    )
+    # Bare provider codes on an Error line are not enough; trust the proxy token (AR51-041).
+    assert classify_codex_error("Error: api_error: temporary failure") == CODEX_UNAVAILABLE
+    assert classify_codex_error('data: {"error":"upstream_5xx","kind":"upstream_5xx"}') == CODEX_UPSTREAM_UNAVAILABLE
+    assert (
+        classify_codex_error(
+            'event: error\ndata: {"error":"upstream_5xx"}\nError: stream disconnected before completion'
+        )
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    # Launcher session-log echo from the proxy JSON body.
+    assert (
+        classify_codex_error('provider error {"error":"upstream_connect_timeout","kind":"connect_timeout"}')
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    # Trusted byte_limit wins over a later disconnect phrase in the session log (AR51-046).
+    assert (
+        classify_codex_error('event: error\ndata: {"error":"byte_limit"}\nError: stream disconnected before completion')
+        == CODEX_UNAVAILABLE
+    )
+    assert classify_codex_error("insufficient_quota upstream_timeout") == CODEX_QUOTA
+    # HTTP 502/503 envelopes from Codex when the outcome lookup is down (AR51-001).
+    assert (
+        classify_codex_error(
+            'Error: unexpected status 503 Service Unavailable: {"error":"upstream_5xx","kind":"upstream_5xx"}'
+        )
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    assert (
+        classify_codex_error('Error: unexpected status 502 Bad Gateway\n{"error":"upstream_dns","kind":"dns"}')
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    # Codex appends a url or request id after the proxy JSON (AR51-001).
+    assert (
+        classify_codex_error(
+            'Error: unexpected status 503 Service Unavailable: {"error":"upstream_5xx","kind":"upstream_5xx"}'
+            " url=https://proxy.internal/v1/responses request_id=req_9"
+        )
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    assert (
+        classify_codex_error(
+            "Error: unexpected status 502 Bad Gateway\n"
+            '{"error":"upstream_dns","kind":"dns"} for url https://proxy.internal/v1/responses\n'
+        )
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    # Reviewed text that mentions the status, or a disconnect phrase inside source,
+    # must not become an outage (security).
+    assert (
+        classify_codex_error(
+            'the handler returns 503 {"error":"upstream_5xx","kind":"upstream_5xx"}\n'
+            "Error: failed to write review result"
+        )
+        == CODEX_UNAVAILABLE
+    )
+    assert (
+        classify_codex_error(
+            "reviewed note about stream disconnected before completion\nError: failed to write review result"
+        )
+        == CODEX_UNAVAILABLE
+    )
+    assert classify_codex_error('data: {"error":"upstream_rate_limit"}') == CODEX_UNAVAILABLE
+    # Reviewed file contents inside a Codex exec block are not launcher diagnostics.
+    assert (
+        classify_codex_error(
+            "exec\n"
+            "cat tests/test_codex_runner.py\n"
+            "Error: stream disconnected before completion\n"
+            "error: quota exceeded for this billing period\n"
+            'data: {"error":"upstream_5xx","kind":"upstream_5xx"}\n'
+            "exited 0 in 4ms:\n"
+            "Error: failed to write review result\n"
+        )
+        == CODEX_UNAVAILABLE
+    )
+    assert (
+        classify_codex_error(
+            "exec\n"
+            "git diff\n"
+            "+ notes about stream disconnected before completion\n"
+            "exited 0 in 4ms:\n"
+            'Error: unexpected status 503 Service Unavailable: {"error":"upstream_5xx","kind":"upstream_5xx"}\n'
+        )
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    # A 16KiB tail can start inside the tool block, so the opening exec is gone.
+    assert (
+        classify_codex_error(
+            'data: {"error":"upstream_5xx","kind":"upstream_5xx"}\n'
+            "exited 0 in 4ms:\n"
+            "Error: failed to write review result\n"
+        )
+        == CODEX_UNAVAILABLE
+    )
 
 
 def test_emit_codex_line_truncates_json(caplog) -> None:
@@ -226,3 +432,30 @@ def test_probe_linux_sandbox_uses_same_mode_as_review(monkeypatch) -> None:
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert probe_linux_sandbox({"PATH": "/usr/bin"}, binary="codex", sandbox="danger-full-access") is None
     assert seen and 'sandbox_mode="danger-full-access"' in seen[0]
+
+
+async def test_runner_diagnostics_ignore_tool_output_and_only_read_terminal_events() -> None:
+    import asyncio
+    import json
+
+    from app.services.codex_runner import _pump_codex_events, codex_provider_diagnostic
+
+    apparent_failure = '{"type":"turn.failed","error":{"message":"upstream_5xx"}}'
+    tool = {
+        "type": "item.completed",
+        "item": {"type": "command_execution", "aggregated_output": "exited 0 in 0ms:\n" + apparent_failure},
+    }
+    retry = {"type": "error", "message": "stream disconnected before completion"}
+    terminal = {"type": "turn.failed", "error": {"message": "quota exceeded"}}
+    first_stream = asyncio.StreamReader()
+    first_stream.feed_data((json.dumps(tool) + "\n" + json.dumps(retry) + "\n").encode())
+    first_stream.feed_eof()
+    diagnostics: list[str] = []
+    await _pump_codex_events(first_stream, diagnostics)
+    assert not diagnostics
+
+    second_stream = asyncio.StreamReader()
+    second_stream.feed_data((json.dumps(tool) + "\n" + json.dumps(terminal) + "\n").encode())
+    second_stream.feed_eof()
+    await _pump_codex_events(second_stream, diagnostics)
+    assert codex_provider_diagnostic(diagnostics[-1]) == "upstream_quota"

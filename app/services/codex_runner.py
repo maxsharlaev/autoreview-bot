@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import re
 import shutil
@@ -19,6 +20,7 @@ from app.services.constants import (
     CODEX_SANDBOX,
     CODEX_TIMEOUT,
     CODEX_UNAVAILABLE,
+    CODEX_UPSTREAM_UNAVAILABLE,
 )
 
 logger = logging.getLogger(__name__)
@@ -32,10 +34,258 @@ class CodexRunnerError(RuntimeError):
         self.code = code
 
 
+_EXACT_UPSTREAM_TOKENS = frozenset(
+    {
+        "upstream_connect_timeout",
+        "upstream_pool_timeout",
+        "upstream_read_timeout",
+        "upstream_write_timeout",
+        "upstream_timeout",
+        "upstream_dns",
+        "upstream_tls",
+        "upstream_connect",
+        "upstream_reset",
+        "upstream_protocol",
+        "upstream_error",
+        "upstream_5xx",
+        "idle_timeout",
+        "stream_disconnect",
+    }
+)
+
+
+_EXACT_PROXY_ERRORS = frozenset(
+    {
+        "upstream_connect_timeout",
+        "upstream_pool_timeout",
+        "upstream_read_timeout",
+        "upstream_write_timeout",
+        "upstream_timeout",
+        "upstream_dns",
+        "upstream_tls",
+        "upstream_connect",
+        "upstream_reset",
+        "upstream_protocol",
+        "upstream_error",
+        "upstream_5xx",
+        "upstream_rate_limit",
+        "upstream_quota",
+        "upstream_auth",
+        "byte_limit",
+        "idle_timeout",
+        "stream_disconnect",
+    }
+)
+
+
+def _proxy_object_token(payload_text: str, *, allow_trailer: bool = False) -> str:
+    """Token from a JSON object that occupies ``payload_text`` with no leftover.
+
+    A ``{...}`` slice pulled out of a longer reviewed line is rejected: trailing
+    source, a second statement, or text around the braces is not a proxy frame.
+    ``allow_trailer`` is only for an HTTP 502/503 diagnostic, where Codex may
+    append a url or request id after the proxy body (AR51-001).
+    """
+    raw = payload_text.strip()
+    if not raw.startswith("{"):
+        return ""
+    try:
+        payload, end = json.JSONDecoder().raw_decode(raw)
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return ""
+    if raw[end:].strip() and not allow_trailer:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("error", "kind", "code", "type"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip().lower() in _EXACT_PROXY_ERRORS:
+            return value.strip().lower()
+    return ""
+
+
+def _json_proxy_error(line: str) -> str:
+    """Exact ``error`` / ``kind`` string from one pure proxy frame, or ``""``.
+
+    Accepted shapes are a whole-line JSON object or the same object after a
+    ``data:``, ``provider error``, or ``proxy error`` prefix. Reviewed source
+    that merely contains those words, or a brace pair with trailing text, must
+    not become a provider outage (P1 / security).
+    """
+    stripped = line.strip()
+    for prefix in ("data:", "provider error", "proxy error"):
+        if stripped.startswith(prefix):
+            return _proxy_object_token(stripped[len(prefix) :])
+    if stripped.startswith("{"):
+        return _proxy_object_token(stripped)
+    return ""
+
+
+def _proxy_shaped_line(low: str) -> bool:
+    stripped = low.lstrip()
+    return (
+        stripped.startswith("data:")
+        or stripped.startswith("{")
+        or stripped.startswith("event: error")
+        or stripped.startswith("provider error")
+        or stripped.startswith("proxy error")
+    )
+
+
+def _bare_json_line(line: str) -> bool:
+    """True when the line is a JSON object without a proxy prefix."""
+    stripped = line.lstrip()
+    return stripped.startswith("{") and not stripped.startswith("data:")
+
+
+_HTTP_STATUS_RE = re.compile(r"\b(502|503)\b")
+
+
+def _http_diagnostic_line(line: str) -> bool:
+    """Codex/httpx line that reports HTTP 502 or 503, not a source comment."""
+    stripped = line.strip().lower()
+    if not (stripped.startswith("error:") or stripped.startswith("warning:")):
+        return False
+    return _HTTP_STATUS_RE.search(stripped) is not None
+
+
+def _suffix_proxy_token(line: str) -> str:
+    """Proxy token from the JSON object on an HTTP 502/503 diagnostic line.
+
+    A url or request id after the object is kept (AR51-001). This is not used
+    for reviewed source.
+    """
+    start = line.rfind("{")
+    if start < 0:
+        return ""
+    return _proxy_object_token(line[start:], allow_trailer=True)
+
+
+def _http_envelope_token(message: str) -> str:
+    """Token from a terminating HTTP 502/503 diagnostic (AR51-001).
+
+    Codex logs the status and the proxy body on the ``Error:`` line, or on the
+    following line when that line is only the JSON object. Other lines that
+    merely mention 502 or 503 are ignored.
+    """
+    lines = [ln for ln in message.splitlines() if ln.strip()]
+    for index, line in enumerate(lines):
+        if not _http_diagnostic_line(line):
+            continue
+        token = _suffix_proxy_token(line.lower())
+        if token:
+            return token
+        if index + 1 >= len(lines):
+            continue
+        nxt = lines[index + 1].strip().lower()
+        if nxt.startswith("{"):
+            token = _proxy_object_token(nxt, allow_trailer=True)
+            if token:
+                return token
+    return ""
+
+
+def _picked_diagnostic_lines(message: str) -> str:
+    """Error / SSE / proxy lines from a session log (AR51-053 / security).
+
+    Proxy tokens are accepted only on proxy-shaped lines whose JSON ``error``
+    or ``kind`` is an exact known value. A source line that merely contains
+    the substring is ignored.
+    """
+    picked: list[str] = []
+    for ln in message.splitlines():
+        if not ln.strip():
+            continue
+        low = ln.lower()
+        stripped = low.lstrip()
+        if _proxy_shaped_line(low) and _json_proxy_error(low):
+            picked.append(ln)
+            continue
+        if stripped.startswith("event: error"):
+            picked.append(ln)
+            continue
+        # ``error:`` / ``warning:`` only — not ``error_handler`` source lines.
+        if stripped.startswith("error:") or stripped.startswith("warning:"):
+            picked.append(ln)
+            continue
+        if stripped.startswith("stream disconnected before completion") or stripped == "stream_disconnect":
+            picked.append(ln)
+    return "\n".join(picked[-40:])
+
+
+def _tail_diagnostic_text(message: str) -> str:
+    """Last Error/warning/disconnect lines only — not reviewed source dumps."""
+    lines = [ln for ln in message.splitlines() if ln.strip()]
+    picked: list[str] = []
+    for ln in reversed(lines[-40:]):
+        low = ln.lower().lstrip()
+        if (
+            low.startswith("error:")
+            or low.startswith("warning:")
+            or low.startswith("stream disconnected before completion")
+            or low == "stream_disconnect"
+            or "gateway timeout" in low
+            or low in _EXACT_UPSTREAM_TOKENS
+        ):
+            picked.append(ln)
+            if len(picked) >= 12:
+                break
+    if picked:
+        return "\n".join(reversed(picked)).lower()
+    # A one-line message is the diagnostic itself. A later line of a session
+    # log is reviewed output and must not supply quota or outage phrases.
+    if len(lines) == 1:
+        return lines[0].strip().lower()
+    return ""
+
+
+_EXITED_LINE_RE = re.compile(r"^exited \d+ in \d+ms:?$")
+
+
+def _drop_tool_output(message: str) -> str:
+    """Drop Codex tool output between a bare ``exec`` line and ``exited N in Nms``.
+
+    The session log mixes Codex's own diagnostics with file contents and diffs.
+    A 16KiB tail can start inside a tool block, so an ``exited`` line that
+    appears before any ``exec`` drops the sliced prefix (security / log integrity).
+    """
+    lines = message.splitlines()
+    exec_at = next((i for i, ln in enumerate(lines) if ln.strip().lower() == "exec"), None)
+    exited_at = next(
+        (i for i, ln in enumerate(lines) if _EXITED_LINE_RE.match(ln.strip().lower())),
+        None,
+    )
+    if exited_at is not None and (exec_at is None or exited_at < exec_at):
+        lines = lines[exited_at + 1 :]
+    kept: list[str] = []
+    in_tool = False
+    saw_exec = False
+    for ln in lines:
+        low = ln.strip().lower()
+        if not in_tool and low == "exec":
+            in_tool = True
+            saw_exec = True
+            continue
+        if in_tool:
+            if _EXITED_LINE_RE.match(low):
+                in_tool = False
+            continue
+        kept.append(ln)
+    if not saw_exec and exited_at is None:
+        return message
+    return "\n".join(kept)
+
+
 def classify_codex_error(message: str) -> str:
-    text = message.lower()
+    # Tool output is reviewed data. Diagnostics are Codex's own lines only.
+    message = _drop_tool_output(message)
+    # Trusted JSON tokens only from picked diagnostic lines. Phrases use picked
+    # or a narrow diagnostic tail — never the raw 16KiB dump (AR51-053 / security).
+    picked = _picked_diagnostic_lines(message)
+    picked_low = picked.lower()
+    phrases = picked_low or _tail_diagnostic_text(message)
     if any(
-        needle in text
+        needle in phrases
         for needle in (
             "no credits remaining",
             "insufficient_quota",
@@ -47,7 +297,7 @@ def classify_codex_error(message: str) -> str:
     ):
         return CODEX_QUOTA
     if any(
-        needle in text
+        needle in phrases
         for needle in (
             "missing bearer",
             "incorrect api key",
@@ -58,7 +308,106 @@ def classify_codex_error(message: str) -> str:
         )
     ):
         return CODEX_AUTH
+    http_token = _http_envelope_token(message)
+    if http_token in {"byte_limit", "persist_failed", "upstream_rate_limit"}:
+        return CODEX_UNAVAILABLE
+    if http_token == "upstream_quota":
+        return CODEX_QUOTA
+    if http_token == "upstream_auth":
+        return CODEX_AUTH
+    if http_token in _EXACT_UPSTREAM_TOKENS:
+        return CODEX_UPSTREAM_UNAVAILABLE
+    # Exact JSON tokens on proxy-shaped lines only (P1 / security).
+    # A bare JSON object is the proxy body only when it is the whole message.
+    # The same line inside a session log is reviewed output and must not win.
+    content_lines = [ln for ln in message.splitlines() if ln.strip()]
+    bare_json_is_whole_message = len(content_lines) == 1
+    for ln in picked.splitlines():
+        if _bare_json_line(ln) and not bare_json_is_whole_message:
+            continue
+        token = _json_proxy_error(ln.lower()) if _proxy_shaped_line(ln.lower()) else ""
+        if token in {"byte_limit", "persist_failed"}:
+            return CODEX_UNAVAILABLE
+        if token == "upstream_quota":
+            return CODEX_QUOTA
+        if token == "upstream_auth":
+            return CODEX_AUTH
+        if token == "upstream_rate_limit":
+            # Rate limit is not a connectivity outage (security / log integrity).
+            return CODEX_UNAVAILABLE
+        if token in _EXACT_UPSTREAM_TOKENS:
+            return CODEX_UPSTREAM_UNAVAILABLE
+        bare = ln.strip().lower().removeprefix("error:").strip().strip('"')
+        if bare in _EXACT_UPSTREAM_TOKENS:
+            return CODEX_UPSTREAM_UNAVAILABLE
+    if any(needle in phrases for needle in ("504 gateway timeout", "gateway timeout")):
+        return CODEX_UPSTREAM_UNAVAILABLE
+    # Exact proxy result tokens on their own line (non-stream label, no JSON).
+    scan_lines = picked.splitlines() if picked else [ln for ln in message.splitlines() if ln.strip()][-20:]
+    for ln in scan_lines:
+        token = ln.strip().lower().removeprefix("error:").strip().strip('"')
+        if token in _EXACT_UPSTREAM_TOKENS:
+            return CODEX_UPSTREAM_UNAVAILABLE
+    if any(
+        needle in phrases
+        for needle in (
+            "stream_disconnect",
+            "stream disconnected before completion",
+        )
+    ):
+        return CODEX_UPSTREAM_UNAVAILABLE
+    # upload_idle_timeout contains "idle_timeout" but is the launcher upload
+    # deadline. A later stream disconnect or gateway timeout is matched above.
+    if "idle_timeout" in phrases and "upload_idle" not in phrases:
+        return CODEX_UPSTREAM_UNAVAILABLE
     return CODEX_UNAVAILABLE
+
+
+def codex_terminal_message(line: bytes) -> str:
+    """Extract the terminal error from Codex stdout in JSONL mode."""
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        return ""
+    if not isinstance(event, dict) or event.get("type") != "turn.failed":
+        return ""
+    error = event.get("error")
+    if not isinstance(error, dict) or not isinstance(error.get("message"), str):
+        return ""
+    return error["message"].strip()
+
+
+_CODEX_REQUEST_ID_RE = re.compile(r"(?:^|,\s*)request id:\s*([A-Za-z0-9_.:-]{1,128})(?=\s*(?:,|$))")
+
+
+def codex_terminal_request_id(message: str) -> str:
+    """Read the request id Codex appends to its terminal diagnostic, if present."""
+    ids = _CODEX_REQUEST_ID_RE.findall(message)
+    return ids[-1] if ids else ""
+
+
+def codex_provider_diagnostic(message: str) -> str:
+    """Provider category from a trusted terminal message."""
+    low = message.lower()
+    tokens = set(re.findall(r"[a-z_0-9]+", low))
+    code = classify_codex_error(message)
+    if code == CODEX_QUOTA or "upstream_quota" in tokens:
+        return "upstream_quota"
+    if code == CODEX_AUTH or "upstream_auth" in tokens:
+        return "upstream_auth"
+    if low.startswith("rate limit") or tokens & {"rate_limit_exceeded", "upstream_rate_limit"}:
+        return "upstream_rate_limit"
+    if tokens & (_EXACT_UPSTREAM_TOKENS - {"stream_disconnect"}):
+        return "outage"
+    if (
+        "stream disconnected before completion" in low
+        or "stream closed before response.completed" in low
+        or "stream_disconnect" in tokens
+    ):
+        return "disconnect"
+    if code == CODEX_UPSTREAM_UNAVAILABLE:
+        return "outage"
+    return ""
 
 
 def _redact_secrets(text: str) -> str:
@@ -96,6 +445,7 @@ def build_codex_command(
         "--ask-for-approval",
         approval_policy,
         "exec",
+        "--json",
         "--sandbox",
         sandbox,
         "--ephemeral",
@@ -315,21 +665,33 @@ def _emit_codex_line(stream: str, text: str) -> None:
     CodexLogFilter().emit(text)
 
 
-async def _pump_stream(
-    stream: asyncio.StreamReader | None,
-    log_filter: CodexLogFilter,
-    collected: list[str] | None = None,
-) -> None:
+async def _pump_stream(stream: asyncio.StreamReader | None, log_filter: CodexLogFilter) -> None:
     if stream is None:
         return
-    while True:
-        line = await stream.readline()
-        if not line:
-            break
-        text = line.decode("utf-8", errors="replace")
-        log_filter.emit(text)
-        if collected is not None:
-            collected.append(text)
+    while line := await stream.readline():
+        log_filter.emit(line.decode("utf-8", errors="replace"))
+
+
+async def _pump_codex_events(stream: asyncio.StreamReader | None, terminal: list[str]) -> None:
+    if stream is None:
+        return
+    line = bytearray()
+    oversized = False
+    while chunk := await stream.read(65536):
+        parts = chunk.split(b"\n")
+        for index, part in enumerate(parts):
+            if not oversized:
+                if len(line) + len(part) <= 65536:
+                    line.extend(part)
+                else:
+                    oversized = True
+            if index < len(parts) - 1:
+                if not oversized and (message := codex_terminal_message(line)):
+                    terminal[:] = [message]
+                line.clear()
+                oversized = False
+    if not oversized and (message := codex_terminal_message(line)):
+        terminal[:] = [message]
 
 
 async def run_codex(
@@ -419,7 +781,7 @@ async def run_codex(
                 logger.info("codex still running (%ss elapsed)", int(time.monotonic() - started))
 
         heartbeat = asyncio.create_task(_heartbeat())
-        collected: list[str] = []
+        terminal: list[str] = []
         log_filter = CodexLogFilter()
         try:
             process.stdin.write(prompt.encode("utf-8"))
@@ -427,8 +789,8 @@ async def run_codex(
             process.stdin.close()
             await asyncio.wait_for(
                 asyncio.gather(
-                    _pump_stream(process.stdout, log_filter, collected),
-                    _pump_stream(process.stderr, log_filter, collected),
+                    _pump_codex_events(process.stdout, terminal),
+                    _pump_stream(process.stderr, log_filter),
                 ),
                 timeout=timeout_seconds,
             )
@@ -454,9 +816,15 @@ async def run_codex(
                 "linux sandbox became unavailable during the run (fail closed)",
             )
         if process.returncode != 0:
-            blob = "".join(collected)[-8000:]
-            code = classify_codex_error(blob)
-            snippet = _error_snippet(blob)
+            message = terminal[-1] if terminal else ""
+            family = codex_provider_diagnostic(message) if not allow_unsandboxed else ""
+            code = {
+                "upstream_quota": CODEX_QUOTA,
+                "upstream_auth": CODEX_AUTH,
+                "outage": CODEX_UPSTREAM_UNAVAILABLE,
+                "disconnect": CODEX_UPSTREAM_UNAVAILABLE,
+            }.get(family, CODEX_UNAVAILABLE)
+            snippet = _error_snippet(message) if message else "Codex emitted no terminal error event"
             record_codex_attempt(result=code, duration_s=elapsed)
             raise CodexRunnerError(code, f"codex exit {process.returncode} after {elapsed}s: {snippet}")
 

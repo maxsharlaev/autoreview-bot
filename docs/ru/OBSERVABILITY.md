@@ -18,7 +18,7 @@
 
 Направьте scrape job'ы на API и worker. Не публикуйте `/metrics` в интернет.
 
-Влейте [observability/prometheus-scrape.yml](../../observability/prometheus-scrape.yml) в конфиг вашего Prometheus (или Alloy). Имена хостов:
+Влейте [observability/prometheus-scrape.yml](../../observability/prometheus-scrape.yml) в конфиг вашего Prometheus (или Alloy). Для `codex.runner_backend=container` также влейте [prometheus-scrape-model-proxy.yml](../../observability/prometheus-scrape-model-proxy.yml) и загрузите [alerts-model-proxy.yml](../../observability/alerts-model-proxy.yml). Для `in_process` эти два файла не подключайте. Имена хостов:
 
 - Та же Docker-сеть: `api:8000`, `worker:9100`
 - Опубликованные порты хоста: `localhost:8000` только для API. `:9100` worker'а открыт только в Docker-сети, поэтому Prometheus должен подключиться к этой сети (или работать в ней). Поставляемый job worker'а использует `dns_sd_configs` по имени сервиса `worker`, который возвращает по адресу на каждую реплику, так что скрейпятся все масштабированные worker'ы (Swarm: `tasks.worker`). Статическая цель `worker:9100` скрейпила бы только одну реплику.
@@ -42,7 +42,7 @@
 <!-- section: dev-prometheus -->
 ### Prometheus
 
-[observability/dev/prometheus.yml](../../observability/dev/prometheus.yml) подключает те же scrape jobs (`prometheus-scrape.yml`) и правила алертов (`alerts.yml`), что и выше. UI доступен только на `http://127.0.0.1:9090`: цели на `/targets`, алерты на `/alerts`. После правки `alerts.yml` перезапустите контейнер, чтобы перечитать правила. CI запускает `promtool check config` на этом собранном конфиге (тот же образ и те же mounts, что в overlay) и `promtool check rules` на `alerts.yml`.
+[observability/dev/prometheus.yml](../../observability/dev/prometheus.yml) загружает `prometheus-scrape.yml` и `alerts.yml` для `./scripts/stack.sh --observability --in-process`. С container-backend helpers также подключают [docker-compose.observability-model-proxy.yml](../../docker-compose.observability-model-proxy.yml) и переключают на [prometheus-model-proxy.yml](../../observability/dev/prometheus-model-proxy.yml) (`prometheus-scrape-model-proxy.yml` плюс `alerts-model-proxy.yml`). UI доступен только на `http://127.0.0.1:9090`: цели на `/targets`, алерты на `/alerts`. После правки alert-файлов перезапустите контейнер, чтобы перечитать правила. CI запускает `promtool check config` на обоих собранных конфигах и `promtool check rules` на обоих alert-файлах.
 
 <!-- section: dev-grafana -->
 ### Grafana
@@ -109,5 +109,28 @@ Loki ([observability/dev/loki.yml](../../observability/dev/loki.yml)) работ
 `open_pr_review_arq_queue_jobs`, `open_pr_review_review_in_flight`, `open_pr_review_review_stale_in_flight` и `open_pr_review_review_recent_failures` — глобальные (общий Redis / Postgres). API и каждый worker экспортируют одни и те же значения, поэтому поставляемый дашборд и алерты оборачивают их в `max(...)` (или `max by (error_code)`), чтобы показывать одно число и срабатывать один раз.
 
 `CODEX_QUOTA` при повторных попытках PR — это закончившиеся кредиты OpenAI: API по-прежнему отвечает 202, worker быстро падает. Это не зависание.
+
+<!-- section: model-proxy -->
+## Model proxy
+
+model-proxy отдаёт эти метрики на своём `/metrics` (job скрейпа `open-pr-review-model-proxy`). Метки ограничены (`result`, `outcome`, `kind`). В них нет id job, репозитория, URL и текста ошибки.
+
+| Метрика | Значение |
+| --- | --- |
+| `model_proxy_requests_total{result}` | Любой завершённый результат прокси, включая отказ allowlist и токена |
+| `model_proxy_model_attempts_total{outcome}` | Один сэмпл на реальную попытку к провайдеру: `ok`, `timeout`, `pool_timeout`, `transport`, `upstream_5xx`, `stream_failed`, `rate_limit`, `quota`, `upstream_auth`, `client_error`, `incomplete`, `response_failed` |
+| `model_proxy_upstream_errors_total{kind}` | Подтип таймаута и транспорта (`connect_timeout`, `pool_timeout`, `read_timeout`, `write_timeout`, `dns`, `tls`, `connect`, `connection_reset`, `stream_disconnect`, …) |
+| `model_proxy_request_duration_seconds` | Длительность той же завершённой попытки |
+| `model_proxy_consecutive_upstream_failures` | Серия timeout / transport / 5xx / оборванного потока внутри процесса. Сбрасывается в 0 при рестарте процесса и когда завершённая попытка не является таким обрывом. Локальный `pool_timeout` серию не двигает |
+| `model_proxy_last_upstream_success_timestamp_seconds` | Unix-время последнего успеха Responses `status: completed`. Остаётся 0, пока такого ответа не было |
+| `model_proxy_last_upstream_failure_timestamp_seconds` | Unix-время последней connectivity-failure попытки. Остаётся 0, пока такой не было; ограничивает consecutive-failure алерт, чтобы idle после устаревания свидетельства не поднимал страницу |
+
+`ok` — только usable тело Responses (или SSE terminal) со `status: completed`, response `id` и списком `output` (пустой output допускается). SSE-поток с HTTP 2xx не считается `ok`, пока это терминальное событие не зафиксировано. Queued / malformed / пустые 2xx — это `client_error`, а не успешный вызов модели. Редирект не выполняется и это `client_error`. `401` провайдера — это `upstream_auth`: сеть до него есть, и это не успешный вызов модели. Квота, rate limit, прочие завершённые 4xx (`client_error`), ошибка ключа провайдера и терминальные SSE-события `response.incomplete` / обычный `response.failed` входят в общее число попыток. Они сбрасывают серию обрывов и не двигают gauge последнего успеха. Structured SSE `error` или вложенная ошибка `response.failed` с `server_error` считается `upstream_5xx`. Локальное насыщение пула соединений — это `pool_timeout`; оно не входит в серию provider-outage и в числитель failure-ratio. Алерт доли ошибок держит non-connectivity исходы только в знаменателе. Терминальное SSE-событие завершает попытку только после того, как всё событие, включая пустую строку, уже отправлено. Тот же текст внутри другого события попытку не завершает, и поздний idle или reset не подменяет готовое событие. `stream_failed` — это только SSE, закрытый до любого полного терминального события. Если попыток не было, gauge последнего успеха остаётся 0: это неизвестно, а не «здорово» и не авария.
+
+Строка старта `model_proxy starting … build=` берёт `OPEN_PR_REVIEW_BUILD`, затем `GIT_COMMIT`, иначе `unknown`. Слитый коммит не доказывает, какой образ сейчас запущен.
+
+Связать упавший прогон: `review_run_id` в логе worker (`container review start review_run_id=… job_id=…`) и тот же `job_id` в `model_proxy outcome`. Прокси не получает id прогона.
+
+Алерты: `OpenPrReviewModelProxyDown` (в [alerts-model-proxy.yml](../../observability/alerts-model-proxy.yml), подключается только вместе с [prometheus-scrape-model-proxy.yml](../../observability/prometheus-scrape-model-proxy.yml) для container-деплоев), `OpenPrReviewModelProxyConsecutiveFailures` (у одной реплики серия ≥ 3 со свежим failure evidence на той же реплике, без pending-задержки), `OpenPrReviewModelProxyFailureRatio` (больше половины из не менее 5 provider-попыток за 10 мин, в течение 2 мин; `pool_timeout` исключён). `in_process` не должен подключать model-proxy scrape и down-alert файлы. Idle не поднимает ratio и не держит stale consecutive page после устаревания свидетельства. Автоматического перезапуска нет.
 
 Шаги дежурного: [TROUBLESHOOTING.md](TROUBLESHOOTING.md).

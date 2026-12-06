@@ -24,7 +24,8 @@
 | `METRICS_PORT` | `9100` | worker | Порт Prometheus `/metrics` worker'а. |
 | `LOG_LEVEL` | `INFO` | api, worker | Уровень логирования Python. |
 | `LOG_FORMAT` | `text` | api, worker | `text` или `json`. |
-| `OPEN_PR_REVIEW_SERVICE` | `unknown` | api, worker | Поле `service` в логах. Compose задаёт `api` / `worker`. |
+| `OPEN_PR_REVIEW_SERVICE` | `unknown` | api, worker, model-proxy | Поле `service` в логах. Compose задаёт `api` / `worker` / `model-proxy`; model-proxy также сам ставит `model-proxy`, если переменная не задана. |
+| `GIT_COMMIT` | не задана | model-proxy | Опциональный SHA из CI/deploy. Только fallback id сборки, если `OPEN_PR_REVIEW_BUILD` пуст (см. Model proxy). Compose не задаёт. |
 | `OPEN_PR_REVIEW_DATA_DIR` | не задана | api, worker | Дополнительный каталог, где в первую очередь ищутся встроенные файлы данных (`prompts/`, `schemas/`). Поиск по умолчанию: `/app`, рабочий каталог, исходники. Нужна только для нестандартных установок. |
 | `RUN_MIGRATIONS` | `false` | — | **Сейчас не используется кодом.** Миграции выполняет сервис Compose `migrate` (`alembic upgrade head`) или вы вручную. |
 | `MIGRATION_007_DOWNGRADE_DROP_DUPLICATES` | не задана | migrate | `1`/`true`/`yes` разрешает downgrade `007_findings_owner_id` удалять дубликаты замечаний. См. [UPGRADE.md](UPGRADE.md). |
@@ -150,6 +151,8 @@ Proxy отправляет upstream `Accept-Encoding: identity` и снимае�
 | `PROXY_MAX_CONCURRENT_PER_JOB` | `2` | model-proxy | Макс. одновременных proxied-запросов на job (слот резервируется до чтения тела клиента; освобождается при сбое/таймауте/413 загрузки). |
 | `PROXY_STREAM_IDLE_TIMEOUT_SECONDS` | `300` | model-proxy | Wall-clock idle между чанками и для загрузки клиента (`request.stream`), и для ответа upstream (`asyncio.timeout` на ожидание следующего чанка; float-timeout HTTPX — только мягкий per-phase backstop). |
 | `PROXY_UPSTREAM_TIMEOUT_SECONDS` | `660` | model-proxy | Wall-clock общий дедлайн на чтение тела запроса клиента и на весь upstream request+response (не только inactivity HTTPX); также останавливается по expiry job-токена и закрывает upstream-ответ. |
+| `PROXY_JOB_STATE_PATH` | не задан (только память) | model-proxy, launcher | Файл хешей job-токенов и последнего исхода. Образ создаёт `/var/lib/model-proxy` с владельцем uid 1000, чтобы новый том Compose был доступен на запись. После рестарта прокси `GET /internal/jobs/{id}/outcome` отвечает. Если процесс недоступен, лаунчер читает тот же файл (Compose монтирует `model_proxy_jobs` только на чтение). Контейнер ревью этот том не получает. Допуск запроса и списание чанков фиксируются до отдачи байтов; неудачный checkpoint отвечает 503 и не сохраняет расход. Дельты чанков дописываются вне event loop (`*.journal`) и затем попадают в снимок, который хранит `_seq` в том же файле, чтобы рестарт не применил возврат, уже учтённый в снимке. Неудачная запись увеличивает `model_proxy_job_state_write_failures_total`. |
+| `OPEN_PR_REVIEW_BUILD` | не задана (`unknown` в логах) | model-proxy | Предпочтительный id сборки для строки `model_proxy starting … build=` и ops-диагностики. Compose по умолчанию подставляет `unknown`, если не задано; задайте тег образа или deploy SHA, чтобы опознать работающий контейнер. Fallback — `GIT_COMMIT`, затем `unknown`. |
 
 
 Файл секретов только для proxy: скопируйте [`model-proxy.env.example`](../../model-proxy.env.example) в `model-proxy.env` (в gitignore), ограничьте права (`chmod 600` / Windows ACL) и положите туда `OPENAI_API_KEY`, `PROXY_OWNER_KEY_ENVS` и env, на которые ссылается map. Compose подключает его через `env_file` **только** у model-proxy (не worker/launcher).

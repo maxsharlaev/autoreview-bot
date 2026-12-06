@@ -55,3 +55,30 @@ groups:
         annotations:
           summary: Review runs stuck in pending/running
           description: One or more review_runs have not updated for 15+ minutes. Worker crash, Codex hang, or dead ARQ job.
+
+      # OpenPrReviewModelProxyDown lives in alerts-model-proxy.yml and is loaded
+      # only with prometheus-scrape-model-proxy.yml (container deployments).
+
+      - alert: OpenPrReviewModelProxyConsecutiveFailures
+        # Page when one replica has streak >= 3 with fresh failure evidence on that
+        # same replica (AR51-045). No pending delay; evidence older than 10 minutes
+        # drops the page (AR51-035).
+        expr: count((model_proxy_consecutive_upstream_failures >= 3) and on(job, instance) (model_proxy_last_upstream_failure_timestamp_seconds > 0 and (time() - model_proxy_last_upstream_failure_timestamp_seconds) < 600)) > 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: Model provider connection is failing
+          description: At least one model-proxy replica has three or more real model attempts in a row failed on timeout, transport, upstream 5xx, or a broken stream, with a connectivity failure on that same replica in the last 10 minutes. A completed provider response that is not one of those resets the streak, including auth, quota, rate limit, other 4xx, and a finished incomplete or failed response. That reset is not a successful model call. Local connection-pool saturation is a separate pool_timeout outcome and does not advance or clear this streak. The gauges also reset to 0 when model-proxy restarts. Idle traffic after the failure evidence ages past 10 minutes does not page. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
+
+      - alert: OpenPrReviewModelProxyFailureRatio
+        # pool_timeout is local saturation before a provider exchange — exclude it
+        # from both the provider-failure numerator and the attempt denominator /
+        # minimum-traffic gate (AR51-048).
+        expr: (sum(increase(model_proxy_model_attempts_total{outcome=~"timeout|transport|upstream_5xx|stream_failed"}[10m])) / sum(increase(model_proxy_model_attempts_total{outcome!="pool_timeout"}[10m]))) > 0.5 and sum(increase(model_proxy_model_attempts_total{outcome!="pool_timeout"}[10m])) >= 5
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: More than half of recent model attempts failed
+          description: Over the last 10 minutes, more than half of at least 5 real provider model attempts failed on timeout, transport, upstream 5xx, or a broken stream. Local pool_timeout waits are excluded from the ratio and the minimum-traffic gate. Idle (no provider attempts) does not fire. increase() survives a counter reset. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.

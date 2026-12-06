@@ -50,11 +50,15 @@ services:
       OPR_REVIEW_ORPHAN_TTL_SECONDS: "${OPR_REVIEW_ORPHAN_TTL_SECONDS:-7200}"
       OPR_REVIEW_REAPER_INTERVAL_SECONDS: "${OPR_REVIEW_REAPER_INTERVAL_SECONDS:-300}"
       OPR_MODEL_PROXY_BASE_URL: "${OPR_MODEL_PROXY_BASE_URL:-http://model-proxy:8081/v1}"
+      # Same file the proxy writes. Read-only so a stopped proxy still attributes
+      # the review. Review containers do not receive this volume.
+      PROXY_JOB_STATE_PATH: /var/lib/model-proxy/jobs.json
       DOCKER_HOST: unix:///var/run/docker.sock
     volumes:
       # High trust: this is the only service that mounts the Docker socket.
       - /var/run/docker.sock:/var/run/docker.sock
       - opr_checkouts:/var/opr/checkouts
+      - model_proxy_jobs:/var/lib/model-proxy:ro
     expose:
       - "8080"
     networks:
@@ -82,6 +86,8 @@ services:
     # overrides `env_file`, which would empty them when host env is unset (ARB34-006).
     # Put those (and any PROXY_OWNER_KEY_ENVS-named vars) only in model-proxy.env.
     environment:
+      OPEN_PR_REVIEW_SERVICE: model-proxy
+      OPEN_PR_REVIEW_BUILD: "${OPEN_PR_REVIEW_BUILD:-unknown}"
       PROXY_ISSUER_TOKEN: "${PROXY_ISSUER_TOKEN:-}"
       PROXY_PROVIDER: "${PROXY_PROVIDER:-openai}"
       PROXY_UPSTREAM_HOST: "${PROXY_UPSTREAM_HOST:-api.openai.com}"
@@ -95,6 +101,9 @@ services:
       PROXY_MAX_CONCURRENT_PER_JOB: "${PROXY_MAX_CONCURRENT_PER_JOB:-2}"
       PROXY_STREAM_IDLE_TIMEOUT_SECONDS: "${PROXY_STREAM_IDLE_TIMEOUT_SECONDS:-300}"
       PROXY_UPSTREAM_TIMEOUT_SECONDS: "${PROXY_UPSTREAM_TIMEOUT_SECONDS:-660}"
+      PROXY_JOB_STATE_PATH: /var/lib/model-proxy/jobs.json
+    volumes:
+      - model_proxy_jobs:/var/lib/model-proxy
     expose:
       - "8081"
     networks:
@@ -113,6 +122,8 @@ services:
 volumes:
   opr_checkouts:
     name: opr_checkouts
+  model_proxy_jobs:
+    name: model_proxy_jobs
 
 networks:
   review_egress:

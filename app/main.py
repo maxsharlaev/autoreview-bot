@@ -10,6 +10,7 @@ from app.api.v1 import api_router
 from app.config import get_app_config, get_settings
 from app.db import create_engine, create_session_factory
 from app.logging_setup import configure_logging
+from app.metrics import note_model_proxy_expected
 from app.owners.registry import OwnerConfigError, OwnerRegistry, warn_if_legacy_default_unbound
 from app.queue import create_redis_pool
 from app.security.webhook_config import (
@@ -94,6 +95,9 @@ def _validate_startup_config() -> None:
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_logging(get_settings().log_level, get_settings().log_format)
     _validate_startup_config()
+    # Same gauge as the worker so model-proxy scrape-loss still pages when the
+    # worker target is gone but the API scrape remains (AR51-040).
+    note_model_proxy_expected(get_app_config().codex.runner_backend)
     engine = create_engine()
     app.state.engine = engine
     app.state.session_factory = create_session_factory(engine)

@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import http.client
+import json
 import logging
 import os
+import re
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
+from app.launcher.codex_config import model_proxy_base_url
 from app.launcher.docker_api import DockerApiError, DockerClient, DockerDeadlineExceeded
 from app.launcher.job_lifecycle import lifecycle
 from app.launcher.paths import CheckoutPathError, job_work_dir, resolve_checkout, validate_job_id
@@ -24,10 +30,155 @@ from app.launcher.timeouts import (
     max_review_timeout_seconds,
     validate_checkout_orphan_ttl,
 )
-from app.services.codex_runner import classify_codex_error
-from app.services.constants import CODEX_AUTH, CODEX_QUOTA, CODEX_UNAVAILABLE
+from app.model_proxy.tokens import LOCAL_FAILURE_RESULTS, load_attempt_request_ids, load_attempt_results
+from app.services.codex_runner import codex_provider_diagnostic, codex_terminal_message, codex_terminal_request_id
+from app.services.constants import CODEX_AUTH, CODEX_QUOTA, CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE
+
+_RUN_ID_RE = re.compile(r"\A[0-9a-fA-F-]{1,36}\Z")
+
+
+def safe_review_run_id(value: str | None) -> str:
+    """Keep a UUID-shaped id for logs. Anything else is dropped, not rejected."""
+    text = (value or "").strip()
+    return text if _RUN_ID_RE.fullmatch(text) else ""
+
 
 logger = logging.getLogger(__name__)
+
+_PROXY_UPSTREAM_RESULTS = frozenset(
+    {
+        "upstream_5xx",
+        "upstream_timeout",
+        "upstream_connect_timeout",
+        "upstream_read_timeout",
+        "upstream_write_timeout",
+        "upstream_dns",
+        "upstream_tls",
+        "upstream_connect",
+        "upstream_reset",
+        "upstream_protocol",
+        "upstream_error",
+        "upstream_pool_timeout",
+        "idle_timeout",
+        "stream_disconnect",
+    }
+)
+
+
+def read_proxy_job_result(
+    job_id: str, proxy_token: str, *, timeout_s: float = 1.0, diagnostic: str = "", request_id: str = ""
+) -> str:
+    """Get a recorded outcome consistent with the terminal Codex diagnostic."""
+    base = model_proxy_base_url()
+    if base.endswith("/v1"):
+        base = base[: -len("/v1")]
+    url = f"{base}/internal/jobs/{job_id}/outcome?include_attempts=true"
+    req = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {proxy_token}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            # A proxy that dies after the headers leaves a short body. That is a
+            # missing lookup, not a new launcher failure (AR51-072).
+            payload = json.loads(resp.read(65536).decode("utf-8", "replace"))
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        json.JSONDecodeError,
+        OSError,
+        ValueError,
+        http.client.HTTPException,
+    ):
+        # The proxy process is down. The outcome file is written by that
+        # process and is not the review log (AR51-001).
+        return _read_persisted_job_result(job_id, proxy_token, diagnostic=diagnostic, request_id=request_id)
+    if not isinstance(payload, dict):
+        return ""
+    return _select_proxy_result(
+        payload.get("result"), payload.get("attempts"), payload.get("request_ids"), diagnostic, request_id
+    )
+
+
+def _select_proxy_result(result: object, history: object, request_ids: object, diagnostic: str, request_id: str) -> str:
+    fallback = result if isinstance(result, str) else ""
+    attempts = load_attempt_results(history)
+    observed_ids = load_attempt_request_ids(request_ids, attempts)
+    if request_id:
+        matched = [attempts[key] for key, observed_id in observed_ids.items() if request_id == observed_id]
+        if len(matched) == 1:
+            return matched[0]
+    if fallback in LOCAL_FAILURE_RESULTS:
+        return fallback
+
+    def family(label: str) -> str:
+        return "outage" if label in _PROXY_UPSTREAM_RESULTS else label
+
+    if diagnostic and diagnostic != "disconnect" and not request_id:
+        for observed in reversed(attempts.values()):
+            if family(observed) == diagnostic:
+                return observed
+    # A disconnect without a matching request id is inconclusive when recent
+    # attempts disagree. The same applies to an unknown or duplicated id.
+    if len({family(label) for label in attempts.values()}) > 1:
+        return ""
+    return fallback
+
+
+def _read_persisted_job_result(job_id: str, proxy_token: str, *, diagnostic: str = "", request_id: str = "") -> str:
+    """Outcome row for this bearer, or ``""`` when the file is missing or stale."""
+    path = os.environ.get("PROXY_JOB_STATE_PATH", "").strip()
+    token = (proxy_token or "").strip()
+    if not path or not token.startswith("opr_job_"):
+        return ""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    from app.model_proxy.tokens import TokenStore
+
+    item = data.get(TokenStore.hash_token(token))
+    if not isinstance(item, dict) or str(item.get("job_id") or "") != job_id:
+        return ""
+    try:
+        if float(item.get("expires_at") or 0) <= time.time():
+            return ""
+    except (TypeError, ValueError):
+        return ""
+    return _select_proxy_result(
+        item.get("last_result"), item.get("recent_failures"), item.get("request_ids"), diagnostic, request_id
+    )
+
+
+def apply_proxy_job_result(classified: str, proxy_result: str) -> str:
+    """Prefer the proxy's own result over a session log that dropped the marker.
+
+    Quota, authentication, and rate-limit outcomes win even when Codex only
+    logged a disconnect (AR51-064 / AR51-055). A quota or auth phrase in the
+    merged log does not override an authenticated throttle or outage, and does
+    not become a billing or credential failure on its own (security).
+    """
+    if proxy_result == "upstream_quota":
+        return CODEX_QUOTA
+    if proxy_result == "upstream_auth":
+        return CODEX_AUTH
+    if proxy_result in LOCAL_FAILURE_RESULTS:
+        # Authenticated metadata. A 502/503 line in the merged log is the same
+        # untrusted text as the classification and must not restore an outage.
+        # persist_failed is a local state-volume error, not a provider outage.
+        return CODEX_UNAVAILABLE
+    if proxy_result == "upstream_rate_limit":
+        return CODEX_UNAVAILABLE
+    if proxy_result in _PROXY_UPSTREAM_RESULTS:
+        return CODEX_UPSTREAM_UNAVAILABLE
+    # Quota and auth phrases in the merged log are reviewed content. They count
+    # only when the proxy recorded them above (security / log integrity).
+    if classified in (CODEX_QUOTA, CODEX_AUTH, CODEX_UPSTREAM_UNAVAILABLE):
+        return CODEX_UNAVAILABLE
+    return classified
 
 
 class LauncherJobError(RuntimeError):
@@ -98,6 +249,7 @@ def run_review_job(
     job_id: str,
     checkout_ref: str,
     proxy_token: str,
+    review_run_id: str = "",
     client: DockerClient | None = None,
 ) -> dict:
     """Create, start, wait, remove a review container. Returns result metadata."""
@@ -105,6 +257,7 @@ def run_review_job(
         raise LauncherJobError("CODEX_SANDBOX", "proxy token missing")
     if not str(proxy_token).strip().startswith("opr_job_"):
         raise LauncherJobError("CODEX_SANDBOX", "proxy token must be an opr_job_ bearer")
+    review_run_id = safe_review_run_id(review_run_id)
     try:
         lifecycle.accept(job_id)
     except RuntimeError as exc:
@@ -139,6 +292,12 @@ def run_review_job(
         sandbox = str(meta.get("sandbox") or "read-only")
         approval_policy = str(meta.get("approval_policy") or "never")
         allow_unsandboxed = bool(meta.get("allow_unsandboxed") or False)
+        logger.info(
+            "container review start review_run_id=%s job_id=%s model=%s",
+            review_run_id or "-",
+            job_id,
+            model,
+        )
 
         base = checkout_base()
         host_config = build_host_config(
@@ -217,18 +376,29 @@ def run_review_job(
                     "CODEX_TIMEOUT",
                     f"review container timed out: {snippet[:240]}",
                 )
-            session_log = work / "codex-session.log"
-            full_text = ""
-            if session_log.is_file():
-                try:
-                    full_text = session_log.read_text(encoding="utf-8", errors="replace")[-16000:]
-                except OSError:
-                    pass
-            if not full_text:
-                full_text = logs[-16000:] if logs else ""
-            code = classify_codex_error(full_text) if full_text.strip() else "CODEX_SANDBOX"
-            if code not in (CODEX_QUOTA, CODEX_AUTH, CODEX_UNAVAILABLE):
+            diagnostic = ""
+            request_id = ""
+            try:
+                if not allow_unsandboxed:
+                    for line in reversed(docker.codex_terminal_stdout(container_id).splitlines()):
+                        if message := codex_terminal_message(line):
+                            diagnostic = codex_provider_diagnostic(message)
+                            request_id = codex_terminal_request_id(message)
+                            break
+            except DockerApiError:
+                pass
+            code = apply_proxy_job_result(
+                CODEX_UNAVAILABLE,
+                read_proxy_job_result(job_id, proxy_token, diagnostic=diagnostic, request_id=request_id),
+            )
+            if code not in (CODEX_QUOTA, CODEX_AUTH, CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE):
                 code = "CODEX_SANDBOX"
+            logger.info(
+                "container review failed review_run_id=%s job_id=%s code=%s",
+                review_run_id or "-",
+                job_id,
+                code,
+            )
             raise LauncherJobError(
                 code,
                 f"review container exit {status_code}: {snippet[:240]}",

@@ -16,7 +16,8 @@ COPY pyproject.toml README.md ./
 COPY app ./app
 
 RUN pip install --no-cache-dir . \
-    && chown -R modelproxy:modelproxy /app
+    && mkdir -p /var/lib/model-proxy \
+    && chown -R modelproxy:modelproxy /app /var/lib/model-proxy
 
 USER modelproxy
 EXPOSE 8081

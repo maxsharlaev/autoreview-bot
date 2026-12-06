@@ -16,6 +16,11 @@ Without Compose: stop the worker, run `alembic upgrade head` with the new code a
 
 Configuration stays compatible: new keys have defaults that keep the previous behaviour, and unknown top-level YAML keys are ignored. Restart the API and worker after changing `config.yaml` or `.env`.
 
+<!-- section: model-proxy-monitoring -->
+## Model-proxy monitoring
+
+The shared scrape fragment contains only the API and worker targets. When upgrading a `container` deployment with an external Prometheus, merge [prometheus-scrape-model-proxy.yml](../observability/prometheus-scrape-model-proxy.yml) and add [alerts-model-proxy.yml](../observability/alerts-model-proxy.yml) to `rule_files` in the same reload. Keep a single `open-pr-review-model-proxy` scrape job. Verify the proxy target is **UP** and `OpenPrReviewModelProxyDown` appears under **Status → Rules**. With `in_process`, use the shared fragments.
+
 <!-- section: shell-scripts-lf-on-windows -->
 ## Shell scripts must stay LF (Windows checkouts)
 

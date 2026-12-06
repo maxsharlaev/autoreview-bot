@@ -17,7 +17,7 @@ class JsonLogFormatter(logging.Formatter):
             "msg": record.getMessage(),
             "service": os.environ.get("OPEN_PR_REVIEW_SERVICE", "unknown"),
         }
-        for key in ("review_run_id", "repository", "pr_number", "error_code", "status"):
+        for key in ("review_run_id", "repository", "pr_number", "error_code", "status", "job_id", "kind"):
             value = getattr(record, key, None)
             if value is not None:
                 payload[key] = value
@@ -39,6 +39,10 @@ def configure_logging(level: str, log_format: str | None = None) -> None:
             )
         )
     root = logging.getLogger()
+    # Keep pytest LogCaptureHandler so tests that assert on INFO records still work
+    # after process startup configures the root logger.
+    kept = [h for h in root.handlers if type(h).__name__ == "LogCaptureHandler"]
     root.handlers.clear()
+    root.handlers.extend(kept)
     root.addHandler(handler)
     root.setLevel(level.upper())

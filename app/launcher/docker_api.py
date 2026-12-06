@@ -326,14 +326,42 @@ class DockerClient:
         return int(data.get("StatusCode", 1))
 
     def logs(self, container_id: str, *, tail: int = 200) -> str:
-        r = self._http().get(
-            f"/containers/{container_id}/logs",
-            params={"stdout": "true", "stderr": "true", "tail": str(tail)},
-        )
+        try:
+            r = self._http().get(
+                f"/containers/{container_id}/logs",
+                params={"stdout": "true", "stderr": "true", "tail": str(tail)},
+            )
+        except httpx.RequestError:
+            return ""
         if r.status_code != 200:
             return ""
         # Raw multiplexed stream; decode lossily for diagnostics (no secrets expected in logs).
         return r.content.decode("utf-8", errors="replace")[-4000:]
+
+    def codex_terminal_stdout(self, container_id: str) -> bytes:
+        """Read Codex JSONL from the non-TTY container's stdout stream."""
+        try:
+            response = self._http().get(
+                f"/containers/{container_id}/logs",
+                params={"stdout": "true", "stderr": "false", "tail": "16"},
+            )
+        except httpx.RequestError:
+            return b""
+        if response.status_code != 200:
+            return b""
+        raw = response.content
+        chunks = bytearray()
+        offset = 0
+        while offset + 8 <= len(raw):
+            stream = raw[offset]
+            size = int.from_bytes(raw[offset + 4 : offset + 8], "big")
+            start = offset + 8
+            offset = start + size
+            if offset > len(raw):
+                break
+            if stream == 1:
+                chunks.extend(raw[start:offset])
+        return bytes(chunks[-65536:])
 
     def remove_container(self, container_id: str, *, force: bool = True, timeout: float | None = None) -> None:
         params = {"force": "true" if force else "false", "v": "true"}
