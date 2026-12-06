@@ -204,6 +204,21 @@ def test_classify_codex_upstream_unavailable() -> None:
         classify_codex_error('Error: unexpected status 502 Bad Gateway\n{"error":"upstream_dns","kind":"dns"}')
         == CODEX_UPSTREAM_UNAVAILABLE
     )
+    # Codex appends a url or request id after the proxy JSON (AR51-001).
+    assert (
+        classify_codex_error(
+            'Error: unexpected status 503 Service Unavailable: {"error":"upstream_5xx","kind":"upstream_5xx"}'
+            " url=https://proxy.internal/v1/responses request_id=req_9"
+        )
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    assert (
+        classify_codex_error(
+            "Error: unexpected status 502 Bad Gateway\n"
+            '{"error":"upstream_dns","kind":"dns"} for url https://proxy.internal/v1/responses\n'
+        )
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
     # Reviewed text that mentions the status, or a disconnect phrase inside source,
     # must not become an outage (security).
     assert (
@@ -242,6 +257,15 @@ def test_classify_codex_upstream_unavailable() -> None:
             'Error: unexpected status 503 Service Unavailable: {"error":"upstream_5xx","kind":"upstream_5xx"}\n'
         )
         == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    # A 16KiB tail can start inside the tool block, so the opening exec is gone.
+    assert (
+        classify_codex_error(
+            'data: {"error":"upstream_5xx","kind":"upstream_5xx"}\n'
+            "exited 0 in 4ms:\n"
+            "Error: failed to write review result\n"
+        )
+        == CODEX_UNAVAILABLE
     )
 
 

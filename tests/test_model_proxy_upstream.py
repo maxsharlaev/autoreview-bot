@@ -1729,6 +1729,211 @@ def test_sse_429_quota_body_is_not_counted_as_rate_limit(
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="rate_limit") == before_rate
 
 
+def test_sse_401_server_error_body_stays_an_auth_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 401 stream whose SSE body says server_error must not page as an outage."""
+    metrics.reset_model_health_for_tests()
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    before_auth = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth")
+    before_5xx = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx")
+    frame = (
+        b"event: error\n"
+        b'data: {"type":"error","error":{"type":"server_error",'
+        b'"code":"server_error","message":"upstream boom"}}\n\n'
+    )
+    status, body = _post(
+        monkeypatch,
+        _Status(401, frame, content_type="text/event-stream"),
+        jid="A" * 32,
+        stream=True,
+    )
+    assert status == 401
+    assert b'"error":"upstream_auth"' in body
+    assert b"server_error" not in body
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth") == before_auth + 1
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") == before_5xx
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+
+
+def test_sse_429_server_error_body_stays_a_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A contradictory 5xx SSE body must not turn HTTP 429 into an outage."""
+    metrics.reset_model_health_for_tests()
+    before_rate = _sample(metrics.MODEL_ATTEMPTS, outcome="rate_limit")
+    before_5xx = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx")
+    frame = (
+        b"event: error\n"
+        b'data: {"type":"error","error":{"type":"server_error",'
+        b'"code":"server_error","message":"upstream boom"}}\n\n'
+    )
+    status, body = _post(
+        monkeypatch,
+        _Status(429, frame, content_type="text/event-stream"),
+        jid="R" * 32,
+        stream=True,
+    )
+    assert status == 429
+    assert b'"error":"upstream_rate_limit"' in body
+    assert b"server_error" not in body
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="rate_limit") == before_rate + 1
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") == before_5xx
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+
+
+def test_over_budget_401_resets_the_outage_streak(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-067: a 401 whose body does not fit is still an auth attempt."""
+    metrics.reset_model_health_for_tests()
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 2
+    before_auth = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth")
+    before_byte = _sample(metrics.REQUESTS, result="byte_limit")
+    request = b'{"model":"x"}'
+    upstream = b'{"error":"bad key","pad":"' + (b"x" * 80) + b'"}'
+    status, body = _post(
+        monkeypatch,
+        _Status(401, upstream),
+        jid="7" * 32,
+        PROXY_MAX_BYTES_PER_JOB=str(len(request)),
+    )
+    assert status == 429
+    assert body == b'{"error":"byte_limit"}'
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth") == before_auth + 1
+    assert _sample(metrics.REQUESTS, result="byte_limit") == before_byte
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+
+
+def test_transport_error_body_does_not_bypass_the_byte_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A connect failure after the cap is spent keeps its status and sends no body."""
+    metrics.reset_model_health_for_tests()
+    before = _sample(metrics.MODEL_ATTEMPTS, outcome="transport")
+    request = b'{"model":"x"}'
+    dns = httpx.ConnectError("connect")
+    dns.__cause__ = OSError("getaddrinfo failed")
+    status, body = _post(
+        monkeypatch,
+        _Raise(dns),
+        jid="8" * 32,
+        PROXY_MAX_BYTES_PER_JOB=str(len(request)),
+    )
+    assert status == 502
+    assert body == b""
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="transport") == before + 1
+    assert _sample(metrics.REQUESTS, result="upstream_dns") >= 1
+
+
+def test_frames_after_a_terminal_are_refunded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-052: a complete frame after the terminal must not keep the byte budget."""
+    request = b'{"model":"x","stream":true}'
+    terminal = _terminal_frame("response.completed")
+    tail = b"data: " + (b"z" * 80) + b"\n\n"
+    tiny = b'{"ok":true}'
+    # Two requests, the terminal, and the small follow-up body fit.
+    # The discarded tail would push the follow-up over the cap.
+    cap = len(request) * 2 + len(terminal) + len(tiny)
+    assert len(tail) > len(tiny)
+
+    class _Transport(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            self.calls += 1
+            if self.calls == 1:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=terminal + tail,
+                )
+            return httpx.Response(200, content=tiny)
+
+    transport = _Transport()
+    with _open_proxy(monkeypatch, PROXY_MAX_BYTES_PER_JOB=str(cap)) as client:
+        old = _rebind_upstream(
+            client,
+            http=httpx.AsyncClient(transport=transport, http2=False, follow_redirects=False),
+        )
+        token = _issue(client, "e" * 32)
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        try:
+            with client.stream(
+                "POST",
+                "/v1/responses",
+                headers={**headers, "Accept": "text/event-stream"},
+                content=request,
+            ) as response:
+                assert response.status_code == 200
+                first = b"".join(response.iter_bytes())
+            assert tail not in first
+            assert b"response.completed" in first
+            rec = client.app.state.store.resolve(token)
+            assert rec is not None
+            assert client.app.state.store.bytes_used(rec) == len(request) + len(terminal)
+            second = client.post("/v1/responses", headers=headers, content=request)
+            assert second.status_code == 200
+            assert second.content == tiny
+        finally:
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
+            client.app.state.http = old
+
+
+def test_replacement_that_does_not_fit_is_refunded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-052: dropping a frame whose trusted marker does not fit releases that charge."""
+    request = b'{"model":"x","stream":true}'
+    frame = b'event: error\ndata: {"code":"api_error"}\n\n'
+    marker = b'event: error\ndata: {"error":"upstream_5xx"}\n\n'
+    assert len(frame) < len(marker)
+    # The provider frame fits exactly. After it is dropped, the longer trusted
+    # marker does not, so the charge must be released for the next request.
+    cap = len(request) + len(frame)
+    tiny = b'{"ok":true}'
+    assert len(tiny) <= len(frame)
+
+    class _Transport(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            self.calls += 1
+            if self.calls == 1:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=frame,
+                )
+            return httpx.Response(200, content=tiny)
+
+    transport = _Transport()
+    with _open_proxy(monkeypatch, PROXY_MAX_BYTES_PER_JOB=str(cap)) as client:
+        old = _rebind_upstream(
+            client,
+            http=httpx.AsyncClient(transport=transport, http2=False, follow_redirects=False),
+        )
+        token = _issue(client, "f" * 32)
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        try:
+            with client.stream(
+                "POST",
+                "/v1/responses",
+                headers={**headers, "Accept": "text/event-stream"},
+                content=request,
+            ) as response:
+                assert response.status_code == 200
+                body = b"".join(response.iter_bytes())
+            assert body == b""
+            rec = client.app.state.store.resolve(token)
+            assert rec is not None
+            assert client.app.state.store.bytes_used(rec) == len(request)
+            second = client.post("/v1/responses", headers=headers, content=tiny)
+            assert second.status_code == 200
+            assert second.content == tiny
+        finally:
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
+            client.app.state.http = old
+
+
 def test_byte_limit_does_not_steal_budget_from_fitting_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import socket
+import struct
 import threading
 import time
 from collections.abc import Callable
@@ -436,6 +437,10 @@ def test_refund_and_try_consume_out_is_atomic() -> None:
     store.note_result(rec, "byte_limit")
     store.note_result(rec, "ok")
     assert rec.last_result == "byte_limit"
+    store.note_result(rec, "upstream_5xx")
+    assert rec.last_result == "upstream_5xx"
+    store.note_result(rec, "byte_limit")
+    assert rec.last_result == "upstream_5xx"
     store.end_request(rec)
 
 
@@ -670,6 +675,81 @@ def test_expired_token_does_not_flush_buffered_sse(
                     data = b"".join(resp.iter_bytes())
                 assert b"SECRET_BUFFER" not in data
                 assert b"response.completed" not in data
+                assert f"job_id={jid} kind=expired" in caplog.text
+            finally:
+                import anyio
+
+                anyio.run(client.app.state.http.aclose)
+                client.app.state.http = old
+    finally:
+        _stop_server(thread, stop)
+
+
+def test_transport_error_after_expiry_does_not_flush_buffered_sse(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An HTTP reset at the token deadline must not release a deferred SSE frame."""
+    caplog.set_level("INFO", logger="app.model_proxy.proxy")
+    leaked = b'data: {"leak":"SECRET_BUFFER"}\n\r'
+    box: dict[str, TestClient] = {}
+
+    def handler(conn: socket.socket) -> None:
+        _read_http_request(conn)
+        headers = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/event-stream\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        conn.sendall(headers)
+        conn.sendall(f"{len(leaked):x}\r\n".encode() + leaked + b"\r\n")
+        # The proxy is blocked on the next read with the bare CR still held.
+        time.sleep(0.4)
+        store = box["client"].app.state.store
+        with store._lock:
+            for live in store._by_hash.values():
+                live.expires_at = time.time() - 1
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        conn.close()
+
+    thread, port, stop = _serve(handler)
+    try:
+        with _open_proxy(
+            monkeypatch,
+            PROXY_UPSTREAM_HOST=f"127.0.0.1:{port}",
+            PROXY_UPSTREAM_SCHEME="http",
+            PROXY_TOKEN_GRACE_SECONDS="0",
+            PROXY_TOKEN_FIRST_USE_TTL_SECONDS="120",
+            OPR_MAX_REVIEW_TIMEOUT_SECONDS="120",
+            PROXY_STREAM_IDLE_TIMEOUT_SECONDS="10",
+            PROXY_UPSTREAM_TIMEOUT_SECONDS="30",
+            PROXY_MAX_BYTES_PER_JOB="100000",
+        ) as client:
+            box["client"] = client
+            old = _rebind_upstream(client, http=httpx.AsyncClient(http2=False, follow_redirects=False))
+            jid = "t" * 32
+            issued = client.post(
+                f"/internal/jobs/{jid}/token",
+                headers=_issuer_headers(),
+                json={"timeout_seconds": 120},
+            )
+            assert issued.status_code == 200
+            tok = issued.json()["token"]
+            try:
+                with client.stream(
+                    "POST",
+                    "/v1/responses",
+                    headers={
+                        "Authorization": f"Bearer {tok}",
+                        "Content-Type": "application/json",
+                        "Accept": "text/event-stream",
+                    },
+                    content=b'{"stream":true}',
+                ) as resp:
+                    assert resp.status_code == 200
+                    data = b"".join(resp.iter_bytes())
+                assert b"SECRET_BUFFER" not in data
                 assert f"job_id={jid} kind=expired" in caplog.text
             finally:
                 import anyio

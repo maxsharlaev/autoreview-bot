@@ -78,11 +78,13 @@ _EXACT_PROXY_ERRORS = frozenset(
 )
 
 
-def _proxy_object_token(payload_text: str) -> str:
+def _proxy_object_token(payload_text: str, *, allow_trailer: bool = False) -> str:
     """Token from a JSON object that occupies ``payload_text`` with no leftover.
 
     A ``{...}`` slice pulled out of a longer reviewed line is rejected: trailing
     source, a second statement, or text around the braces is not a proxy frame.
+    ``allow_trailer`` is only for an HTTP 502/503 diagnostic, where Codex may
+    append a url or request id after the proxy body (AR51-001).
     """
     raw = payload_text.strip()
     if not raw.startswith("{"):
@@ -91,7 +93,7 @@ def _proxy_object_token(payload_text: str) -> str:
         payload, end = json.JSONDecoder().raw_decode(raw)
     except (json.JSONDecodeError, ValueError, RecursionError):
         return ""
-    if raw[end:].strip():
+    if raw[end:].strip() and not allow_trailer:
         return ""
     if not isinstance(payload, dict):
         return ""
@@ -148,11 +150,15 @@ def _http_diagnostic_line(line: str) -> bool:
 
 
 def _suffix_proxy_token(line: str) -> str:
-    """Proxy token when a JSON object occupies the end of ``line``."""
+    """Proxy token from the JSON object on an HTTP 502/503 diagnostic line.
+
+    A url or request id after the object is kept (AR51-001). This is not used
+    for reviewed source.
+    """
     start = line.rfind("{")
     if start < 0:
         return ""
-    return _proxy_object_token(line[start:])
+    return _proxy_object_token(line[start:], allow_trailer=True)
 
 
 def _http_envelope_token(message: str) -> str:
@@ -173,7 +179,7 @@ def _http_envelope_token(message: str) -> str:
             continue
         nxt = lines[index + 1].strip().lower()
         if nxt.startswith("{"):
-            token = _proxy_object_token(nxt)
+            token = _proxy_object_token(nxt, allow_trailer=True)
             if token:
                 return token
     return ""
@@ -233,31 +239,46 @@ def _tail_diagnostic_text(message: str) -> str:
     return ""
 
 
+_EXITED_LINE_RE = re.compile(r"^exited \d+ in \d+ms:?$")
+
+
 def _drop_tool_output(message: str) -> str:
-    """Drop Codex tool output between a bare ``exec`` line and ``exited``.
+    """Drop Codex tool output between a bare ``exec`` line and ``exited N in Nms``.
 
     The session log mixes Codex's own diagnostics with file contents and diffs.
-    A line inside that region that looks like ``Error:``, a disconnect phrase,
-    or a proxy token is reviewed output and must not classify the job
-    (security / log integrity).
+    A 16KiB tail can start inside a tool block, so an ``exited`` line that
+    appears before any ``exec`` drops the sliced prefix (security / log integrity).
     """
+    lines = message.splitlines()
+    exec_at = next((i for i, ln in enumerate(lines) if ln.strip().lower() == "exec"), None)
+    exited_at = next(
+        (i for i, ln in enumerate(lines) if _EXITED_LINE_RE.match(ln.strip().lower())),
+        None,
+    )
+    if exited_at is not None and (exec_at is None or exited_at < exec_at):
+        lines = lines[exited_at + 1 :]
     kept: list[str] = []
     in_tool = False
     saw_exec = False
-    for ln in message.splitlines():
+    for ln in lines:
         low = ln.strip().lower()
         if not in_tool and low == "exec":
             in_tool = True
             saw_exec = True
             continue
         if in_tool:
-            if low.startswith("exited ") or low.startswith("exited\t"):
+            if _EXITED_LINE_RE.match(low):
                 in_tool = False
             continue
         kept.append(ln)
-    if not saw_exec:
+    if not saw_exec and exited_at is None:
         return message
     return "\n".join(kept)
+
+
+def session_log_has_http_envelope(message: str) -> bool:
+    """True when the log contains a real HTTP 502/503 proxy envelope (AR51-001)."""
+    return _http_envelope_token(_drop_tool_output(message)) != ""
 
 
 def classify_codex_error(message: str) -> str:

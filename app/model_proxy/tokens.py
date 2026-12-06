@@ -16,6 +16,27 @@ logger = logging.getLogger(__name__)
 TOKEN_PREFIX = "opr_job_"
 _JOB_ID_RE_MIN = 1
 _JOB_ID_RE_MAX = 128
+# Provider outcomes a local byte cap must not hide, in either order.
+_PROVIDER_DIAGNOSTICS = frozenset(
+    {
+        "upstream_5xx",
+        "upstream_auth",
+        "upstream_quota",
+        "upstream_rate_limit",
+        "upstream_timeout",
+        "upstream_connect_timeout",
+        "upstream_read_timeout",
+        "upstream_write_timeout",
+        "upstream_dns",
+        "upstream_tls",
+        "upstream_connect",
+        "upstream_reset",
+        "upstream_protocol",
+        "upstream_error",
+        "idle_timeout",
+        "stream_disconnect",
+    }
+)
 
 
 @dataclass
@@ -278,8 +299,9 @@ class TokenStore:
     def note_result(self, rec: JobTokenRecord, result: str) -> None:
         """Remember the latest terminal result for this job (AR51-046 / AR51-041).
 
-        ``byte_limit`` sticks. A later request on the same job must not erase
-        the local-limit outcome the launcher reads after the failing stream.
+        ``byte_limit`` sticks against ``ok`` and ``cancelled`` on the same
+        attempt. It does not hide a provider diagnostic, and a later local cap
+        does not erase one either (tokens.py sticky-limit finding).
         """
         label = (result or "").strip()
         if not label:
@@ -288,7 +310,9 @@ class TokenStore:
             live = self._by_hash.get(rec.token_hash)
             if live is None:
                 return
-            if live.last_result == "byte_limit":
+            if live.last_result == "byte_limit" and label in {"ok", "cancelled", "stream_disconnect"}:
+                return
+            if label == "byte_limit" and live.last_result in _PROVIDER_DIAGNOSTICS:
                 return
             live.last_result = label
 

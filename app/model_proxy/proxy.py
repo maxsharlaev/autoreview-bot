@@ -720,6 +720,18 @@ _SAFE_5XX_HEADERS = frozenset(
 )
 
 
+def _fit_generated_body(store: TokenStore, rec: JobTokenRecord, content: bytes) -> bytes:
+    """Charge a locally generated error body, or return empty when it does not fit.
+
+    The status and the recorded outcome stay. Uncharged error JSON must not
+    leave the proxy after the job byte cap is already spent (security / limits).
+    """
+    charged = _charge_outbound(store, rec, content)
+    if charged is None:
+        return b""
+    return charged
+
+
 def _charge_outbound(store: TokenStore, rec: JobTokenRecord, payload: bytes) -> bytes | None:
     """Charge ``payload`` against the job byte cap before sending it.
 
@@ -831,7 +843,7 @@ async def forward_responses(
             _finish("upstream_timeout", error_kind="timeout")
             return Response(
                 status_code=504,
-                content=error_body("upstream_timeout", "overall_timeout"),
+                content=_fit_generated_body(store, rec, error_body("upstream_timeout", "overall_timeout")),
                 media_type="application/json",
             )
         try:
@@ -854,7 +866,7 @@ async def forward_responses(
             _finish("upstream_timeout", error_kind="timeout")
             return Response(
                 status_code=504,
-                content=error_body("upstream_timeout", "overall_timeout"),
+                content=_fit_generated_body(store, rec, error_body("upstream_timeout", "overall_timeout")),
                 media_type="application/json",
             )
     except (httpx.TimeoutException, httpx.HTTPError) as exc:
@@ -864,7 +876,11 @@ async def forward_responses(
         # shared client. Rotating here would open a new 100-connection pool while
         # active streams still hold the retired one.
         _finish(error, error_kind=metric_kind)
-        return Response(status_code=status_code, content=error_body(error, kind), media_type="application/json")
+        return Response(
+            status_code=status_code,
+            content=_fit_generated_body(store, rec, error_body(error, kind)),
+            media_type="application/json",
+        )
 
     assert response is not None
     metrics.BYTES.labels(direction="in").inc(len(body))
@@ -971,15 +987,29 @@ async def forward_responses(
                 # Generic upstream_status / empty labels stay non-terminal so a
                 # later completion can still arrive (AR51-057 / security).
                 label = seen.error_result
-                if label in {
+                if label not in {
                     "upstream_rate_limit",
                     "upstream_quota",
                     "upstream_auth",
                     "upstream_5xx",
                 }:
-                    result_label = label
-                    return True
-                return False
+                    return False
+                if not stream_open:
+                    # Non-2xx stays on the HTTP status. The one same-family
+                    # refinement is 429 rate_limit → quota (AR51-054). A 401
+                    # body that says server_error must not become an outage.
+                    if (
+                        response.status_code == 429
+                        and result_label == "upstream_rate_limit"
+                        and label == "upstream_quota"
+                    ):
+                        result_label = "upstream_quota"
+                        return True
+                    if result_label in _TRUSTED_SSE:
+                        return True
+                    return False
+                result_label = label
+                return True
             if not stream_open:
                 return False
             if terminal == "response.completed":
@@ -1006,7 +1036,8 @@ async def forward_responses(
             """
             out = bytearray()
             terminal = False
-            for frame in hold.take_frames(eof=eof):
+            frames = hold.take_frames(eof=eof)
+            for index, frame in enumerate(frames):
                 _see(frame)
                 if eof:
                     seen.flush_eof()
@@ -1018,10 +1049,13 @@ async def forward_responses(
                         # consumes the classification itself (AR51-041 / security).
                         if store.refund_and_try_consume_out(rec, len(frame), len(marker)):
                             out.extend(marker)
-                        # else: no room — drop the raw provider error rather than
-                        # leaking untrusted codes without a launcher token.
+                        else:
+                            # Rollback left the dropped frame charged (AR51-052).
+                            store.refund_bytes_out(rec, len(frame))
                     else:
                         out.extend(frame)
+                    for extra in frames[index + 1 :]:
+                        store.refund_bytes_out(rec, len(extra))
                     break
                 out.extend(frame)
             if eof and not terminal:
@@ -1079,6 +1113,11 @@ async def forward_responses(
                         result_label = "upstream_timeout"
                     return
                 except httpx.HTTPError as exc:
+                    # A reset can win the read race after the token's wall-clock
+                    # deadline. Do not eof-flush the hold in that case.
+                    if not store.still_valid(rec):
+                        result_label = "expired"
+                        return
                     emitted, terminal_done = _drain_complete_frames(eof=True)
                     if terminal_done:
                         terminal_forwarded = True
@@ -1249,7 +1288,7 @@ async def forward_responses(
                     _finish("idle_timeout", error_kind="idle_timeout")
                     return Response(
                         status_code=504,
-                        content=error_body("idle_timeout", "idle_timeout"),
+                        content=_fit_generated_body(store, rec, error_body("idle_timeout", "idle_timeout")),
                         media_type="application/json",
                     )
                 if kind == "expired":
@@ -1262,7 +1301,7 @@ async def forward_responses(
                 _finish("upstream_timeout", error_kind="timeout")
                 return Response(
                     status_code=504,
-                    content=error_body("upstream_timeout", "overall_timeout"),
+                    content=_fit_generated_body(store, rec, error_body("upstream_timeout", "overall_timeout")),
                     media_type="application/json",
                 )
             except httpx.HTTPError as exc:
@@ -1271,7 +1310,7 @@ async def forward_responses(
                 logger.info("model_proxy upstream error kind=%s job_id=%s", type(exc).__name__, rec.job_id)
                 return Response(
                     status_code=status_code,
-                    content=error_body(error, fail_kind),
+                    content=_fit_generated_body(store, rec, error_body(error, fail_kind)),
                     media_type="application/json",
                 )
             if chunk is None:
@@ -1281,7 +1320,7 @@ async def forward_responses(
                     metrics.REQUESTS.labels(result="expired").inc()
                     return Response(
                         status_code=401,
-                        content='{"error":"expired"}',
+                        content=_fit_generated_body(store, rec, b'{"error":"expired"}'),
                         media_type="application/json",
                     )
                 break
@@ -1290,11 +1329,18 @@ async def forward_responses(
             accepted = store.consume_bytes_out(rec, len(chunk))
             if accepted < len(chunk):
                 await _close_upstream()
-                metrics.REQUESTS.labels(result="byte_limit").inc()
+                # The status is known even when the body does not fit. Account
+                # for it so a 401 between transport failures clears the streak
+                # (AR51-067). The client still receives the local cap.
+                if response.status_code >= 300:
+                    provider_result, _provider_outcome = classify_upstream_status(response.status_code)
+                    metrics.note_model_attempt(provider_result, time.monotonic() - started)
+                else:
+                    metrics.REQUESTS.labels(result="byte_limit").inc()
                 store.note_result(rec, "byte_limit")
                 return Response(
                     status_code=429,
-                    content='{"error":"byte_limit"}',
+                    content=b'{"error":"byte_limit"}',
                     media_type="application/json",
                 )
             chunks.append(chunk)

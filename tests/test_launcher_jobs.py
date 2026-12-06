@@ -209,6 +209,14 @@ def test_apply_proxy_job_result_prefers_byte_limit_over_disconnect() -> None:
     # AR51-064: quota and auth win when Codex dropped the SSE marker.
     assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "upstream_quota") == CODEX_QUOTA
     assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "upstream_auth") == CODEX_AUTH
+    # AR51-055: throttling is not a connection failure when the marker was dropped.
+    assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "upstream_rate_limit") == CODEX_UNAVAILABLE
+    assert apply_proxy_job_result(CODEX_QUOTA, "upstream_rate_limit") == CODEX_QUOTA
+    assert apply_proxy_job_result(CODEX_AUTH, "upstream_rate_limit") == CODEX_AUTH
+    # Reviewed proxy-shaped text is not an outage when lookup is missing or succeeded.
+    assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "") == CODEX_UNAVAILABLE
+    assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "ok") == CODEX_UNAVAILABLE
+    assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "", http_envelope=True) == CODEX_UPSTREAM_UNAVAILABLE
 
 
 def test_run_review_job_uses_proxy_quota_when_the_session_log_dropped_it(staged, monkeypatch) -> None:
@@ -233,7 +241,7 @@ def test_run_review_job_uses_proxy_quota_when_the_session_log_dropped_it(staged,
 
 
 def test_run_review_job_classifies_upstream_from_session_log(staged) -> None:
-    """A proxy transport token in the session log stays CODEX_UPSTREAM_UNAVAILABLE."""
+    """Proxy-shaped session text is not an outage when the proxy outcome is missing."""
     base, job_id, ref = staged
     fake = FakeDocker()
     fake.wait_code = 1
@@ -247,7 +255,7 @@ def test_run_review_job_classifies_upstream_from_session_log(staged) -> None:
 
     with pytest.raises(LauncherJobError, match="codex exit 1") as excinfo:
         run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)  # type: ignore[arg-type]
-    assert excinfo.value.code == "CODEX_UPSTREAM_UNAVAILABLE"
+    assert excinfo.value.code == "CODEX_UNAVAILABLE"
 
 
 @pytest.mark.parametrize(
@@ -258,8 +266,8 @@ def test_run_review_job_classifies_upstream_from_session_log(staged) -> None:
         "stream disconnected before completion",
     ],
 )
-def test_run_review_job_classifies_upstream_markers_from_session_log(staged, log_text: str) -> None:
-    """5xx, post-header timeout, and Codex's stream-disconnect wording stay upstream failures."""
+def test_run_review_job_ignores_proxy_shaped_text_without_an_outcome(staged, log_text: str) -> None:
+    """Reviewed proxy-shaped lines do not become an outage when lookup is down."""
     base, job_id, ref = staged
     fake = FakeDocker()
     fake.wait_code = 1
@@ -270,7 +278,49 @@ def test_run_review_job_classifies_upstream_markers_from_session_log(staged, log
 
     with pytest.raises(LauncherJobError, match="codex exit 1") as excinfo:
         run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)  # type: ignore[arg-type]
-    assert excinfo.value.code == "CODEX_UPSTREAM_UNAVAILABLE"
+    assert excinfo.value.code == "CODEX_UNAVAILABLE"
+
+
+def test_run_review_job_keeps_http_envelope_when_lookup_is_down(staged) -> None:
+    """AR51-001: a 502/503 envelope still classifies when the proxy outcome is gone."""
+    from app.services.constants import CODEX_UPSTREAM_UNAVAILABLE
+
+    base, job_id, ref = staged
+    fake = FakeDocker()
+    fake.wait_code = 1
+    fake.logs = lambda container_id, tail=200: "opr-review: codex exit 1"  # type: ignore[method-assign]
+    work = base / job_id / ".opr-work"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "codex-session.log").write_text(
+        'Error: unexpected status 503 Service Unavailable: {"error":"upstream_5xx","kind":"upstream_5xx"}'
+        " url=https://proxy.internal/v1/responses request_id=req_9\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(LauncherJobError, match="codex exit 1") as excinfo:
+        run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)  # type: ignore[arg-type]
+    assert excinfo.value.code == CODEX_UPSTREAM_UNAVAILABLE
+
+
+def test_run_review_job_uses_proxy_rate_limit_when_the_marker_was_dropped(staged, monkeypatch) -> None:
+    """AR51-055: a rate-limit outcome is throttling, not a provider outage."""
+    from app.services.constants import CODEX_UNAVAILABLE
+
+    base, job_id, ref = staged
+    fake = FakeDocker()
+    fake.wait_code = 1
+    fake.logs = lambda container_id, tail=200: "opr-review: codex exit 1"  # type: ignore[method-assign]
+    work = base / job_id / ".opr-work"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "codex-session.log").write_text(
+        "Error: stream disconnected before completion\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("app.launcher.jobs.read_proxy_job_result", lambda *_a, **_k: "upstream_rate_limit")
+
+    with pytest.raises(LauncherJobError, match="codex exit 1") as excinfo:
+        run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)  # type: ignore[arg-type]
+    assert excinfo.value.code == CODEX_UNAVAILABLE
 
 
 def test_run_review_job_classifies_quota_from_docker_logs(staged) -> None:
