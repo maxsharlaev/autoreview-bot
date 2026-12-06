@@ -11,6 +11,7 @@ import struct
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 import httpx
 import pytest
@@ -489,7 +490,7 @@ def test_refund_and_try_consume_out_is_atomic() -> None:
     later_sibling = store.open_attempt(pair)
     store.note_result(pair, "upstream_quota", attempt=earlier)
     store.note_result(pair, "upstream_5xx", attempt=later_sibling)
-    assert pair.last_result == "upstream_5xx"
+    assert pair.last_result == "upstream_quota"
     store.end_request(pair)
     # The first stream publishes the outage, the retry recovers it, then the
     # first stream's cleanup must not restore the outage (AR51-046).
@@ -533,6 +534,29 @@ def test_refund_and_try_consume_out_is_atomic() -> None:
         store.note_result(rejection, "ok", attempt=retry_attempt)
         assert rejection.last_result == "ok"
     store.end_request(race)
+
+
+@pytest.mark.parametrize("label", ["upstream_quota", "upstream_auth"])
+@pytest.mark.parametrize("rejection_last", [False, True])
+def test_overlapping_outage_preserves_terminal_provider_rejection(tmp_path, label: str, rejection_last: bool) -> None:
+    from app.model_proxy.tokens import TokenStore
+
+    settings = _budget_settings(str(tmp_path / "jobs.json"))
+    store = TokenStore(settings)
+    issued = store.issue(job_id="overlapping", timeout_seconds=60)
+    rec = store.resolve(issued.token)
+    assert rec is not None
+    outage = store.open_attempt(rec)
+    rejection = store.open_attempt(rec)
+    results = [(outage, "upstream_read_timeout"), (rejection, label)]
+    for attempt, result in results if rejection_last else reversed(results):
+        store.note_result(rec, result, attempt=attempt)
+    assert rec.last_result == label
+    restored = TokenStore(settings).resolve(issued.token)
+    assert restored is not None and restored.last_result == label
+    retry = store.open_attempt(rec)
+    store.note_result(rec, "ok", attempt=retry)
+    assert rec.last_result == "ok"
 
 
 def test_job_outcome_survives_a_new_process(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -853,18 +877,29 @@ async def test_slow_chunk_journal_does_not_stall_the_event_loop(tmp_path, monkey
 
 
 @pytest.mark.asyncio
-async def test_cancelled_non_stream_refunds_accepted_chunk(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+@pytest.mark.parametrize("over_budget", [False, True])
+async def test_cancelled_non_stream_refunds_accepted_chunk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, over_budget: bool
+) -> None:
     """Cancelling after a buffered JSON chunk returns those bytes to the job."""
     body = b'{"model":"x"}'
-    chunk = b"Q" * 40
+    from app.model_proxy.tokens import TokenStore
+
+    chunk = b"Q" * (120 if over_budget else 40)
     retry_body = b"Z" * 70
     charged = asyncio.Event()
 
     class _Hang(httpx.AsyncByteStream):
         async def __aiter__(self):
             yield chunk
-            charged.set()
-            await asyncio.Event().wait()
+            if not over_budget:
+                charged.set()
+                await asyncio.Event().wait()
+
+        async def aclose(self):
+            if over_budget:
+                charged.set()
+                await asyncio.Event().wait()
 
     class _Transport(httpx.AsyncBaseTransport):
         def __init__(self) -> None:
@@ -935,6 +970,9 @@ async def test_cancelled_non_stream_refunds_accepted_chunk(monkeypatch: pytest.M
             rec = store.resolve(token)
             assert rec is not None
             assert store.bytes_used(rec) == len(body)
+            restarted = TokenStore(store._settings)
+            restored = restarted.resolve(token)
+            assert restored is not None and restarted.bytes_used(restored) == len(body)
             retry = client.post(
                 "/v1/responses",
                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
@@ -2323,6 +2361,132 @@ def test_slow_post_commit_maintenance_does_not_block_live_accounting_or_restore_
     restarted = TokenStore(settings)
     assert restarted.resolve(current.token) is None
     assert restarted.resolve(issued.token) is not None
+
+
+def test_cannot_load_spent_allowance_when_journal_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from app.model_proxy.tokens import TokenPersistError, TokenStore
+
+    settings = _budget_settings(str(tmp_path / "jobs.json"))
+    store = TokenStore(settings)
+    issued = store.issue(job_id="journal", timeout_seconds=60)
+    rec = store.resolve(issued.token)
+    assert rec is not None
+    charged, seq = store.stage_out(rec, 8)
+    assert store.append_journal_line(seq, rec.token_hash, charged)
+    read_text = Path.read_text
+
+    def fail_journal_read(path, *args, **kwargs):
+        if path.name == "jobs.json.journal":
+            raise PermissionError("cannot read job journal")
+        return read_text(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", fail_journal_read)
+        with pytest.raises(TokenPersistError, match="cannot replay"):
+            TokenStore(settings)
+    restarted = TokenStore(settings)
+    restored = restarted.resolve(issued.token)
+    assert restored is not None and restarted.bytes_used(restored) == charged
+
+
+def test_failed_upload_charge_is_excluded_from_other_checkpoints(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.model_proxy.tokens import TokenStore
+
+    settings = _budget_settings(str(tmp_path / "jobs.json"))
+    store = TokenStore(settings)
+    issued = store.issue(job_id="uploads", timeout_seconds=60)
+    rec = store.resolve(issued.token)
+    assert rec is not None
+    assert store.begin_request(rec) is None
+    assert store.begin_request(rec) is None
+    write_snapshot = store._write_snapshot
+    started = threading.Event()
+    release = threading.Event()
+    second_at_gate = threading.Event()
+    original_gate = store._checkpoint_gate
+
+    class _ObservedGate:
+        def __enter__(self):
+            if started.is_set():
+                second_at_gate.set()
+            original_gate.acquire()
+
+        def __exit__(self, *_exc):
+            original_gate.release()
+
+    def fail_first(path, payload, seq):
+        if not started.is_set():
+            started.set()
+            assert release.wait(3)
+            return False
+        return write_snapshot(path, payload, seq)
+
+    monkeypatch.setattr(store, "_write_snapshot", fail_first)
+    monkeypatch.setattr(store, "_checkpoint_gate", _ObservedGate())
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(store.record_bytes_in, rec, 20)
+        try:
+            assert started.wait(2)
+            sibling = pool.submit(store.record_bytes_in, rec, 30)
+            assert second_at_gate.wait(2)
+            snapshot = pool.submit(store.checkpoint)
+        finally:
+            release.set()
+        assert first.result(timeout=2) == "persist_failed"
+        assert sibling.result(timeout=2) is None
+        assert snapshot.result(timeout=2)
+    assert store.bytes_used(rec) == 30
+    restarted = TokenStore(settings)
+    restored = restarted.resolve(issued.token)
+    assert restored is not None and restarted.bytes_used(restored) == 30
+
+
+@pytest.mark.asyncio
+async def test_buffered_json_rechecks_authorization_after_headers(tmp_path: Path) -> None:
+    from app.model_proxy.proxy import BufferedProviderResponse
+    from app.model_proxy.tokens import TokenStore
+
+    store = TokenStore(_budget_settings(str(tmp_path / "jobs.json")))
+    issued = store.issue(job_id="buffered", timeout_seconds=60)
+    rec = store.resolve(issued.token)
+    assert rec is not None
+    content = b'{"output":[]}'
+    charged, seq = store.stage_out(rec, len(content))
+    assert store.append_journal_line(seq, rec.token_hash, charged)
+    response = BufferedProviderResponse(content, store=store, rec=rec, media_type="application/json")
+    headers_started = asyncio.Event()
+    release_headers = asyncio.Event()
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+        if message["type"] == "http.response.start":
+            headers_started.set()
+            await release_headers.wait()
+
+    task = asyncio.create_task(response({"type": "http"}, None, send))
+    try:
+        await asyncio.wait_for(headers_started.wait(), timeout=2)
+        rec.expires_at = time.time() - 1
+        release_headers.set()
+        with pytest.raises(ConnectionAbortedError):
+            await asyncio.wait_for(task, timeout=2)
+        assert [message["type"] for message in messages] == ["http.response.start"]
+        assert store.bytes_used(rec) == 0
+        restarted = TokenStore(store._settings)
+        restored = restarted.resolve(issued.token)
+        assert restored is not None and restarted.bytes_used(restored) == 0
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
 
 @pytest.mark.asyncio

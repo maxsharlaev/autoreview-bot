@@ -2760,6 +2760,21 @@ def test_later_bom_prefixed_field_does_not_hide_the_real_completion(
     assert _sample(metrics.REQUESTS, result="ok") == before_ok + 1
 
 
+@pytest.mark.parametrize("fields", [{}, {"type": 42}, {"type": "response.incomplete"}])
+def test_terminal_sse_requires_matching_json_type(monkeypatch: pytest.MonkeyPatch, fields: dict) -> None:
+    malformed = {
+        **fields,
+        "response": {"id": "resp_malformed", "status": "completed", "output": []},
+    }
+    frame = b"event: response.completed\ndata: " + json.dumps(malformed).encode() + b"\n\n"
+    valid = _terminal_frame("response.completed")
+    status, body = _post(
+        monkeypatch, _Status(200, frame + valid, content_type="text/event-stream"), jid="typed", stream=True
+    )
+    assert status == 200
+    assert body == frame + valid
+
+
 def test_overall_timeout_does_not_flush_sse_after_token_expiry(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,

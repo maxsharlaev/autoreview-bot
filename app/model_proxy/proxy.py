@@ -49,7 +49,17 @@ class BufferedProviderResponse(Response):
             response = Response(status_code=401, content='{"error":"expired"}', media_type="application/json")
             await response(scope, receive, send)
             return
-        await super().__call__(scope, receive, send)
+
+        async def send_authorized(message):
+            if message["type"] == "http.response.body" and not self._store.still_valid(self._record):
+                await self.discard()
+                metrics.REQUESTS.labels(result="expired").inc()
+                # Headers may already include a Content-Length. Abort the
+                # response instead of emitting a body of a different length.
+                raise ConnectionAbortedError("job authorization expired during response send")
+            await send(message)
+
+        await super().__call__(scope, receive, send_authorized)
 
 
 class _OwnedStreamingResponse(StreamingResponse):
@@ -324,9 +334,8 @@ def _frame_terminal(frame: bytes) -> tuple[str, str]:
         return "", ""
     if not isinstance(payload, dict):
         return "", ""
-    kind = payload.get("type")
-    if not isinstance(kind, str):
-        kind = event_name if event_name in _SSE_TERMINAL_RANK else ""
+    raw_kind = payload.get("type")
+    kind = raw_kind if isinstance(raw_kind, str) else ""
     if event_name and kind and event_name != kind:
         return "", ""
     if kind == "error" or event_name == "error":
@@ -1575,13 +1584,11 @@ async def forward_responses(
                     content=await _durable_fit(b'{"error":"persist_failed"}'),
                     media_type="application/json",
                 )
+            chunks.append(chunk[:accepted])
             if accepted < len(chunk):
+                # The cleanup owner includes the partial slice before close can
+                # suspend. Give back the buffer before charging the error body.
                 await _close_upstream()
-                # The accepted slice was reserved and is not forwarded. Give it
-                # back and charge the local error body, or send nothing when
-                # that body does not fit (security / resource-limits).
-                discarded = accepted + sum(len(part) for part in chunks)
-                chunks.clear()
                 # The status is known even when the body does not fit. Account
                 # for it so a 401 between transport failures clears the streak
                 # (AR51-067). The client still receives the local cap.
@@ -1590,7 +1597,7 @@ async def forward_responses(
                     metrics.note_model_attempt(provider_result, time.monotonic() - started)
                 else:
                     metrics.REQUESTS.labels(result="byte_limit").inc()
-                await _durable_refund(store, rec, discarded)
+                await _release_buffered()
                 await _durable_note(store, rec, "byte_limit", attempt_id)
                 content = await _durable_fit(b'{"error":"byte_limit"}')
                 return Response(
@@ -1598,7 +1605,6 @@ async def forward_responses(
                     content=content,
                     media_type="application/json",
                 )
-            chunks.append(chunk[:accepted])
             metrics.BYTES.labels(direction="out").inc(accepted)
 
         data = b"".join(chunks)

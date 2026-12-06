@@ -21,7 +21,8 @@ TOKEN_PREFIX = "opr_job_"
 _JOB_ID_RE_MIN = 1
 _JOB_ID_RE_MAX = 128
 # A sibling cancellation must not erase the failure that ended the review.
-_ACTIONABLE_RESULTS = frozenset({"upstream_quota", "upstream_auth", "upstream_rate_limit"})
+_TERMINAL_REJECTIONS = frozenset({"upstream_quota", "upstream_auth"})
+_ACTIONABLE_RESULTS = _TERMINAL_REJECTIONS | {"upstream_rate_limit"}
 _PROVIDER_RESULTS = frozenset(
     {
         "upstream_5xx",
@@ -88,9 +89,6 @@ class JobTokenRecord:
     # First outcome already published by each attempt. A later note from that
     # attempt is cleanup. Bounded so a long job cannot grow it without limit.
     published: dict[int, str] = field(default_factory=dict)
-    # Serializes durable admissions for this job so a failed checkpoint can
-    # undo only its own increments (AR51-088).
-    admit_gate: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
     # Thread-safe signal: set on expiry so async waiters wake immediately
     # even when upstream is silent (ARB32-006).
     invalidated: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
@@ -213,15 +211,19 @@ class TokenStore:
             base = 0
             try:
                 base = int(seq_file.read_text(encoding="utf-8").strip() or "0")
-            except (OSError, ValueError):
+            except FileNotFoundError:
                 base = 0
+            except (OSError, ValueError) as exc:
+                raise TokenPersistError(f"cannot read model-proxy journal watermark: {seq_file}") from exc
         self._snapshot_seq = max(0, base)
         high = self._snapshot_seq
         try:
             text = journal.read_text(encoding="utf-8")
-        except OSError:
+        except FileNotFoundError:
             self._journal_seq = high
             return
+        except (OSError, UnicodeError) as exc:
+            raise TokenPersistError(f"cannot replay model-proxy job journal: {journal}") from exc
         for line in text.splitlines():
             parts = line.split()
             if len(parts) != 3:
@@ -339,17 +341,26 @@ class TokenStore:
         self._journal_seq += 1
         return self._payload_locked(), self._journal_seq
 
-    def _persist_locked(self) -> bool:
-        """Checkpoint live jobs, releasing the caller's state lock during I/O."""
+    def _commit_checkpoint_locked(self) -> bool:
+        """Write the current snapshot with the checkpoint gate held."""
         path = self._state_path()
         if not path:
             return True
+        payload, seq = self._snapshot_locked()
         self._lock.release()
         try:
-            with self._checkpoint_gate:
-                with self._lock:
-                    payload, seq = self._snapshot_locked()
-                return self._write_snapshot(path, payload, seq)
+            return self._write_snapshot(path, payload, seq)
+        finally:
+            self._lock.acquire()
+
+    def _persist_locked(self) -> bool:
+        """Checkpoint live jobs without holding the state lock while waiting."""
+        if not self._state_path():
+            return True
+        self._lock.release()
+        try:
+            with self._checkpoint_gate, self._lock:
+                return self._commit_checkpoint_locked()
         finally:
             self._lock.acquire()
 
@@ -580,57 +591,41 @@ class TokenStore:
         None on success.
         """
         inbound = max(0, int(body_len))
-        with self._lock:
+        with self._checkpoint_gate, self._lock:
             live = self._by_hash.get(rec.token_hash)
-            if live is None:
+            if live is None or live.expires_at <= time.time() or live.invalidated.is_set():
                 return "expired"
-            gate = live.admit_gate
-        # One durable admission at a time for this job. An overlapping caller
-        # waits until this checkpoint succeeds or its increments are undone
-        # (AR51-088).
-        with gate:
-            with self._lock:
-                live = self._by_hash.get(rec.token_hash)
-                if live is None or live.expires_at <= time.time() or live.invalidated.is_set():
-                    return "expired"
-                if live.req_count >= self._settings.max_requests_per_job:
-                    return "request_limit"
-                if live.active_streams >= self._settings.max_concurrent_per_job:
-                    return "concurrency_limit"
-                if inbound and live.bytes_in + live.bytes_out + inbound > self._settings.max_bytes_per_job:
-                    return "byte_limit"
-                live.req_count += 1
-                live.bytes_in += inbound
-                live.active_streams += 1
-                if self._persist_locked():
-                    return None
-                # The jobs file does not contain this admission. Undo only the
-                # increments this call added; the gate kept other admissions out.
-                current = self._by_hash.get(rec.token_hash)
-                if current is not None:
-                    current.req_count = max(0, current.req_count - 1)
-                    current.bytes_in = max(0, current.bytes_in - inbound)
-                    current.active_streams = max(0, current.active_streams - 1)
-                return "persist_failed"
+            if live.req_count >= self._settings.max_requests_per_job:
+                return "request_limit"
+            if live.active_streams >= self._settings.max_concurrent_per_job:
+                return "concurrency_limit"
+            if inbound and live.bytes_in + live.bytes_out + inbound > self._settings.max_bytes_per_job:
+                return "byte_limit"
+            live.req_count += 1
+            live.bytes_in += inbound
+            live.active_streams += 1
+            if self._commit_checkpoint_locked():
+                return None
+            live.req_count = max(0, live.req_count - 1)
+            live.bytes_in -= inbound
+            live.active_streams = max(0, live.active_streams - 1)
+            return "persist_failed"
 
     def record_bytes_in(self, rec: JobTokenRecord, body_len: int) -> str | None:
-        """Account inbound bytes after the body was read under a held slot."""
+        """Commit an upload charge before it can appear in another snapshot."""
         inbound = max(0, int(body_len))
         if inbound == 0:
             return None
-        with self._lock:
+        with self._checkpoint_gate, self._lock:
             live = self._by_hash.get(rec.token_hash)
             if live is None or live.expires_at <= time.time() or live.invalidated.is_set():
                 return "expired"
             if live.bytes_in + live.bytes_out + inbound > self._settings.max_bytes_per_job:
                 return "byte_limit"
-            before_in = live.bytes_in
-            live.bytes_in = before_in + inbound
-            if self._persist_locked():
+            live.bytes_in += inbound
+            if self._commit_checkpoint_locked():
                 return None
-            current = self._by_hash.get(rec.token_hash)
-            if current is not None and current.bytes_in == before_in + inbound:
-                current.bytes_in = before_in
+            live.bytes_in -= inbound
             return "persist_failed"
 
     def consume_bytes_out(self, rec: JobTokenRecord, n: int) -> int:
@@ -725,12 +720,10 @@ class TokenStore:
         """Remember the outcome of one attempt (AR51-046 / AR51-041).
 
         ``byte_limit`` and ``persist_failed`` stick against ``ok`` and
-        ``cancelled``. A provider outage is not replaced by a sibling ``ok``,
-        ``cancelled``, quota, auth, or rate-limit. An attempt opened after that
-        outage was published can recover it. Cleanup of an older attempt cannot
-        put the outage back (AR51-046). A later local cap then becomes the job
-        outcome. The same ordering keeps a provider rejection visible after
-        success from an already-running sibling.
+        ``cancelled``. A quota or authentication rejection takes precedence
+        among overlapping attempts. A retry opened after a failure can
+        recover it. Cleanup from an older attempt preserves that recovery.
+        A later local cap can become the job outcome.
         """
         label = (result or "").strip()
         if not label:
@@ -762,6 +755,12 @@ class TokenStore:
                 return
             if live.last_result in {"byte_limit", "persist_failed"} and label in {"ok", "cancelled"}:
                 return
+            if not after and (
+                (live.last_result in _TERMINAL_REJECTIONS and label in _OUTAGE_RESULTS | {"upstream_rate_limit"})
+                or (live.last_result in _OUTAGE_RESULTS and label == "upstream_rate_limit")
+            ):
+                self._remember_published(live, attempt, label)
+                return
             if label in _OUTAGE_RESULTS:
                 live.outage_attempt = attempt
                 live.last_result = label
@@ -778,7 +777,7 @@ class TokenStore:
                 return
             concurrent_outage = live.outage_attempt is not None and not after
             concurrent_rejection = live.last_result in _ACTIONABLE_RESULTS and not after
-            if (concurrent_outage and label in {"ok", "cancelled"} | _ACTIONABLE_RESULTS) or (
+            if (concurrent_outage and label in {"ok", "cancelled"}) or (
                 concurrent_rejection and label in {"ok", "cancelled"}
             ):
                 self._remember_published(live, attempt, label)
@@ -786,7 +785,7 @@ class TokenStore:
             if label == "cancelled" and live.last_result in _PROVIDER_RESULTS:
                 self._remember_published(live, attempt, label)
                 return
-            if live.outage_attempt is not None and after and label in {"ok"} | _ACTIONABLE_RESULTS:
+            if label in _ACTIONABLE_RESULTS or (after and label == "ok"):
                 live.outage_attempt = None
             live.last_result = label
             live.result_attempt = attempt

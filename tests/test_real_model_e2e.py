@@ -367,8 +367,10 @@ HTTPServer(("0.0.0.0", 8082), Handler).serve_forever()
 def real_model_stack(request: pytest.FixtureRequest):
     synthetic = getattr(request, "param", None) == "synthetic"
     if synthetic:
-        if is_ci_environment() or not docker or not _env_truthy(os.environ.get("OPR_SYNTHETIC_MODEL_E2E")):
-            pytest.skip("Set OPR_SYNTHETIC_MODEL_E2E=1 with Docker available (manual; not for CI)")
+        if not _env_truthy(os.environ.get("OPR_SYNTHETIC_MODEL_E2E")):
+            pytest.skip("Set OPR_SYNTHETIC_MODEL_E2E=1 to run with Docker and a local provider")
+        if docker is None:
+            pytest.fail("Docker is required for the synthetic provider test")
         upstream_key = "synthetic-key-never-sent-externally"
     else:
         reason = real_model_e2e_skip_reason()
