@@ -50,11 +50,15 @@ services:
       OPR_REVIEW_ORPHAN_TTL_SECONDS: "${OPR_REVIEW_ORPHAN_TTL_SECONDS:-7200}"
       OPR_REVIEW_REAPER_INTERVAL_SECONDS: "${OPR_REVIEW_REAPER_INTERVAL_SECONDS:-300}"
       OPR_MODEL_PROXY_BASE_URL: "${OPR_MODEL_PROXY_BASE_URL:-http://model-proxy:8081/v1}"
+      # Same file the proxy writes. Read-only so a stopped proxy still attributes
+      # the review. Review containers do not receive this volume.
+      PROXY_JOB_STATE_PATH: /var/lib/model-proxy/jobs.json
       DOCKER_HOST: unix:///var/run/docker.sock
     volumes:
       # High trust: this is the only service that mounts the Docker socket.
       - /var/run/docker.sock:/var/run/docker.sock
       - opr_checkouts:/var/opr/checkouts
+      - model_proxy_jobs:/var/lib/model-proxy:ro
     expose:
       - "8080"
     networks:

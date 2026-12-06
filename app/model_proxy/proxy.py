@@ -1319,6 +1319,26 @@ async def forward_responses(
         if discarded:
             store.refund_bytes_out(rec, discarded)
 
+    def _status_rejection() -> str:
+        """HTTP status that already classifies the attempt, before the body is read."""
+        if response.status_code < 300:
+            return ""
+        label, _outcome = classify_upstream_status(response.status_code)
+        return label
+
+    def _keep_status_rejection(body_failure: str) -> Response | None:
+        """Record a body-read failure without replacing a known HTTP rejection."""
+        known = _status_rejection()
+        if not known:
+            return None
+        metrics.UPSTREAM_ERRORS.labels(kind=body_failure).inc()
+        _finish(known)
+        return Response(
+            status_code=response.status_code,
+            content=_fit_generated_body(store, rec, error_body(known, known)),
+            media_type="application/json",
+        )
+
     try:
         while True:
             try:
@@ -1326,18 +1346,21 @@ async def forward_responses(
             except TimeoutError as exc:
                 kind = str(exc) or "timeout"
                 _release_buffered()
-                if kind == "idle":
-                    _finish("idle_timeout", error_kind="idle_timeout")
-                    return Response(
-                        status_code=504,
-                        content=_fit_generated_body(store, rec, error_body("idle_timeout", "idle_timeout")),
-                        media_type="application/json",
-                    )
                 if kind == "expired":
                     metrics.REQUESTS.labels(result="expired").inc()
                     return Response(
                         status_code=401,
                         content='{"error":"expired"}',
+                        media_type="application/json",
+                    )
+                kept = _keep_status_rejection("idle_timeout" if kind == "idle" else "timeout")
+                if kept is not None:
+                    return kept
+                if kind == "idle":
+                    _finish("idle_timeout", error_kind="idle_timeout")
+                    return Response(
+                        status_code=504,
+                        content=_fit_generated_body(store, rec, error_body("idle_timeout", "idle_timeout")),
                         media_type="application/json",
                     )
                 _finish("upstream_timeout", error_kind="timeout")
@@ -1349,6 +1372,9 @@ async def forward_responses(
             except httpx.HTTPError as exc:
                 _release_buffered()
                 error, fail_kind, status_code, metric_kind = classify_transport(exc)
+                kept = _keep_status_rejection(metric_kind)
+                if kept is not None:
+                    return kept
                 _finish(error, error_kind=metric_kind)
                 logger.info("model_proxy upstream error kind=%s job_id=%s", type(exc).__name__, rec.job_id)
                 return Response(

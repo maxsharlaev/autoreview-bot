@@ -284,6 +284,36 @@ def test_run_review_job_ignores_proxy_shaped_text_without_an_outcome(staged, log
     assert excinfo.value.code == "CODEX_UNAVAILABLE"
 
 
+def test_read_proxy_job_result_uses_the_state_file_when_the_proxy_is_down(tmp_path, monkeypatch) -> None:
+    """AR51-001: a stopped proxy still attributes the review from its outcome file."""
+    import time
+
+    from app.launcher.jobs import read_proxy_job_result
+    from app.model_proxy.tokens import TokenStore
+
+    token = "opr_job_" + "a" * 24
+    job_id = "j" * 32
+    path = tmp_path / "jobs.json"
+    path.write_text(
+        json.dumps(
+            {
+                TokenStore.hash_token(token): {
+                    "job_id": job_id,
+                    "expires_at": time.time() + 60,
+                    "last_result": "upstream_5xx",
+                },
+                "not-the-bearer": {"job_id": job_id, "expires_at": time.time() + 60, "last_result": "ok"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PROXY_JOB_STATE_PATH", str(path))
+    monkeypatch.setenv("OPR_MODEL_PROXY_BASE_URL", "http://127.0.0.1:1/v1")
+    assert read_proxy_job_result(job_id, token, timeout_s=0.2) == "upstream_5xx"
+    assert read_proxy_job_result("k" * 32, token, timeout_s=0.2) == ""
+    assert token not in path.read_text(encoding="utf-8")
+
+
 def test_run_review_job_keeps_byte_limit_over_an_http_envelope(staged, monkeypatch) -> None:
     """Reviewed 503 text does not turn an authenticated byte limit into an outage."""
     from app.services.constants import CODEX_UNAVAILABLE

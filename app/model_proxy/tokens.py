@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.model_proxy import metrics
 from app.model_proxy.settings import ProxySettings
 
 logger = logging.getLogger(__name__)
@@ -80,6 +81,7 @@ class TokenStore:
         self._by_hash: dict[str, JobTokenRecord] = {}
         self._by_job: dict[str, str] = {}  # job_id -> token_hash
         self._load_state()
+        self._probe_state_dir()
 
     def _state_path(self) -> str:
         return (getattr(self._settings, "job_state_path", "") or "").strip()
@@ -149,7 +151,22 @@ class TokenStore:
             tmp.write_text(json.dumps(payload), encoding="utf-8")
             os.replace(tmp, dest)
         except OSError:
-            logger.warning("model_proxy job state write failed path=%s", path)
+            metrics.JOB_STATE_WRITE_FAILURES.inc()
+            logger.error("model_proxy job state write failed path=%s", path)
+
+    def _probe_state_dir(self) -> None:
+        """Report a configured directory the process cannot write (AR51-001)."""
+        path = self._state_path()
+        if not path:
+            return
+        parent = Path(path).parent
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            if not os.access(parent, os.W_OK):
+                raise OSError("job state directory is not writable")
+        except OSError:
+            metrics.JOB_STATE_WRITE_FAILURES.inc()
+            logger.error("model_proxy job state directory is not writable path=%s", path)
 
     def _drop_record(self, rec: JobTokenRecord) -> None:
         """Remove ``rec`` and signal waiters. Caller holds ``_lock``."""
@@ -378,9 +395,9 @@ class TokenStore:
         """Remember the latest terminal result for this job (AR51-046 / AR51-041).
 
         ``byte_limit`` sticks against ``ok`` and ``cancelled`` on the same
-        attempt. A provider diagnostic sticks against a later sibling
-        ``cancelled``: that shutdown must not erase the failure that ended the
-        review (AR51-046). A later provider result still replaces ``cancelled``.
+        attempt. A provider diagnostic sticks against a later sibling ``ok`` or
+        ``cancelled``: that completion must not erase the failure that ended
+        the review (AR51-046). A later provider result still replaces either.
         """
         label = (result or "").strip()
         if not label:
@@ -391,7 +408,7 @@ class TokenStore:
                 return
             if live.last_result == "byte_limit" and label in {"ok", "cancelled"}:
                 return
-            if label == "cancelled" and live.last_result in _PROVIDER_RESULTS:
+            if label in {"ok", "cancelled"} and live.last_result in _PROVIDER_RESULTS:
                 return
             live.last_result = label
             self._persist_locked()

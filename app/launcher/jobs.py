@@ -92,10 +92,38 @@ def read_proxy_job_result(job_id: str, proxy_token: str, *, timeout_s: float = 1
         ValueError,
         http.client.HTTPException,
     ):
-        return ""
+        # The proxy process is down. The outcome file is written by that
+        # process and is not the review log (AR51-001).
+        return _read_persisted_job_result(job_id, proxy_token)
     if not isinstance(payload, dict):
         return ""
     result = payload.get("result")
+    return result.strip() if isinstance(result, str) else ""
+
+
+def _read_persisted_job_result(job_id: str, proxy_token: str) -> str:
+    """Outcome row for this bearer, or ``""`` when the file is missing or stale."""
+    path = os.environ.get("PROXY_JOB_STATE_PATH", "").strip()
+    token = (proxy_token or "").strip()
+    if not path or not token.startswith("opr_job_"):
+        return ""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    from app.model_proxy.tokens import TokenStore
+
+    item = data.get(TokenStore.hash_token(token))
+    if not isinstance(item, dict) or str(item.get("job_id") or "") != job_id:
+        return ""
+    try:
+        if float(item.get("expires_at") or 0) <= time.time():
+            return ""
+    except (TypeError, ValueError):
+        return ""
+    result = item.get("last_result")
     return result.strip() if isinstance(result, str) else ""
 
 

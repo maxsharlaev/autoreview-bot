@@ -1867,6 +1867,61 @@ def test_sse_401_transport_error_stays_an_auth_rejection(monkeypatch: pytest.Mon
     assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
 
 
+def test_stalled_json_401_stays_an_auth_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-078: a JSON 401 whose body stalls or resets is not a provider outage."""
+    from app.launcher.jobs import apply_proxy_job_result
+    from app.services.constants import CODEX_AUTH, CODEX_UPSTREAM_UNAVAILABLE
+
+    metrics.reset_model_health_for_tests()
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 1
+    before_auth = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth")
+    before_idle = _sample(metrics.REQUESTS, result="idle_timeout")
+    before_idle_err = _sample(metrics.UPSTREAM_ERRORS, kind="idle_timeout")
+
+    class _Stall(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                401,
+                headers={"content-type": "application/json"},
+                stream=_StallAfterByte(b""),
+            )
+
+    status, body = _post(
+        monkeypatch,
+        _Stall(),
+        jid="u" * 32,
+        PROXY_STREAM_IDLE_TIMEOUT_SECONDS="0.4",
+    )
+    assert status == 401
+    assert b'"error": "upstream_auth"' in body
+    assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "upstream_auth") == CODEX_AUTH
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth") == before_auth + 1
+    assert _sample(metrics.REQUESTS, result="idle_timeout") == before_idle
+    assert _sample(metrics.UPSTREAM_ERRORS, kind="idle_timeout") == before_idle_err + 1
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+
+    metrics.note_model_attempt("upstream_reset", 0.01)
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 1
+    before_reset = _sample(metrics.REQUESTS, result="upstream_reset")
+    before_reset_err = _sample(metrics.UPSTREAM_ERRORS, kind="connection_reset")
+
+    class _Reset(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                401,
+                headers={"content-type": "application/json"},
+                stream=_StallAfterByte(b"{", httpx.ReadError("reset")),
+            )
+
+    status, body = _post(monkeypatch, _Reset(), jid="w" * 32)
+    assert status == 401
+    assert b'"error": "upstream_auth"' in body
+    assert _sample(metrics.REQUESTS, result="upstream_reset") == before_reset
+    assert _sample(metrics.UPSTREAM_ERRORS, kind="connection_reset") == before_reset_err + 1
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+
+
 def test_sse_401_server_error_body_stays_an_auth_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
     """A 401 stream whose SSE body says server_error must not page as an outage."""
     metrics.reset_model_health_for_tests()

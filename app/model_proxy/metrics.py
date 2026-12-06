@@ -36,6 +36,10 @@ TOKEN_ISSUE = Counter(
     "Job token issue outcomes",
     ["result"],
 )
+JOB_STATE_WRITE_FAILURES = Counter(
+    "model_proxy_job_state_write_failures_total",
+    "Failed writes of the on-disk job outcome file",
+)
 ACTIVE_JOBS = Gauge(
     "model_proxy_active_jobs",
     "Active (non-expired) job tokens",

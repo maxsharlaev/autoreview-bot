@@ -459,8 +459,20 @@ def test_refund_and_try_consume_out_is_atomic() -> None:
     store.note_result(later, "cancelled")
     store.note_result(later, "upstream_5xx")
     assert later.last_result == "upstream_5xx"
+    store.note_result(later, "ok")
+    assert later.last_result == "upstream_5xx"
+    issued_ok = store.issue(job_id="o" * 32, timeout_seconds=60)
+    completed = store.resolve(issued_ok.token)
+    assert completed is not None
+    assert store.begin_request(completed, body_len=0) is None
+    store.note_result(completed, "ok")
+    store.note_result(completed, "upstream_5xx")
+    assert completed.last_result == "upstream_5xx"
+    store.note_result(completed, "ok")
+    assert completed.last_result == "upstream_5xx"
     store.end_request(rec)
     store.end_request(later)
+    store.end_request(completed)
 
 
 def test_job_outcome_survives_a_new_process(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -483,6 +495,45 @@ def test_job_outcome_survives_a_new_process(monkeypatch: pytest.MonkeyPatch, tmp
         )
         assert outcome.status_code == 200
         assert outcome.json() == {"result": "upstream_5xx"}
+
+
+def test_unwritable_job_state_directory_is_counted(tmp_path, caplog: pytest.LogCaptureFixture) -> None:
+    """AR51-001: a root-owned volume must not fail the write in silence."""
+    from app.model_proxy import metrics
+    from app.model_proxy.settings import ProxySettings
+    from app.model_proxy.tokens import TokenStore
+
+    parent = tmp_path / "ro"
+    parent.mkdir()
+    parent.chmod(0o500)
+    try:
+        before = float(metrics.JOB_STATE_WRITE_FAILURES._value.get())
+        with caplog.at_level("ERROR"):
+            TokenStore(
+                ProxySettings(
+                    issuer_token="x" * 32,
+                    default_upstream_key="sk",
+                    owner_upstream_keys={},
+                    legacy_owner_upstream_keys={},
+                    upstream_host="api.openai.com",
+                    upstream_scheme="https",
+                    provider="openai",
+                    max_review_timeout_seconds=600,
+                    token_grace_seconds=0,
+                    token_first_use_ttl_seconds=120,
+                    max_body_bytes=1000,
+                    max_requests_per_job=100,
+                    max_bytes_per_job=100,
+                    max_concurrent_per_job=10,
+                    stream_idle_timeout_seconds=5.0,
+                    upstream_timeout_seconds=5.0,
+                    job_state_path=str(parent / "jobs.json"),
+                )
+            )
+        assert float(metrics.JOB_STATE_WRITE_FAILURES._value.get()) == before + 1
+        assert any("not writable" in rec.message for rec in caplog.records)
+    finally:
+        parent.chmod(0o700)
 
 
 # ---------------------------------------------------------------------------
