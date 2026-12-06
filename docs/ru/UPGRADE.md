@@ -16,6 +16,11 @@
 
 Конфигурация остаётся совместимой: у новых ключей есть значения по умолчанию, сохраняющие прежнее поведение, а неизвестные ключи верхнего уровня YAML игнорируются. После изменения `config.yaml` или `.env` перезапустите API и worker.
 
+<!-- section: model-proxy-monitoring -->
+## Мониторинг model-proxy
+
+В общем scrape-фрагменте остались цели API и worker. При обновлении стека с backend `container` и внешним Prometheus подключите [prometheus-scrape-model-proxy.yml](../../observability/prometheus-scrape-model-proxy.yml) и добавьте [alerts-model-proxy.yml](../../observability/alerts-model-proxy.yml) в `rule_files` за одну перезагрузку. Оставьте один scrape job `open-pr-review-model-proxy`. Проверьте, что цель прокси в состоянии **UP**, а правило `OpenPrReviewModelProxyDown` есть в **Status → Rules**. При `in_process` достаточно общих фрагментов.
+
 <!-- section: shell-scripts-lf-on-windows -->
 ## Shell-скрипты должны оставаться LF (checkout на Windows)
 

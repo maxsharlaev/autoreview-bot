@@ -107,6 +107,25 @@ class TokenPersistError(RuntimeError):
     """The job-state file was not replaced. Do not hand out the new bearer."""
 
 
+def _sync_parent(path: Path) -> None:
+    """Commit directory entry changes on POSIX filesystems."""
+    if os.name != "nt":
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _replace_synced(path: Path, contents: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as handle:
+        handle.write(contents)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
 class TokenStore:
     """Hashed job tokens. A configured state file reloads them after a process restart."""
 
@@ -121,6 +140,8 @@ class TokenStore:
         self._checkpoint_gate = threading.Lock()
         self._journal_seq = 0
         self._snapshot_seq = 0
+        self._durable_snapshot_seq = 0
+        self._journal_entry_synced = False
         # None until a snapshot file supplies ``_seq``. A sidecar alone is stale
         # if the jobs file was replaced and the process died before the sidecar.
         self._embedded_seq: int | None = None
@@ -141,13 +162,17 @@ class TokenStore:
         try:
             raw = Path(path).read_text(encoding="utf-8")
             data = json.loads(raw)
-        except (OSError, json.JSONDecodeError, ValueError, UnicodeError):
+        except FileNotFoundError:
             return
+        except (OSError, ValueError) as exc:
+            raise TokenPersistError(f"cannot load model-proxy job snapshot: {path}") from exc
         if not isinstance(data, dict):
-            return
-        embedded = data.get("_seq")
-        if isinstance(embedded, int) and not isinstance(embedded, bool):
-            self._embedded_seq = max(0, embedded)
+            raise TokenPersistError(f"invalid model-proxy job snapshot: {path}")
+        if "_seq" in data:
+            embedded = data["_seq"]
+            if type(embedded) is not int or embedded < 0:
+                raise TokenPersistError(f"invalid model-proxy job snapshot watermark: {path}")
+            self._embedded_seq = embedded
         now = time.time()
         for token_hash, item in data.items():
             if token_hash == "_seq" or not isinstance(token_hash, str) or not isinstance(item, dict):
@@ -215,7 +240,7 @@ class TokenStore:
                 base = 0
             except (OSError, ValueError) as exc:
                 raise TokenPersistError(f"cannot read model-proxy journal watermark: {seq_file}") from exc
-        self._snapshot_seq = max(0, base)
+        self._snapshot_seq = self._durable_snapshot_seq = max(0, base)
         high = self._snapshot_seq
         try:
             text = journal.read_text(encoding="utf-8")
@@ -274,7 +299,7 @@ class TokenStore:
         """Drop journal lines already included in snapshot ``seq``. Caller holds ``_io_lock``."""
         try:
             text = journal.read_text(encoding="utf-8")
-        except OSError:
+        except FileNotFoundError:
             return
         kept: list[str] = []
         for line in text.splitlines():
@@ -288,9 +313,10 @@ class TokenStore:
             if line_seq > seq:
                 kept.append(line)
         data = ("\n".join(kept) + "\n") if kept else ""
-        tmp = journal.with_suffix(journal.suffix + ".tmp")
-        tmp.write_text(data, encoding="utf-8")
-        os.replace(tmp, journal)
+        self._journal_entry_synced = False
+        _replace_synced(journal, data)
+        _sync_parent(journal)
+        self._journal_entry_synced = True
 
     def _write_snapshot(self, path: str, payload: dict[str, dict[str, object]], seq: int) -> bool:
         """Replace the state file. Does not take ``_lock``.
@@ -312,23 +338,17 @@ class TokenStore:
                 if seq < self._snapshot_seq:
                     return True
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                tmp = dest.with_suffix(dest.suffix + ".tmp")
-                with tmp.open("w", encoding="utf-8") as handle:
-                    handle.write(json.dumps(document))
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp, dest)
+                _replace_synced(dest, json.dumps(document))
                 replaced = True
                 self._snapshot_seq = seq
-                seq_tmp = seq_file.with_suffix(seq_file.suffix + ".tmp")
-                with seq_tmp.open("w", encoding="utf-8") as handle:
-                    handle.write(str(seq))
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(seq_tmp, seq_file)
+                # Old journal entries remain usable until the snapshot's
+                # directory entry is durable. The snapshot embeds its watermark.
+                _sync_parent(dest)
+                self._durable_snapshot_seq = seq
+                _replace_synced(seq_file, str(seq))
                 self._filter_journal(journal, seq)
             return True
-        except OSError:
+        except (OSError, UnicodeError):
             metrics.JOB_STATE_WRITE_FAILURES.inc()
             logger.error("model_proxy job state write failed path=%s", path)
             if replaced:
@@ -431,13 +451,16 @@ class TokenStore:
         line = f"{seq} {token_hash} {int(delta)}\n"
         try:
             with self._io_lock:
-                if seq <= self._snapshot_seq:
+                if seq <= self._durable_snapshot_seq:
                     return True
                 journal.parent.mkdir(parents=True, exist_ok=True)
                 with journal.open("a", encoding="utf-8") as handle:
                     handle.write(line)
                     handle.flush()
                     os.fsync(handle.fileno())
+                if not self._journal_entry_synced:
+                    _sync_parent(journal)
+                    self._journal_entry_synced = True
             return True
         except OSError:
             metrics.JOB_STATE_WRITE_FAILURES.inc()
@@ -720,8 +743,8 @@ class TokenStore:
         """Remember the outcome of one attempt (AR51-046 / AR51-041).
 
         ``byte_limit`` and ``persist_failed`` stick against ``ok`` and
-        ``cancelled``. A quota or authentication rejection takes precedence
-        among overlapping attempts. A retry opened after a failure can
+        ``cancelled``. A known provider rejection takes precedence over a
+        transport error from an overlapping attempt. A retry opened after a failure can
         recover it. Cleanup from an older attempt preserves that recovery.
         A later local cap can become the job outcome.
         """
@@ -753,11 +776,12 @@ class TokenStore:
             ):
                 self._remember_published(live, attempt, label)
                 return
-            if live.last_result in {"byte_limit", "persist_failed"} and label in {"ok", "cancelled"}:
-                return
+            if live.last_result in {"byte_limit", "persist_failed"}:
+                if label in {"ok", "cancelled"} or (live.result_attempt is not None and attempt < live.result_attempt):
+                    return
             if not after and (
-                (live.last_result in _TERMINAL_REJECTIONS and label in _OUTAGE_RESULTS | {"upstream_rate_limit"})
-                or (live.last_result in _OUTAGE_RESULTS and label == "upstream_rate_limit")
+                (live.last_result in _TERMINAL_REJECTIONS and label == "upstream_rate_limit")
+                or (live.last_result in _ACTIONABLE_RESULTS and label in _OUTAGE_RESULTS)
             ):
                 self._remember_published(live, attempt, label)
                 return

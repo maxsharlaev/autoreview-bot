@@ -250,6 +250,8 @@ async def catch_all(full_path: str, request: Request) -> Response:
         keep_slot.set_result(limit_err is None)
     if limit_err:
         metrics.REQUESTS.labels(result=limit_err).inc()
+        if limit_err in {"byte_limit", "persist_failed"}:
+            await asyncio.to_thread(store.note_result, rec, limit_err)
         if limit_err == "persist_failed":
             code = 503
         elif limit_err in {"request_limit", "byte_limit", "concurrency_limit"}:
@@ -285,6 +287,8 @@ async def catch_all(full_path: str, request: Request) -> Response:
         byte_err = await asyncio.to_thread(store.record_bytes_in, rec, len(body))
         if byte_err:
             metrics.REQUESTS.labels(result=byte_err).inc()
+            if byte_err in {"byte_limit", "persist_failed"}:
+                await asyncio.to_thread(store.note_result, rec, byte_err)
             if byte_err == "persist_failed":
                 code = 503
             elif byte_err == "byte_limit":

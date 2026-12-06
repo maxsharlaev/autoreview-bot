@@ -208,8 +208,9 @@ Webhook GitHub App (или репозитория) на `/api/v1/pull-request`. 
 
 1. Prometheus: влейте [observability/prometheus-scrape.yml](../../observability/prometheus-scrape.yml). API: `api:8000` (или host/IP при скрейпинге снаружи Docker-сети). Worker: Prometheus должен быть в Docker-сети стека (или иметь явную маршрутизацию в неё); job worker'а находит все реплики через `dns_sd_configs` по имени сервиса `worker`. Чтобы скрейпить worker с хоста, добавьте `docker-compose.override.yml` с `ports: ["127.0.0.1:9100:9100"]` для `worker` (см. [UPGRADE.md](UPGRADE.md)); тогда worker нельзя масштабировать. Оставьте имена job `open-pr-review-api` / `open-pr-review-worker`.
 2. Правила: [observability/alerts.yml](../../observability/alerts.yml): `OpenPrReviewWorkerDown`, `OpenPrReviewWorkerTargetDown`, `OpenPrReviewApiDown`, `OpenPrReviewCodexQuota`, `OpenPrReviewQueueNotDraining`, `OpenPrReviewStaleReviews`.
-3. Grafana: импортируйте [observability/grafana/dashboards/autoreview-bot.json](../../observability/grafana/dashboards/autoreview-bot.json). UID datasource'ов по умолчанию — `prometheus` и `loki`; направьте их на свои.
-4. Логи: ваш агент (Promtail/Alloy) читает stdout `api` и `worker`. Compose задаёт `OPEN_PR_REVIEW_SERVICE` (`api` / `worker`), которое попадает в поле `service` JSON-логов (`LOG_FORMAT=json`). Клиента Loki в сервисе нет; панель логов дашборда остаётся пустой, пока ваш агент не отправляет логи в Loki.
+3. Для backend `container` также добавьте [prometheus-scrape-model-proxy.yml](../../observability/prometheus-scrape-model-proxy.yml) в `scrape_configs` и [alerts-model-proxy.yml](../../observability/alerts-model-proxy.yml) в `rule_files` рядом с общими правилами. После перезагрузки Prometheus проверьте `up{job="open-pr-review-model-proxy"} == 1` и наличие правила `OpenPrReviewModelProxyDown` в **Status → Rules**. При `in_process` эти два файла пропустите.
+4. Grafana: импортируйте [observability/grafana/dashboards/autoreview-bot.json](../../observability/grafana/dashboards/autoreview-bot.json). UID datasource'ов по умолчанию — `prometheus` и `loki`; направьте их на свои.
+5. Логи: ваш агент (Promtail/Alloy) читает stdout `api` и `worker`. Compose задаёт `OPEN_PR_REVIEW_SERVICE` (`api` / `worker`), которое попадает в поле `service` JSON-логов (`LOG_FORMAT=json`). Клиента Loki в сервисе нет; панель логов дашборда остаётся пустой, пока ваш агент не отправляет логи в Loki.
 
 `GET /api/v1/ops/status` (Bearer `REVIEW_API_KEY`) даёт снимок очереди без Grafana.
 
@@ -239,6 +240,8 @@ API `202`, но комментария нет: [TROUBLESHOOTING.md](TROUBLESHOOT
 ## Manual real-model E2E (opt-in)
 
 Happy-path проверка, что ревью через backend **container** + **model-proxy** завершается с реальной upstream-моделью. Skipped unless you set `OPR_REAL_MODEL_E2E=1`. **Never runs in CI** (forced skip when a standard CI indicator is set — `CI`, `GITHUB_ACTIONS`, `JENKINS_URL`, `TF_BUILD`, `TEAMCITY_VERSION`, `GITLAB_CI`, `BUILDKITE`, `CIRCLECI` — even with the flag; CI stays green without any model key).
+
+GitHub Actions проверяет SSE на локальном имитаторе провайдера с закреплённым образом ревью. На коммите `906eecf` обе проверки прошли: при исчерпании квоты Codex сделал один запрос, а при ошибке сервера повторил запрос. [Лог CI](https://github.com/maxsharlaev/autoreview-bot/actions/runs/47649850117/job/146083131616#step:7:1)
 
 <!-- section: real-model-e2e-prerequisites -->
 ### Prerequisites

@@ -50,16 +50,25 @@ class BufferedProviderResponse(Response):
             await response(scope, receive, send)
             return
 
+        body_started = False
+
         async def send_authorized(message):
-            if message["type"] == "http.response.body" and not self._store.still_valid(self._record):
-                await self.discard()
-                metrics.REQUESTS.labels(result="expired").inc()
-                # Headers may already include a Content-Length. Abort the
-                # response instead of emitting a body of a different length.
-                raise ConnectionAbortedError("job authorization expired during response send")
+            nonlocal body_started
+            if message["type"] == "http.response.body":
+                if not self._store.still_valid(self._record):
+                    metrics.REQUESTS.labels(result="expired").inc()
+                    # The started response may have a nonzero Content-Length.
+                    raise ConnectionAbortedError("job authorization expired during response send")
+                body_started = True
             await send(message)
 
-        await super().__call__(scope, receive, send_authorized)
+        try:
+            await super().__call__(scope, receive, send_authorized)
+        finally:
+            if not body_started:
+                refund = asyncio.create_task(self.discard())
+                _track_settlement(refund)
+                await asyncio.shield(refund)
 
 
 class _OwnedStreamingResponse(StreamingResponse):
@@ -1148,36 +1157,19 @@ async def forward_responses(
             """
             nonlocal result_label
             terminal = seen.terminal
+            label = seen.error_result
+            if terminal == "error" and label not in _TRUSTED_SSE:
+                # Generic client errors can be followed by a valid completion.
+                return False
+            if not stream_open:
+                if terminal not in {"error", "response.failed"}:
+                    return False
+                if response.status_code == 429 and label == "upstream_quota":
+                    result_label = label
+                return result_label in _TRUSTED_SSE
             if terminal == "error":
-                # Only supported string-classified labels end the stream.
-                # Generic upstream_status / empty labels stay non-terminal so a
-                # later completion can still arrive (AR51-057 / security).
-                label = seen.error_result
-                if label not in {
-                    "upstream_rate_limit",
-                    "upstream_quota",
-                    "upstream_auth",
-                    "upstream_5xx",
-                }:
-                    return False
-                if not stream_open:
-                    # Non-2xx stays on the HTTP status. The one same-family
-                    # refinement is 429 rate_limit → quota (AR51-054). A 401
-                    # body that says server_error must not become an outage.
-                    if (
-                        response.status_code == 429
-                        and result_label == "upstream_rate_limit"
-                        and label == "upstream_quota"
-                    ):
-                        result_label = "upstream_quota"
-                        return True
-                    if result_label in _TRUSTED_SSE:
-                        return True
-                    return False
                 result_label = label
                 return True
-            if not stream_open:
-                return False
             if terminal == "response.completed":
                 result_label = "ok"
                 return True
@@ -1429,7 +1421,6 @@ async def forward_responses(
                     metrics.REQUESTS.labels(result=result_label).inc()
                 else:
                     metrics.note_model_attempt(result_label, time.monotonic() - started)
-                await _durable_note(store, rec, result_label, attempt_id)
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 logger.info(
                     "model_proxy outcome job_id=%s kind=%s duration_ms=%s",
@@ -1438,6 +1429,9 @@ async def forward_responses(
                     elapsed_ms,
                 )
                 metrics.ACTIVE_JOBS.set(store.active_job_count())
+                publication = asyncio.create_task(_durable_note(store, rec, result_label, attempt_id))
+                _track_settlement(publication)
+                await asyncio.shield(publication)
 
     if response.status_code >= 500:
         # Codex only classifies the body it can log. Keep the status, replace the body

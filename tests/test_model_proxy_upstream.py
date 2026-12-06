@@ -1815,8 +1815,10 @@ def test_byte_limit_mid_json_line_still_emits_dispatchable_error(
     assert _sample(metrics.REQUESTS, result="byte_limit") >= 1
 
 
+@pytest.mark.parametrize("nested", [False, True])
 def test_sse_429_quota_body_is_not_counted_as_rate_limit(
     monkeypatch: pytest.MonkeyPatch,
+    nested: bool,
 ) -> None:
     """AR51-054: HTTP 429 + SSE insufficient_quota must record quota, not rate_limit."""
     metrics.reset_model_health_for_tests()
@@ -1827,6 +1829,13 @@ def test_sse_429_quota_body_is_not_counted_as_rate_limit(
         b'data: {"type":"error","error":{"type":"insufficient_quota",'
         b'"code":"insufficient_quota","message":"exceeded your current quota"}}\n\n'
     )
+
+    if nested:
+        frame = (
+            b"event: response.failed\ndata: "
+            b'{"type":"response.failed","response":{"status":"failed",'
+            b'"error":{"code":"insufficient_quota","message":"quota exceeded"}}}\n\n'
+        )
 
     class _Transport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -3110,5 +3119,92 @@ async def test_cancel_during_upstream_close_still_releases_slot(
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+            await client.app.state.http.aclose()
+            client.app.state.http = old
+
+
+def test_local_upload_cap_updates_job_outcome_after_provider_outage(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.launcher.jobs import apply_proxy_job_result
+    from app.services.constants import CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE
+
+    with _open_proxy(monkeypatch, PROXY_MAX_BYTES_PER_JOB="400", PROXY_MAX_BODY_BYTES="400") as client:
+        old = _rebind_upstream(
+            client,
+            http=httpx.AsyncClient(transport=_Status(503, b'{"error":"server error"}')),
+        )
+        token = _issue(client, "upload-cap")
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        try:
+            assert client.post("/v1/responses", headers=headers, content=b'{"model":"x"}').status_code == 503
+            url = "/internal/jobs/upload-cap/outcome"
+            assert client.get(url, headers=headers).json()["result"] == "upstream_5xx"
+            response = client.post("/v1/responses", headers=headers, content=b'{"pad":"' + b"x" * 360 + b'"}')
+            assert response.status_code == 429 and response.json() == {"error": "byte_limit"}
+            result = client.get(url, headers=headers).json()["result"]
+            assert result == "byte_limit"
+            assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, result) == CODEX_UNAVAILABLE
+        finally:
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
+            client.app.state.http = old
+
+
+@pytest.mark.asyncio
+async def test_asgi_task_group_disconnect_after_terminal_still_logs_outcome(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    terminal = _terminal_frame("response.completed")
+    close_started = asyncio.Event()
+    delivered = asyncio.Event()
+
+    class _WaitForDisconnect(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield terminal
+
+        async def aclose(self):
+            close_started.set()
+            await asyncio.Event().wait()
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_WaitForDisconnect())
+
+    jid = "terminal-disconnect"
+    body = b'{"stream":true}'
+    with _open_proxy(monkeypatch) as client:
+        old = _rebind_upstream(client, http=httpx.AsyncClient(transport=_Transport()))
+        token = _issue(client, jid)
+        path = "/v1/responses"
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": [(b"authorization", f"Bearer {token}".encode()), (b"host", b"test")],
+        }
+        pending = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive():
+            if pending:
+                return pending.pop()
+            await delivered.wait()
+            await close_started.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message.get("body") == terminal:
+                delivered.set()
+
+        try:
+            with caplog.at_level(logging.INFO, logger="app.model_proxy.proxy"):
+                await asyncio.wait_for(client.app(scope, receive, send), timeout=5)
+            assert delivered.is_set() and close_started.is_set()
+            assert sum(f"model_proxy outcome job_id={jid} kind=ok " in r.message for r in caplog.records) == 1
+        finally:
             await client.app.state.http.aclose()
             client.app.state.http = old
