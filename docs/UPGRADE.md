@@ -19,7 +19,7 @@ Configuration stays compatible: new keys have defaults that keep the previous be
 <!-- section: model-proxy-monitoring -->
 ## Model-proxy monitoring
 
-The shared scrape fragment contains only the API and worker targets. When upgrading a container deployment with an external Prometheus, merge [prometheus-scrape-model-proxy.yml](../observability/prometheus-scrape-model-proxy.yml) and add [alerts-model-proxy.yml](../observability/alerts-model-proxy.yml) to `rule_files` in the same reload. Keep a single `open-pr-review-model-proxy` scrape job. Verify the proxy target is **UP** and `OpenPrReviewModelProxyDown` appears under **Status → Rules**. In-process deployments keep the shared fragments only.
+The shared scrape fragment contains only the API and worker targets. When upgrading a `container` deployment with an external Prometheus, merge [prometheus-scrape-model-proxy.yml](../observability/prometheus-scrape-model-proxy.yml) and add [alerts-model-proxy.yml](../observability/alerts-model-proxy.yml) to `rule_files` in the same reload. Keep a single `open-pr-review-model-proxy` scrape job. Verify the proxy target is **UP** and `OpenPrReviewModelProxyDown` appears under **Status → Rules**. With `in_process`, use the shared fragments.
 
 <!-- section: shell-scripts-lf-on-windows -->
 ## Shell scripts must stay LF (Windows checkouts)
