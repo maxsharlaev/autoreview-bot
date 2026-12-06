@@ -1,9 +1,6 @@
 """Codex CODEX_HOME policy: shell env isolation + execpolicy denylist.
 
-The review image pins Codex 0.172.0. Policy knobs were first confirmed on 0.164.0
-(and 0.165.x) and are still what a run writes. Production cutover through the
-isolated proxy still needs the operator smoke in docs/DEPLOY.md
-(``OPR_REAL_MODEL_E2E=1`` with default ``gpt-6.2-sol``):
+Codex 0.164.0 (and 0.165.x) supports:
 - ``shell_environment_policy`` in ``config.toml`` / ``-c`` (applies to agent-spawned
   commands, not Codex's own API client).
 - ``prefix_rule`` files under ``$CODEX_HOME/rules/`` (mainly gate commands that
@@ -311,9 +308,8 @@ def build_shell_environment_policy_toml(parent_env: Mapping[str, str]) -> str:
 
     Uses ``inherit = "core"`` (not ``none`` + ``set.PATH``): setting PATH in
     ``shell_environment_policy.set`` breaks Codex's Linux sandbox helper lookup
-    on 0.164.0; 0.172.0 still must not set PATH here. Core inherit keeps PATH
-    from the scrubbed process env; default excludes remove the model key from
-    agent children.
+    on 0.164.0. Core inherit keeps PATH from the scrubbed process env; default
+    excludes remove the model key from agent children.
     """
     set_pairs: list[str] = []
     for key in _SET_ENV_KEYS:

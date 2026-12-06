@@ -15,7 +15,13 @@ from app.logging_setup import configure_logging
 from app.model_proxy import metrics
 from app.model_proxy.auth import require_issuer_auth, resolve_job_bearer
 from app.model_proxy.providers import build_provider
-from app.model_proxy.proxy import _track_settlement, allowlist_check, forward_responses, read_bounded_body
+from app.model_proxy.proxy import (
+    BufferedProviderResponse,
+    _track_settlement,
+    allowlist_check,
+    forward_responses,
+    read_bounded_body,
+)
 from app.model_proxy.settings import ProxySettings, validate_settings
 from app.model_proxy.tokens import TokenPersistError, TokenStore
 from app.model_proxy.upstream_client import close_upstream_clients, lease_app_client, open_upstream_client
@@ -262,6 +268,7 @@ async def catch_all(full_path: str, request: Request) -> Response:
     # (b) this finally runs after a non-stream return / error / cancellation.
     slot_held = True
     refund_request = True
+    buffered: BufferedProviderResponse | None = None
     try:
         body, err = await read_bounded_body(
             request,
@@ -324,11 +331,23 @@ async def catch_all(full_path: str, request: Request) -> Response:
             # response releases the slot; non-stream leaves ownership here.
             if isinstance(resp, StreamingResponse):
                 slot_held = False
+            elif isinstance(resp, BufferedProviderResponse):
+                buffered = resp
             return resp
         finally:
             if not lease.owned_by_stream:
-                await lease.release()
+                try:
+                    await lease.release()
+                except BaseException:
+                    if buffered is not None:
+                        _track_settlement(asyncio.create_task(buffered.discard()))
+                    raise
     finally:
         if slot_held:
-            await asyncio.to_thread(store.end_request, rec, refund_request=refund_request)
+            try:
+                await asyncio.to_thread(store.end_request, rec, refund_request=refund_request)
+            except BaseException:
+                if buffered is not None:
+                    _track_settlement(asyncio.create_task(buffered.discard()))
+                raise
             metrics.ACTIVE_JOBS.set(store.active_job_count())

@@ -21,7 +21,7 @@ def test_codex_command_auto_runs_safe_and_rejects_dangerous() -> None:
         binary="codex",
         schema_path=Path("/tmp/schema.json"),
         output_path=Path("/tmp/out.json"),
-        model="gpt-6.2-sol",
+        model="gpt-5.6-sol",
     )
     assert cmd[cmd.index("--sandbox") + 1] == "read-only"
     assert cmd[cmd.index("--ask-for-approval") + 1] == "never"

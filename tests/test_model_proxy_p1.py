@@ -520,6 +520,18 @@ def test_refund_and_try_consume_out_is_atomic() -> None:
     assert race.last_result == "upstream_5xx"
     store.note_result(race, "ok", attempt=newer)
     assert race.last_result == "upstream_5xx"
+    for label in ("upstream_quota", "upstream_auth", "upstream_rate_limit"):
+        issued_rejection = store.issue(job_id="rejection", timeout_seconds=60)
+        rejection = store.resolve(issued_rejection.token)
+        assert rejection is not None
+        first, sibling = store.open_attempt(rejection), store.open_attempt(rejection)
+        store.note_result(rejection, "ok", attempt=sibling)
+        store.note_result(rejection, label, attempt=first)
+        store.note_result(rejection, "cancelled", attempt=sibling)
+        assert rejection.last_result == label
+        retry_attempt = store.open_attempt(rejection)
+        store.note_result(rejection, "ok", attempt=retry_attempt)
+        assert rejection.last_result == "ok"
     store.end_request(race)
 
 
@@ -667,7 +679,9 @@ def test_restored_row_without_budgets_is_not_authorized(tmp_path) -> None:
     assert store.resolve(token) is None
 
 
-def test_unwritable_job_state_directory_is_counted(tmp_path, caplog: pytest.LogCaptureFixture) -> None:
+def test_unwritable_job_state_directory_is_counted(
+    tmp_path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """AR51-001: a root-owned volume must not fail the write in silence."""
     from app.model_proxy import metrics
     from app.model_proxy.settings import ProxySettings
@@ -675,35 +689,32 @@ def test_unwritable_job_state_directory_is_counted(tmp_path, caplog: pytest.LogC
 
     parent = tmp_path / "ro"
     parent.mkdir()
-    parent.chmod(0o500)
-    try:
-        before = float(metrics.JOB_STATE_WRITE_FAILURES._value.get())
-        with caplog.at_level("ERROR"):
-            TokenStore(
-                ProxySettings(
-                    issuer_token="x" * 32,
-                    default_upstream_key="sk",
-                    owner_upstream_keys={},
-                    legacy_owner_upstream_keys={},
-                    upstream_host="api.openai.com",
-                    upstream_scheme="https",
-                    provider="openai",
-                    max_review_timeout_seconds=600,
-                    token_grace_seconds=0,
-                    token_first_use_ttl_seconds=120,
-                    max_body_bytes=1000,
-                    max_requests_per_job=100,
-                    max_bytes_per_job=100,
-                    max_concurrent_per_job=10,
-                    stream_idle_timeout_seconds=5.0,
-                    upstream_timeout_seconds=5.0,
-                    job_state_path=str(parent / "jobs.json"),
-                )
+    monkeypatch.setattr("app.model_proxy.tokens.os.access", lambda path, mode: False)
+    before = float(metrics.JOB_STATE_WRITE_FAILURES._value.get())
+    with caplog.at_level("ERROR"):
+        TokenStore(
+            ProxySettings(
+                issuer_token="x" * 32,
+                default_upstream_key="sk",
+                owner_upstream_keys={},
+                legacy_owner_upstream_keys={},
+                upstream_host="api.openai.com",
+                upstream_scheme="https",
+                provider="openai",
+                max_review_timeout_seconds=600,
+                token_grace_seconds=0,
+                token_first_use_ttl_seconds=120,
+                max_body_bytes=1000,
+                max_requests_per_job=100,
+                max_bytes_per_job=100,
+                max_concurrent_per_job=10,
+                stream_idle_timeout_seconds=5.0,
+                upstream_timeout_seconds=5.0,
+                job_state_path=str(parent / "jobs.json"),
             )
-        assert float(metrics.JOB_STATE_WRITE_FAILURES._value.get()) == before + 1
-        assert any("not writable" in rec.message for rec in caplog.records)
-    finally:
-        parent.chmod(0o700)
+        )
+    assert float(metrics.JOB_STATE_WRITE_FAILURES._value.get()) == before + 1
+    assert any("not writable" in rec.message for rec in caplog.records)
 
 
 def _budget_settings(path: str, *, max_requests: int = 2, max_bytes: int = 100):
@@ -969,7 +980,7 @@ def test_journal_failure_is_storage_not_a_byte_limit(monkeypatch: pytest.MonkeyP
                 content=b'{"model":"x"}',
             )
             assert response.status_code == 503, response.text
-            assert response.json()["error"] == "persist_failed"
+            assert response.content == b""
             outcome = client.get(
                 f"/internal/jobs/{jid}/outcome",
                 headers={"Authorization": f"Bearer {tok}"},
@@ -1018,9 +1029,12 @@ def test_stream_journal_failure_is_not_a_byte_limit_trailer(monkeypatch: pytest.
             ) as resp:
                 assert resp.status_code == 200
                 body = b"".join(resp.iter_bytes())
-            assert b'"error":"persist_failed"' in body
-            assert b'"error":"byte_limit"' not in body
-            assert b"data: hi" not in body
+            assert body == b""
+            store = client.app.state.store
+            restarted = TokenStore(store._settings)
+            rec = restarted.resolve(tok)
+            assert rec is not None
+            assert restarted.bytes_used(rec) == len(b'{"model":"x","stream":true}')
             outcome = client.get(
                 f"/internal/jobs/{jid}/outcome",
                 headers={"Authorization": f"Bearer {tok}"},
@@ -1986,7 +2000,10 @@ async def test_second_cancel_during_admission_releases_the_slot(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
-async def test_cancel_during_generated_error_journal_refunds(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+@pytest.mark.parametrize("stream", [False, True])
+async def test_cancel_during_generated_error_journal_refunds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, stream: bool
+) -> None:
     """Cancelling twice while a generated error body is journaled returns those bytes."""
     from app.model_proxy.tokens import TokenStore
 
@@ -1997,7 +2014,7 @@ async def test_cancel_during_generated_error_journal_refunds(monkeypatch: pytest
     blocked = {"done": False}
 
     def block_first(self, seq: int, token_hash: str, delta: int) -> bool:
-        if delta > 0 and not blocked["done"]:
+        if (delta < 0 if stream else delta > 0) and not blocked["done"]:
             blocked["done"] = True
             started.set()
             assert release.wait(3)
@@ -2007,6 +2024,9 @@ async def test_cancel_during_generated_error_journal_refunds(monkeypatch: pytest
 
     class _Down(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if stream:
+                frames = b'data: {"type":"response.created"}\n\nevent: error\ndata: {"code":"api_error"}\n\n'
+                return httpx.Response(200, content=frames, headers={"content-type": "text/event-stream"})
             raise httpx.ConnectError("down")
 
     state = tmp_path / "jobs.json"
@@ -2262,11 +2282,56 @@ def test_overlapping_replacement_keeps_only_the_committed_bearer(tmp_path, monke
     assert restarted.resolve(minted[2]) is not None
 
 
-@pytest.mark.asyncio
-async def test_json_body_is_not_sent_when_the_token_expires_during_the_checkpoint(
+def test_slow_post_commit_maintenance_does_not_block_live_accounting_or_restore_old_state(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
-    """Expiry during the outcome write drops the buffered JSON body."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.model_proxy.tokens import TokenStore
+
+    path = str(tmp_path / "jobs.json")
+    settings = _budget_settings(path)
+    store = TokenStore(settings)
+    current = store.issue(job_id="current", timeout_seconds=60)
+    other = store.issue(job_id="other", timeout_seconds=60)
+    live = store.resolve(other.token)
+    assert live is not None
+    with store._lock:
+        older_payload, older_seq = store._snapshot_locked()
+
+    committed = threading.Event()
+    release = threading.Event()
+
+    def fail_compaction(self, journal, seq):
+        committed.set()
+        assert release.wait(3)
+        raise OSError("journal compaction failed after checkpoint commit")
+
+    monkeypatch.setattr(TokenStore, "_filter_journal", fail_compaction)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        replacement = pool.submit(store.issue, job_id="current", timeout_seconds=60)
+        try:
+            assert committed.wait(2)
+            older = pool.submit(store._write_snapshot, path, older_payload, older_seq)
+            accounted = pool.submit(store.stage_out, live, 3)
+            assert accounted.result(timeout=1)[0] == 3
+        finally:
+            release.set()
+        issued = replacement.result(timeout=2)
+        assert older.result(timeout=2)
+
+    restarted = TokenStore(settings)
+    assert restarted.resolve(current.token) is None
+    assert restarted.resolve(issued.token) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["checkpoint", "slot_release"])
+async def test_json_body_is_not_sent_when_the_token_expires(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, phase: str
+) -> None:
+    """The bearer must remain valid when the ASGI response starts."""
+
     import json
 
     from app.model_proxy.tokens import TokenStore
@@ -2283,7 +2348,17 @@ async def test_json_body_is_not_sent_when_the_token_expires_during_the_checkpoin
             assert release.wait(3)
         return real_note(self, rec, result, attempt=attempt)
 
-    monkeypatch.setattr(TokenStore, "note_result", slow_note)
+    real_end = TokenStore.end_request
+
+    def slow_end(self, rec, *, refund_request=False):
+        started.set()
+        assert release.wait(3)
+        return real_end(self, rec, refund_request=refund_request)
+
+    if phase == "checkpoint":
+        monkeypatch.setattr(TokenStore, "note_result", slow_note)
+    else:
+        monkeypatch.setattr(TokenStore, "end_request", slow_end)
     state = tmp_path / "jobs.json"
     with _open_proxy(
         monkeypatch,
@@ -2319,7 +2394,7 @@ async def test_json_body_is_not_sent_when_the_token_expires_during_the_checkpoin
             response = box["resp"]
             assert response.status_code == 401
             assert b"PROVIDER_BODY" not in response.content
-            assert live.bytes_in + live.bytes_out == len(request_body) + len(response.content)
+            assert live.bytes_in + live.bytes_out == len(request_body)
             saved = json.loads(state.read_text())
             digest = TokenStore.hash_token(token)
             saved[digest]["expires_at"] = time.time() + 3600
@@ -2327,7 +2402,7 @@ async def test_json_body_is_not_sent_when_the_token_expires_during_the_checkpoin
             restarted = TokenStore(_budget_settings(str(state), max_bytes=100000))
             again = restarted.resolve(token)
             assert again is not None
-            assert restarted.bytes_used(again) == len(request_body) + len(response.content)
+            assert restarted.bytes_used(again) == len(request_body)
         finally:
             release.set()
             worker.join(3)
@@ -2335,16 +2410,25 @@ async def test_json_body_is_not_sent_when_the_token_expires_during_the_checkpoin
             client.app.state.http = old
 
 
+@pytest.mark.parametrize("padding", [b"", b"x" * 1024])
 def test_generated_sse_charge_survives_restart_before_the_outcome_snapshot(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
+    monkeypatch: pytest.MonkeyPatch, tmp_path, padding: bytes
 ) -> None:
     """A delivered trusted SSE frame stays charged even if its outcome snapshot is skipped."""
     from app.model_proxy.proxy import _TRUSTED_SSE
     from app.model_proxy.tokens import TokenStore
 
-    frame = b'event: error\ndata: {"code":"api_error"}\n\n'
+    frame = b'event: error\ndata: {"code":"api_error","message":"' + padding + b'"}\n\n'
     marker = _TRUSTED_SSE["upstream_5xx"]
-    assert len(frame) < len(marker)
+    append = TokenStore.append_journal_line
+
+    def checkpoint_before_refund(self, seq, token_hash, delta):
+        if delta < 0:
+            # Another job can checkpoint while this refund awaits its journal write.
+            assert self.checkpoint()
+        return append(self, seq, token_hash, delta)
+
+    monkeypatch.setattr(TokenStore, "append_journal_line", checkpoint_before_refund)
     monkeypatch.setattr(TokenStore, "note_result", lambda self, rec, result, attempt=None: None)
     state = tmp_path / "jobs.json"
     with _open_proxy(

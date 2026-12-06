@@ -30,6 +30,28 @@ from app.model_proxy.upstream_client import UpstreamLease
 logger = logging.getLogger(__name__)
 
 
+class BufferedProviderResponse(Response):
+    """A charged provider body awaiting the final bearer check at ASGI send."""
+
+    def __init__(self, content: bytes, *, store: TokenStore, rec: JobTokenRecord, **kwargs) -> None:
+        super().__init__(content, **kwargs)
+        self._store = store
+        self._record = rec
+
+    async def discard(self) -> None:
+        body, self.body = self.body, b""
+        await _durable_refund(self._store, self._record, len(body))
+
+    async def __call__(self, scope, receive, send):  # type: ignore[no-untyped-def]
+        if not self._store.still_valid(self._record):
+            await self.discard()
+            metrics.REQUESTS.labels(result="expired").inc()
+            response = Response(status_code=401, content='{"error":"expired"}', media_type="application/json")
+            await response(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
+
 class _OwnedStreamingResponse(StreamingResponse):
     """Streaming response that releases the job slot even if the body never starts."""
 
@@ -98,17 +120,27 @@ _UTF8_BOM = b"\xef\xbb\xbf"
 # Complete SSE frame only — never glued onto a truncated upstream event.
 # Top-level "error":"byte_limit" is what classify_codex_error trusts (AR51-046).
 _BYTE_LIMIT_SSE = b'event: error\ndata: {"error":"byte_limit"}\n\n'
-# Local storage failure. Distinct from the byte cap so operators are not sent
-# to raise PROXY_MAX_BYTES_PER_JOB when the state volume could not be written.
-_PERSIST_FAILED_SSE = b'event: error\ndata: {"error":"persist_failed"}\n\n'
 
 
-# Prebuilt frames only — never interpolate a label into SSE (security).
+# Codex decodes the JSON type on the wire. A bare error string leaves
+# it waiting for response.completed and turns a quota rejection into a retry.
+# Use fixed error codes/messages and omit provider-controlled text.
 _TRUSTED_SSE: dict[str, bytes] = {
-    "upstream_5xx": b'event: error\ndata: {"error":"upstream_5xx"}\n\n',
-    "upstream_quota": b'event: error\ndata: {"error":"upstream_quota"}\n\n',
-    "upstream_rate_limit": b'event: error\ndata: {"error":"upstream_rate_limit"}\n\n',
-    "upstream_auth": b'event: error\ndata: {"error":"upstream_auth"}\n\n',
+    label: b"event: response.failed\ndata: "
+    + json.dumps(
+        {
+            "type": "response.failed",
+            "response": {"status": "failed", "error": {"code": code, "message": label}},
+        },
+        separators=(",", ":"),
+    ).encode()
+    + b"\n\n"
+    for label, code in {
+        "upstream_5xx": "upstream_5xx",
+        "upstream_quota": "insufficient_quota",
+        "upstream_rate_limit": "rate_limit_exceeded",
+        "upstream_auth": "invalid_api_key",
+    }.items()
 }
 _COMMITTABLE_SSE_ERRORS = frozenset(_TRUSTED_SSE)
 
@@ -737,7 +769,11 @@ async def _append_out(store: TokenStore, rec: JobTokenRecord, taken: int, seq: i
     keep: asyncio.Future[bool] = loop.create_future()
 
     async def _run() -> bool:
-        return await asyncio.to_thread(store.append_journal_line, seq, rec.token_hash, taken)
+        ok = await asyncio.to_thread(store.append_journal_line, seq, rec.token_hash, taken)
+        if not ok:
+            store.rollback_out(rec, taken)
+            await asyncio.to_thread(store.checkpoint)
+        return ok
 
     append = asyncio.create_task(_run())
 
@@ -761,7 +797,6 @@ async def _append_out(store: TokenStore, rec: JobTokenRecord, taken: int, seq: i
         except asyncio.CancelledError:
             ok = False
         if not ok:
-            store.rollback_out(rec, taken)
             if not keep.done():
                 keep.set_result(False)
             return
@@ -802,27 +837,19 @@ async def _durable_consume(store: TokenStore, rec: JobTokenRecord, n: int) -> tu
     return taken, False
 
 
-async def _journal_existing_delta(store: TokenStore, rec: JobTokenRecord, delta: int) -> bool:
-    """Append a journal line for bytes already moved in memory.
-
-    Generated SSE replacements and trailers adjust the counter without a new
-    reservation. The line has to land before the next snapshot, or a restart
-    keeps the pre-adjustment charge (security / resource-limits).
-    """
-    if delta == 0:
-        return True
-    seq = store.alloc_journal_seq()
-    if seq == 0:
-        return True
-    return await asyncio.to_thread(store.append_journal_line, seq, rec.token_hash, delta)
-
-
 async def _durable_refund(store: TokenStore, rec: JobTokenRecord, n: int) -> int:
     """Return outbound bytes and journal the refund off the event loop."""
     refunded, seq = store.stage_refund(rec, n)
     if refunded == 0 or seq == 0:
         return refunded
-    await asyncio.to_thread(store.append_journal_line, seq, rec.token_hash, -refunded)
+
+    async def _persist() -> None:
+        if not await asyncio.to_thread(store.append_journal_line, seq, rec.token_hash, -refunded):
+            await asyncio.to_thread(store.checkpoint)
+
+    task = asyncio.create_task(_persist())
+    _track_settlement(task)
+    await asyncio.shield(task)
     return refunded
 
 
@@ -919,19 +946,18 @@ async def forward_responses(
         )
         await _durable_note(store, rec, result, attempt_id)
 
-    async def _durable_fit(content: bytes) -> bytes:
+    async def _durable_fit(content: bytes, *, count: bool = True) -> bytes:
         """Charge a generated body via the journal, or return empty when it does not fit."""
         want = len(content)
         if want == 0:
             return content
-        taken, seq = store.stage_out(rec, want)
+        taken, seq = store.stage_out(rec, want, exact=True)
         if taken != want:
-            if taken:
-                store.rollback_out(rec, taken)
             return b""
         if seq and not await _append_out(store, rec, taken, seq):
             return b""
-        metrics.BYTES.labels(direction="out").inc(want)
+        if count:
+            metrics.BYTES.labels(direction="out").inc(want)
         return content
 
     response: httpx.Response | None = None
@@ -1169,117 +1195,63 @@ async def forward_responses(
                 return True
             return False
 
-        async def _drain_complete_frames(*, eof: bool = False) -> tuple[bytes, bool]:
-            """Return ``(forwardable frames, terminal_committed)`` from ``hold``.
+        async def _discard_unsent(n: int) -> None:
+            nonlocal unsent
+            unsent -= n
+            await _durable_refund(store, rec, n)
 
-            When ``eof`` is set, flush inspector bare-CR state before committing
-            the outcome so cancel mid-send cannot drop a completed attempt
-            (AR51-016 / AR51-027). Classified provider errors are replaced with a
-            single trusted SSE frame (AR51-041); never forward unmetered bytes.
-            """
+        async def _reserve_marker(marker: bytes) -> bytes:
+            nonlocal unsent
+            marker = await _durable_fit(marker, count=False)
+            unsent += len(marker)
+            return marker
+
+        async def _drain_complete_frames(*, eof: bool = False) -> tuple[bytes, bool]:
+            """Transfer complete frames to the send buffer before awaiting I/O."""
+            nonlocal unsent
             out = bytearray()
-            terminal = False
             frames = hold.take_frames(eof=eof)
-            for index, frame in enumerate(frames):
+            total = sum(map(len, frames))
+            unsent += total
+            for frame in frames:
                 _see(frame)
                 if eof:
                     seen.flush_eof()
-                if _apply_terminal():
-                    terminal = True
-                    marker = _trusted_outcome_sse(result_label)
-                    if marker:
-                        # Swap the provider frame for the trusted token so Codex
-                        # consumes the classification itself (AR51-041 / security).
-                        # Journal the net delta before anything snapshots memory.
-                        if store.refund_and_try_consume_out(rec, len(frame), len(marker)):
-                            if await _journal_existing_delta(store, rec, len(marker) - len(frame)):
-                                out.extend(marker)
-                            else:
-                                store.refund_and_try_consume_out(rec, len(marker), len(frame))
-                        else:
-                            # Rollback left the dropped frame charged (AR51-052).
-                            store.refund_bytes_out(rec, len(frame))
-                            if not await _journal_existing_delta(store, rec, -len(frame)):
-                                store.try_consume_bytes_out(rec, len(frame))
-                    else:
-                        out.extend(frame)
-                    for extra in frames[index + 1 :]:
-                        store.refund_bytes_out(rec, len(extra))
-                        if not await _journal_existing_delta(store, rec, -len(extra)):
-                            store.try_consume_bytes_out(rec, len(extra))
-                    break
-                out.extend(frame)
-            if eof and not terminal:
+                if not _apply_terminal():
+                    out.extend(frame)
+                    continue
+                marker = _trusted_outcome_sse(result_label)
+                discarded = total - len(out)
+                if not marker:
+                    discarded -= len(frame)
+                    out.extend(frame)
+                await _discard_unsent(discarded)
+                if marker:
+                    out.extend(await _reserve_marker(marker))
+                return bytes(out), True
+            if eof:
                 seen.flush_eof()
                 if _apply_terminal():
-                    terminal = True
-                    marker = _trusted_outcome_sse(result_label)
-                    if marker and store.try_consume_bytes_out(rec, len(marker)):
-                        if await _journal_existing_delta(store, rec, len(marker)):
-                            out.extend(marker)
-                        else:
-                            store.refund_bytes_out(rec, len(marker))
-            return bytes(out), terminal
-
-        async def _unsent_after_expiry(emitted: bytes) -> bytes:
-            """Drop buffered upstream bytes when the token died during the checkpoint.
-
-            Re-check immediately before the yield. The timeout drain and the
-            chunk path both await storage between the earlier validity check
-            and this point (security / authorization).
-            """
-            if not emitted or store.still_valid(rec):
-                return emitted
-            await _durable_refund(store, rec, len(emitted))
-            return b""
+                    out.extend(await _reserve_marker(_trusted_outcome_sse(result_label)))
+                    return bytes(out), True
+            return bytes(out), False
 
         async def _prepare_forward(emitted: bytes, terminal_done: bool) -> bytes | None:
-            """Save a terminal outcome, then mark it delivered only as the send starts.
-
-            ``None`` tells the caller to stop. Cancellation during the save leaves
-            the bytes in ``unsent`` and does not record a delivered success
-            (AR51-087).
-            """
+            """Save the outcome before forwarding and refund on expiry."""
             nonlocal terminal_forwarded, result_label, unsent
-            if emitted:
-                unsent += len(emitted)
             if terminal_done:
                 await _publish_terminal()
             if not emitted:
                 return b""
-            forwarded = await _unsent_after_expiry(emitted)
-            if not forwarded:
-                unsent = max(0, unsent - len(emitted))
+            if not store.still_valid(rec):
+                await _discard_unsent(len(emitted))
                 result_label = "expired"
                 return None
             if terminal_done:
                 terminal_forwarded = True
-            unsent = max(0, unsent - len(emitted))
-            metrics.BYTES.labels(direction="out").inc(len(forwarded))
-            return forwarded
-
-        async def _byte_limit_trailer() -> bytes:
-            """Refund unyielded hold and emit a fully charged local trailer.
-
-            Never send the trailer unless every byte is metered (security).
-            The net delta is journaled before the trailer is returned so a
-            later snapshot cannot keep only the pre-trailer charge.
-            """
-            dropped = len(hold)
-            hold.clear()
-            n = len(_BYTE_LIMIT_SSE)
-            if store.refund_and_try_consume_out(rec, dropped, n):
-                if not await _journal_existing_delta(store, rec, n - dropped):
-                    store.refund_and_try_consume_out(rec, n, dropped)
-                    return b""
-                metrics.BYTES.labels(direction="out").inc(n)
-                return _BYTE_LIMIT_SSE
-            # The rollback put the discarded hold back on the counter, and the
-            # finalizer sees an empty hold (AR51-052).
-            store.refund_bytes_out(rec, dropped)
-            if not await _journal_existing_delta(store, rec, -dropped):
-                store.try_consume_bytes_out(rec, dropped)
-            return b""
+            unsent -= len(emitted)
+            metrics.BYTES.labels(direction="out").inc(len(emitted))
+            return emitted
 
         try:
             while True:
@@ -1385,11 +1357,7 @@ async def forward_responses(
                     # The budget still has room. A full state volume is not a
                     # byte cap (AR51-084).
                     result_label = "persist_failed"
-                    await _durable_note(store, rec, "persist_failed", attempt_id)
-                    await _close_upstream()
-                    if store.try_consume_bytes_out(rec, len(_PERSIST_FAILED_SSE)):
-                        metrics.BYTES.labels(direction="out").inc(len(_PERSIST_FAILED_SSE))
-                        yield _PERSIST_FAILED_SSE
+                    await _durable_note(store, rec, result_label, attempt_id)
                     return
                 if accepted > 0:
                     hold.extend(chunk[:accepted])
@@ -1402,12 +1370,6 @@ async def forward_responses(
                 if forwarded:
                     yield forwarded
                 if terminal_done:
-                    # Drop and refund any bytes buffered after the terminal so
-                    # undelivered payload cannot linger charged (security).
-                    dropped = hold.clear()
-                    if dropped:
-                        store.refund_bytes_out(rec, dropped)
-                    await _close_upstream()
                     return
                 if accepted < len(chunk):
                     # Commit before the cancellable close/yield so a disconnect
@@ -1421,9 +1383,11 @@ async def forward_responses(
                     result_label = "byte_limit"
                     await _durable_note(store, rec, "byte_limit", attempt_id)
                     await _close_upstream()
-                    trailer = await _byte_limit_trailer()
-                    if trailer:
-                        yield trailer
+                    await _durable_refund(store, rec, hold.clear())
+                    trailer = await _reserve_marker(_BYTE_LIMIT_SSE)
+                    forwarded = await _prepare_forward(trailer, False)
+                    if forwarded:
+                        yield forwarded
                     return
         except (asyncio.CancelledError, GeneratorExit):
             # Only treat cancel as cancelled when no terminal frame was committed
@@ -1435,13 +1399,13 @@ async def forward_responses(
             # Refund bytes that were charged but never yielded (security).
             # Drained frames are no longer in the hold; a task outside this
             # request refunds them even if this cleanup is cancelled (AR51-087).
-            dropped = hold.clear()
-            if dropped:
-                store.refund_bytes_out(rec, dropped)
-            pending = unsent
+            pending = unsent + hold.clear()
             unsent = 0
             if pending:
-                _track_settlement(asyncio.create_task(_durable_refund(store, rec, pending)))
+                refund = asyncio.create_task(_durable_refund(store, rec, pending))
+                _track_settlement(refund)
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.shield(refund)
             try:
                 await _release_stream_ownership()
             finally:
@@ -1606,14 +1570,9 @@ async def forward_responses(
                 await _release_buffered()
                 metrics.REQUESTS.labels(result="persist_failed").inc()
                 await _durable_note(store, rec, "persist_failed", attempt_id)
-                body_out = b'{"error":"persist_failed"}'
-                if not store.try_consume_bytes_out(rec, len(body_out)):
-                    body_out = b""
-                else:
-                    metrics.BYTES.labels(direction="out").inc(len(body_out))
                 return Response(
                     status_code=503,
-                    content=body_out,
+                    content=await _durable_fit(b'{"error":"persist_failed"}'),
                     media_type="application/json",
                 )
             if accepted < len(chunk):
@@ -1631,16 +1590,9 @@ async def forward_responses(
                     metrics.note_model_attempt(provider_result, time.monotonic() - started)
                 else:
                     metrics.REQUESTS.labels(result="byte_limit").inc()
-                error_json = b'{"error":"byte_limit"}'
-                if store.refund_and_try_consume_out(rec, discarded, len(error_json)):
-                    content: bytes = error_json
-                    metrics.BYTES.labels(direction="out").inc(len(error_json))
-                else:
-                    store.refund_bytes_out(rec, discarded)
-                    content = b""
-                # Snapshot after the refund so a restart does not keep bytes
-                # that were never returned.
+                await _durable_refund(store, rec, discarded)
                 await _durable_note(store, rec, "byte_limit", attempt_id)
+                content = await _durable_fit(b'{"error":"byte_limit"}')
                 return Response(
                     status_code=429,
                     content=content,
@@ -1660,25 +1612,19 @@ async def forward_responses(
             extra={"job_id": rec.job_id, "kind": result},
         )
         await _durable_note(store, rec, result, attempt_id)
-        # The body was charged while the token was valid. Re-check after the
-        # checkpoint await and before active_job_count purges the row, so the
-        # refund still finds the bearer (security / authorization).
-        if not store.still_valid(rec):
-            await _release_buffered()
-            return Response(
-                status_code=401,
-                content=await _durable_fit(b'{"error":"expired"}'),
-                media_type="application/json",
-            )
+        await _close_upstream()
         metrics.ACTIVE_JOBS.set(store.active_job_count())
-        delivered = True
-        return Response(
+        buffered = BufferedProviderResponse(
             content=data,
+            store=store,
+            rec=rec,
             status_code=response.status_code,
             headers=out_headers,
             media_type=content_type,
         )
+        delivered = True
+        return buffered
     finally:
         if not delivered:
             await _release_buffered()
-        await _close_upstream()
+            await _close_upstream()

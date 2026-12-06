@@ -15,7 +15,7 @@ def test_load_example_yaml() -> None:
     assert config.language.summary == "en"
     assert config.language.details == "en"
     assert config.jira.projects["ABC"].rework_status == "In Progress"
-    assert config.codex.model == "gpt-6.2-sol"
+    assert config.codex.model == "gpt-5.6-sol"
     assert config.codex.reasoning_effort == "medium"
     assert config.codex.sandbox == "read-only"
     assert config.codex.approval_policy == "never"

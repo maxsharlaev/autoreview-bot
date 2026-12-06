@@ -16,13 +16,6 @@ Without Compose: stop the worker, run `alembic upgrade head` with the new code a
 
 Configuration stays compatible: new keys have defaults that keep the previous behaviour, and unknown top-level YAML keys are ignored. Restart the API and worker after changing `config.yaml` or `.env`.
 
-<!-- section: gpt-6-2-sol -->
-## Review model `gpt-6.2-sol`
-
-The default `codex.model` is `gpt-6.2-sol`. GPT-5.6 Sol leaves ChatGPT Work and Codex on 23 December 2026, and its API promotional price ends 30 November 2026. An existing `config.yaml` that still sets `gpt-5.6-sol` keeps that model until you change the line.
-
-The review image and the worker image pin `@openai/codex@0.172.0`. GPT-6.2 needs CLI 0.166.0 or newer, so recreate those images (`./scripts/stack.sh up` / `.\scripts\stack.ps1 up` rebuilds `review-image`). `reasoning_effort: medium` stays valid.
-
 <!-- section: shell-scripts-lf-on-windows -->
 ## Shell scripts must stay LF (Windows checkouts)
 

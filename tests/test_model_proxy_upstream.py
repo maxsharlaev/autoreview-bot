@@ -14,7 +14,7 @@ import httpx
 import pytest
 from app.model_proxy import metrics
 from app.model_proxy.failures import classify_transport, classify_upstream_status
-from app.model_proxy.proxy import _SseTerminals
+from app.model_proxy.proxy import _TRUSTED_SSE, _SseTerminals
 from fastapi.testclient import TestClient
 from tests.test_model_proxy_p1 import _issue, _open_proxy, _rebind_upstream
 
@@ -1185,8 +1185,8 @@ def test_sse_rate_limit_error_event_is_not_a_connectivity_failure(
     )
     assert status == 200
     # Classification is in the trusted frame Codex consumes (AR51-041).
-    assert b'"error":"upstream_rate_limit"' in body
-    assert b"rate_limit_exceeded" not in body
+    assert _TRUSTED_SSE["upstream_rate_limit"] in body
+    assert error_frame not in body
     assert _sample(metrics.REQUESTS, result="upstream_rate_limit") == before_result + 1
     assert _sample(metrics.REQUESTS, result="stream_disconnect") == before_disconnect
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="rate_limit") == before_rate + 1
@@ -1214,15 +1214,14 @@ def test_sse_server_error_event_counts_as_upstream_5xx(monkeypatch: pytest.Monke
         stream=True,
     )
     assert status == 200
-    assert b'"error":"upstream_5xx"' in body
+    assert _TRUSTED_SSE["upstream_5xx"] in body
     assert b"server_error" not in body
-    # Classify the trusted frame Codex would consume — not the whole stream body
-    # which can include earlier deltas / fixtures (AR51-041 / security).
-    trusted = 'event: error\ndata: {"error":"upstream_5xx"}\n\n'
-    assert trusted.encode() in body
-    assert classify_codex_error(trusted) == CODEX_UPSTREAM_UNAVAILABLE
-    # If Codex drops the marker, the launcher still reads the proxy outcome
-    # (AR51-041). The pinned CLI is not in this CI job; this is that contract.
+    envelope = _TRUSTED_SSE["upstream_5xx"].split(b"data: ", 1)[1]
+    assert json.loads(envelope) == {
+        "type": "response.failed",
+        "response": {"status": "failed", "error": {"code": "upstream_5xx", "message": "upstream_5xx"}},
+    }
+    # The launcher reads authenticated results even if the CLI log omits them.
     from app.launcher.jobs import apply_proxy_job_result
 
     assert (
@@ -1316,7 +1315,7 @@ def test_terminal_sse_outcome_is_published_before_upstream_close(
             client.app.state.http = old
     assert not thread.is_alive()
     assert not errors
-    assert b'"error":"upstream_5xx"' in b"".join(received)
+    assert _TRUSTED_SSE["upstream_5xx"] in b"".join(received)
 
 
 def test_sse_response_failed_server_error_counts_as_upstream_5xx(
@@ -1342,7 +1341,7 @@ def test_sse_response_failed_server_error_counts_as_upstream_5xx(
         stream=True,
     )
     assert status == 200
-    assert b'"error":"upstream_5xx"' in body
+    assert _TRUSTED_SSE["upstream_5xx"] in body
     assert _sample(metrics.REQUESTS, result="upstream_5xx") >= 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") == before_5xx + 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="response_failed") == before_failed
@@ -1372,8 +1371,8 @@ def test_sse_response_failed_quota_is_not_a_generic_failure(monkeypatch: pytest.
         stream=True,
     )
     assert status == 200
-    assert b'"error":"upstream_quota"' in body
-    assert b"insufficient_quota" not in body
+    assert _TRUSTED_SSE["upstream_quota"] in body
+    assert frame not in body
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="quota") == before_quota + 1
     assert apply_proxy_job_result(CODEX_UNAVAILABLE, "upstream_quota") == CODEX_QUOTA
 
@@ -1839,8 +1838,8 @@ def test_sse_429_quota_body_is_not_counted_as_rate_limit(
 
     status, body = _post(monkeypatch, _Transport(), jid="Q" * 32, stream=True)
     assert status == 429
-    assert b'"error":"upstream_quota"' in body
-    assert b"insufficient_quota" not in body
+    assert _TRUSTED_SSE["upstream_quota"] in body
+    assert frame not in body
     assert _sample(metrics.REQUESTS, result="upstream_quota") >= 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="quota") == before_quota + 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="rate_limit") == before_rate
@@ -2019,7 +2018,7 @@ def test_sse_401_server_error_body_stays_an_auth_rejection(monkeypatch: pytest.M
         stream=True,
     )
     assert status == 401
-    assert b'"error":"upstream_auth"' in body
+    assert _TRUSTED_SSE["upstream_auth"] in body
     assert b"server_error" not in body
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth") == before_auth + 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") == before_5xx
@@ -2043,7 +2042,7 @@ def test_sse_429_server_error_body_stays_a_rate_limit(monkeypatch: pytest.Monkey
         stream=True,
     )
     assert status == 429
-    assert b'"error":"upstream_rate_limit"' in body
+    assert _TRUSTED_SSE["upstream_rate_limit"] in body
     assert b"server_error" not in body
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="rate_limit") == before_rate + 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") == before_5xx
@@ -2319,7 +2318,7 @@ def test_replacement_that_does_not_fit_is_refunded(monkeypatch: pytest.MonkeyPat
     """AR51-052: dropping a frame whose trusted marker does not fit releases that charge."""
     request = b'{"model":"x","stream":true}'
     frame = b'event: error\ndata: {"code":"api_error"}\n\n'
-    marker = b'event: error\ndata: {"error":"upstream_5xx"}\n\n'
+    marker = _TRUSTED_SSE["upstream_5xx"]
     assert len(frame) < len(marker)
     # The provider frame fits exactly. After it is dropped, the longer trusted
     # marker does not, so the charge must be released for the next request.
@@ -2865,7 +2864,7 @@ def test_generic_sse_error_does_not_hide_a_later_terminal(monkeypatch: pytest.Mo
         stream=True,
     )
     assert status == 200
-    assert b'"error":"upstream_rate_limit"' in body
+    assert _TRUSTED_SSE["upstream_rate_limit"] in body
     assert _sample(metrics.REQUESTS, result="upstream_rate_limit") >= 1
     assert _sample(metrics.REQUESTS, result="stream_disconnect") == before_disconnect
 

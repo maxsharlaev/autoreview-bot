@@ -131,7 +131,7 @@ owners:
       hard: { commits: 100 }
       override_label: example:force-review
     codex:
-      model: gpt-6.2-sol
+      model: gpt-5.6-sol
       reasoning_effort: high
       api_key_env: OWNER_EXAMPLE_ORG_MODEL_KEY
 ```
