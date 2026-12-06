@@ -256,13 +256,6 @@ def _sse_field(line: bytes, name: bytes) -> bytes | None:
     return value
 
 
-def _strip_leading_utf8_bom(data: bytes) -> bytes:
-    """Drop one leading UTF-8 BOM for inspection only (AR51-047)."""
-    if data.startswith(_UTF8_BOM):
-        return data[len(_UTF8_BOM) :]
-    return data
-
-
 def _frame_terminal(frame: bytes) -> tuple[str, str]:
     """Return ``(terminal_name, error_result)`` for a finished SSE frame.
 
@@ -271,17 +264,16 @@ def _frame_terminal(frame: bytes) -> tuple[str, str]:
     ``error`` events need a decodeable payload; ``error_result`` carries the
     classified label. ``response.failed`` with a nested ``server_error`` also
     sets ``error_result`` to ``upstream_5xx``. Empty or malformed data is not
-    terminal. Decoder-limit failures are inspection misses, not crashes. A
-    leading UTF-8 BOM is ignored for field matching only.
+    terminal. Decoder-limit failures are inspection misses, not crashes. A BOM
+    is not stripped here: only one BOM at the start of the stream is ignored,
+    and that happens before a frame is committed (AR51-047 / AR51-071).
     """
     event_name = ""
     data_parts: list[bytes] = []
-    normalized = _strip_leading_utf8_bom(frame.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
+    normalized = frame.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     for line in normalized.split(b"\n"):
         if not line or line.startswith(b":"):
             continue
-        # BOM may sit only on the first field line when split across chunks.
-        line = _strip_leading_utf8_bom(line)
         event_value = _sse_field(line, b"event")
         if event_value is not None:
             event_name = event_value.decode("utf-8", "replace")
@@ -926,6 +918,10 @@ async def forward_responses(
         token_left = _token_remaining(rec)
         if remaining <= 0:
             await _close_upstream()
+            # Close can outlast the token. Do not report a plain overall timeout
+            # after the job has already expired (security / authorization).
+            if rec.invalidated.is_set() or not store.still_valid(rec) or _token_remaining(rec) <= 0:
+                raise TimeoutError("expired")
             raise TimeoutError("overall")
         if token_left <= 0 or rec.invalidated.is_set():
             await _close_upstream()
@@ -933,6 +929,8 @@ async def forward_responses(
         wait = min(idle, remaining, token_left)
         if wait <= 0:
             await _close_upstream()
+            if rec.invalidated.is_set() or not store.still_valid(rec) or _token_remaining(rec) <= 0:
+                raise TimeoutError("expired")
             raise TimeoutError("overall")
         try:
             chunk = await _anext_or_invalidated(aiter, rec, wait)
@@ -969,6 +967,8 @@ async def forward_responses(
         hold = _SseHold()
         # Frames already inspected/committed; cleared cancelled only for these.
         terminal_forwarded = False
+        # A known non-2xx status was already counted when the body did not fit.
+        attempt_recorded = False
 
         def _see(piece: bytes) -> None:
             seen.feed(piece)
@@ -1078,6 +1078,9 @@ async def forward_responses(
             if store.refund_and_try_consume_out(rec, dropped, n):
                 metrics.BYTES.labels(direction="out").inc(n)
                 return _BYTE_LIMIT_SSE
+            # The rollback put the discarded hold back on the counter, and the
+            # finalizer sees an empty hold (AR51-052).
+            store.refund_bytes_out(rec, dropped)
             return b""
 
         try:
@@ -1090,7 +1093,9 @@ async def forward_responses(
                     # hold, including a frame that eof would otherwise finish
                     # (security / authorization). Idle and overall timeouts
                     # still flush a completed frame.
-                    if kind == "expired":
+                    # Revalidate before every timeout flush. An overall timeout
+                    # can be raised after close, once the token has expired.
+                    if kind == "expired" or not store.still_valid(rec):
                         result_label = "expired"
                         return
                     emitted, terminal_done = _drain_complete_frames(eof=True)
@@ -1192,7 +1197,12 @@ async def forward_responses(
                 if accepted < len(chunk):
                     # Commit before the cancellable close/yield so a disconnect
                     # during the trailer cannot record ``cancelled`` instead
-                    # (AR51-046).
+                    # (AR51-046). A known HTTP rejection still counts as that
+                    # provider attempt when the SSE body does not fit (AR51-069).
+                    if response.status_code >= 300:
+                        provider_result, _provider_outcome = classify_upstream_status(response.status_code)
+                        metrics.note_model_attempt(provider_result, time.monotonic() - started)
+                        attempt_recorded = True
                     result_label = "byte_limit"
                     store.note_result(rec, "byte_limit")
                     await _close_upstream()
@@ -1219,6 +1229,8 @@ async def forward_responses(
                     cancelled = False
                 if cancelled and result_label != "byte_limit":
                     result_label = "cancelled"
+                if attempt_recorded:
+                    pass
                 elif result_label in ("expired", "byte_limit"):
                     metrics.REQUESTS.labels(result=result_label).inc()
                 else:
@@ -1329,6 +1341,11 @@ async def forward_responses(
             accepted = store.consume_bytes_out(rec, len(chunk))
             if accepted < len(chunk):
                 await _close_upstream()
+                # The accepted slice was reserved and is not forwarded. Give it
+                # back and charge the local error body, or send nothing when
+                # that body does not fit (security / resource-limits).
+                discarded = accepted + sum(len(part) for part in chunks)
+                chunks.clear()
                 # The status is known even when the body does not fit. Account
                 # for it so a 401 between transport failures clears the streak
                 # (AR51-067). The client still receives the local cap.
@@ -1338,9 +1355,16 @@ async def forward_responses(
                 else:
                     metrics.REQUESTS.labels(result="byte_limit").inc()
                 store.note_result(rec, "byte_limit")
+                error_json = b'{"error":"byte_limit"}'
+                if store.refund_and_try_consume_out(rec, discarded, len(error_json)):
+                    content: bytes = error_json
+                    metrics.BYTES.labels(direction="out").inc(len(error_json))
+                else:
+                    store.refund_bytes_out(rec, discarded)
+                    content = b""
                 return Response(
                     status_code=429,
-                    content=b'{"error":"byte_limit"}',
+                    content=content,
                     media_type="application/json",
                 )
             chunks.append(chunk)

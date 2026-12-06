@@ -1795,10 +1795,127 @@ def test_over_budget_401_resets_the_outage_streak(monkeypatch: pytest.MonkeyPatc
         PROXY_MAX_BYTES_PER_JOB=str(len(request)),
     )
     assert status == 429
-    assert body == b'{"error":"byte_limit"}'
+    assert body == b""
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth") == before_auth + 1
     assert _sample(metrics.REQUESTS, result="byte_limit") == before_byte
     assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+
+
+def test_byte_limit_json_is_charged_when_the_refund_leaves_room(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Discarded provider bytes are released, and the local 429 body is metered."""
+    request = b'{"model":"x"}'
+    error_json = b'{"error":"byte_limit"}'
+    upstream = b'{"error":"bad key","pad":"' + (b"x" * 40) + b'"}'
+    cap = len(request) + len(error_json)
+    assert len(upstream) > len(error_json)
+    with _open_proxy(monkeypatch, PROXY_MAX_BYTES_PER_JOB=str(cap)) as client:
+        old = _rebind_upstream(
+            client,
+            http=httpx.AsyncClient(
+                transport=_Status(401, upstream),
+                http2=False,
+                follow_redirects=False,
+            ),
+        )
+        token = _issue(client, "9" * 32)
+        try:
+            response = client.post(
+                "/v1/responses",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                content=request,
+            )
+            assert response.status_code == 429
+            assert response.content == error_json
+            rec = client.app.state.store.resolve(token)
+            assert rec is not None
+            assert client.app.state.store.bytes_used(rec) == cap
+        finally:
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
+            client.app.state.http = old
+
+
+def test_over_budget_sse_401_resets_the_outage_streak(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-069: an SSE 401 that does not fit still clears the provider-failure streak."""
+    metrics.reset_model_health_for_tests()
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    before_auth = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth")
+    before_byte = _sample(metrics.REQUESTS, result="byte_limit")
+    request = b'{"model":"x","stream":true}'
+    frame = b"event: error\ndata: " + (b"x" * 200) + b"\n\n"
+    status, body = _post(
+        monkeypatch,
+        _Status(401, frame, content_type="text/event-stream"),
+        jid="S" * 32,
+        stream=True,
+        PROXY_MAX_BYTES_PER_JOB=str(len(request)),
+    )
+    assert status == 401
+    assert body == b""
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth") == before_auth + 1
+    assert _sample(metrics.REQUESTS, result="byte_limit") == before_byte
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+
+
+def test_unfinished_sse_hold_is_refunded_when_the_trailer_does_not_fit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AR51-052: a hold shorter than the local trailer must not keep the byte budget."""
+    from app.model_proxy.proxy import _BYTE_LIMIT_SSE
+
+    request = b'{"model":"x","stream":true}'
+    tiny = b'{"ok":true}'
+    # Shorter than the trailer, long enough for the follow-up request and its body.
+    partial = b"data: " + (b"z" * (len(tiny) * 2))
+    assert len(partial) < len(_BYTE_LIMIT_SSE)
+    chunk = partial + b"NOT-ACCEPTED"
+    cap = len(request) + len(partial)
+    assert len(tiny) * 2 <= len(partial)
+
+    class _Transport(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            self.calls += 1
+            if self.calls == 1:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=chunk,
+                )
+            return httpx.Response(200, content=tiny)
+
+    with _open_proxy(monkeypatch, PROXY_MAX_BYTES_PER_JOB=str(cap)) as client:
+        old = _rebind_upstream(
+            client,
+            http=httpx.AsyncClient(transport=_Transport(), http2=False, follow_redirects=False),
+        )
+        token = _issue(client, "u" * 32)
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        try:
+            with client.stream(
+                "POST",
+                "/v1/responses",
+                headers={**headers, "Accept": "text/event-stream"},
+                content=request,
+            ) as response:
+                assert response.status_code == 200
+                body = b"".join(response.iter_bytes())
+            assert body == b""
+            rec = client.app.state.store.resolve(token)
+            assert rec is not None
+            assert client.app.state.store.bytes_used(rec) == len(request)
+            second = client.post("/v1/responses", headers=headers, content=tiny)
+            assert second.status_code == 200
+            assert second.content == tiny
+        finally:
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
+            client.app.state.http = old
 
 
 def test_transport_error_body_does_not_bypass_the_byte_cap(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2281,7 +2398,11 @@ def test_sse_leading_utf8_bom_is_ignored_for_inspection() -> None:
     }
     data = json.dumps(payload, separators=(",", ":")).encode()
     frame = b"data: " + data + b"\n\n"
-    assert _frame_terminal(_UTF8_BOM + frame)[0] == "response.completed"
+    assert _frame_terminal(frame)[0] == "response.completed"
+    # A BOM on a later field is not a data field. Stripping it would record a
+    # completion the client, which only strips the stream-start BOM, never sees.
+    later = b"event: response.completed\n" + _UTF8_BOM + b"data: " + data + b"\n\n"
+    assert _frame_terminal(later) == ("", "")
 
     seen = _SseTerminals()
     seen.feed(_UTF8_BOM[:2])
@@ -2290,6 +2411,120 @@ def test_sse_leading_utf8_bom_is_ignored_for_inspection() -> None:
     assert seen.terminal == ""
     seen.feed(frame[8:])
     assert seen.terminal == "response.completed"
+
+
+def test_later_bom_prefixed_field_does_not_hide_the_real_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AR51-071: a mid-stream BOM must not commit a completion the client cannot read."""
+    from app.model_proxy.proxy import _UTF8_BOM
+
+    metrics.reset_model_health_for_tests()
+    before_ok = _sample(metrics.REQUESTS, result="ok")
+    real = _terminal_frame("response.completed")
+    payload = {
+        "type": "response.completed",
+        "response": {"id": "resp_hidden", "status": "completed", "output": []},
+    }
+    data = json.dumps(payload, separators=(",", ":")).encode()
+    fake = b"event: response.completed\n" + _UTF8_BOM + b"data: " + data + b"\n\n"
+    prefix = b'event: response.created\ndata: {"type":"response.created"}\n\n'
+    status, body = _post(
+        monkeypatch,
+        _Status(200, prefix + fake + real, content_type="text/event-stream"),
+        jid="M" * 32,
+        stream=True,
+    )
+    assert status == 200
+    assert real in body
+    assert _sample(metrics.REQUESTS, result="ok") == before_ok + 1
+
+
+def test_overall_timeout_does_not_flush_sse_after_token_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An overall timeout whose close outlasts the token must not release the hold."""
+    import time
+
+    import app.model_proxy.proxy as proxy_mod
+
+    caplog.set_level(logging.INFO, logger="app.model_proxy.proxy")
+    leaked = b'data: {"leak":"SECRET_BUFFER"}\n\r'
+    state = {"armed": False}
+    box: dict[str, TestClient] = {}
+
+    def _remaining(_deadline: float) -> float:
+        if state["armed"]:
+            return 0.0
+        return 30.0
+
+    monkeypatch.setattr(proxy_mod, "_remaining", _remaining)
+    original_aclose = httpx.Response.aclose
+
+    async def _aclose(self: httpx.Response) -> None:
+        client = box.get("client")
+        if client is not None and state["armed"]:
+            store = client.app.state.store
+            with store._lock:
+                for live in store._by_hash.values():
+                    live.expires_at = time.time() - 1
+        await original_aclose(self)
+
+    monkeypatch.setattr(httpx.Response, "aclose", _aclose)
+
+    class _Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            state["armed"] = True
+            yield leaked
+            await asyncio.sleep(30)
+
+        async def aclose(self) -> None:
+            return None
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_Stream(),
+            )
+
+    with _open_proxy(
+        monkeypatch,
+        PROXY_TOKEN_GRACE_SECONDS="0",
+        PROXY_TOKEN_FIRST_USE_TTL_SECONDS="120",
+        OPR_MAX_REVIEW_TIMEOUT_SECONDS="120",
+        PROXY_STREAM_IDLE_TIMEOUT_SECONDS="30",
+        PROXY_UPSTREAM_TIMEOUT_SECONDS="30",
+    ) as client:
+        box["client"] = client
+        old = _rebind_upstream(
+            client,
+            http=httpx.AsyncClient(transport=_Transport(), http2=False, follow_redirects=False),
+        )
+        jid = "w" * 32
+        token = _issue(client, jid, timeout_seconds=120)
+        try:
+            with client.stream(
+                "POST",
+                "/v1/responses",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                },
+                content=b'{"stream":true}',
+            ) as response:
+                assert response.status_code == 200
+                body = b"".join(response.iter_bytes())
+            assert b"SECRET_BUFFER" not in body
+            assert f"job_id={jid} kind=expired" in caplog.text
+        finally:
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
+            client.app.state.http = old
 
 
 def test_generic_sse_error_does_not_hide_a_later_terminal(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -439,8 +439,13 @@ def test_refund_and_try_consume_out_is_atomic() -> None:
     assert rec.last_result == "byte_limit"
     store.note_result(rec, "upstream_5xx")
     assert rec.last_result == "upstream_5xx"
+    # A later local cap is a different request and must stay visible.
     store.note_result(rec, "byte_limit")
-    assert rec.last_result == "upstream_5xx"
+    assert rec.last_result == "byte_limit"
+    store.note_result(rec, "stream_disconnect")
+    assert rec.last_result == "stream_disconnect"
+    store.note_result(rec, "byte_limit")
+    assert rec.last_result == "byte_limit"
     store.end_request(rec)
 
 

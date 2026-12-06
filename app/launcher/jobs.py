@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -56,6 +57,7 @@ _PROXY_UPSTREAM_RESULTS = frozenset(
         "upstream_reset",
         "upstream_protocol",
         "upstream_error",
+        "upstream_pool_timeout",
         "idle_timeout",
         "stream_disconnect",
     }
@@ -79,8 +81,17 @@ def read_proxy_job_result(job_id: str, proxy_token: str, *, timeout_s: float = 1
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            payload = json.loads(resp.read().decode("utf-8", "replace"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError):
+            # A proxy that dies after the headers leaves a short body. That is a
+            # missing lookup, not a new launcher failure (AR51-072).
+            payload = json.loads(resp.read(65536).decode("utf-8", "replace"))
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        json.JSONDecodeError,
+        OSError,
+        ValueError,
+        http.client.HTTPException,
+    ):
         return ""
     if not isinstance(payload, dict):
         return ""
@@ -98,8 +109,8 @@ def apply_proxy_job_result(
 
     Quota, authentication, and rate-limit outcomes win even when Codex only
     logged a disconnect (AR51-064 / AR51-055). A provider outage taken from the
-    merged session log is kept only when the proxy agrees, or when lookup is
-    down and the log has an HTTP 502/503 envelope (AR51-001 / security).
+    merged session log is kept only when the proxy outcome agrees. An empty
+    lookup is not agreement: the review can write the same stream (security).
     """
     if proxy_result == "upstream_quota":
         return CODEX_QUOTA
@@ -120,8 +131,8 @@ def apply_proxy_job_result(
     if proxy_result in _PROXY_UPSTREAM_RESULTS and classified == CODEX_UNAVAILABLE:
         return CODEX_UPSTREAM_UNAVAILABLE
     if classified == CODEX_UPSTREAM_UNAVAILABLE and proxy_result not in _PROXY_UPSTREAM_RESULTS:
-        if proxy_result == "" and http_envelope:
-            return classified
+        # Merged stdout/stderr is not a diagnostic channel. An HTTP-shaped line
+        # does not prove a provider failure when lookup is missing or disagrees.
         return CODEX_UNAVAILABLE
     return classified
 

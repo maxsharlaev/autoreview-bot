@@ -216,7 +216,10 @@ def test_apply_proxy_job_result_prefers_byte_limit_over_disconnect() -> None:
     # Reviewed proxy-shaped text is not an outage when lookup is missing or succeeded.
     assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "") == CODEX_UNAVAILABLE
     assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "ok") == CODEX_UNAVAILABLE
-    assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "", http_envelope=True) == CODEX_UPSTREAM_UNAVAILABLE
+    assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "", http_envelope=True) == CODEX_UNAVAILABLE
+    # AR51-068: pool saturation is the proxy's classification, including when the log omitted it.
+    assert apply_proxy_job_result(CODEX_UNAVAILABLE, "upstream_pool_timeout") == CODEX_UPSTREAM_UNAVAILABLE
+    assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "upstream_pool_timeout") == CODEX_UPSTREAM_UNAVAILABLE
 
 
 def test_run_review_job_uses_proxy_quota_when_the_session_log_dropped_it(staged, monkeypatch) -> None:
@@ -281,10 +284,8 @@ def test_run_review_job_ignores_proxy_shaped_text_without_an_outcome(staged, log
     assert excinfo.value.code == "CODEX_UNAVAILABLE"
 
 
-def test_run_review_job_keeps_http_envelope_when_lookup_is_down(staged) -> None:
-    """AR51-001: a 502/503 envelope still classifies when the proxy outcome is gone."""
-    from app.services.constants import CODEX_UPSTREAM_UNAVAILABLE
-
+def test_run_review_job_ignores_http_envelope_when_lookup_is_down(staged) -> None:
+    """Merged session text is not a provider failure when the proxy outcome is gone."""
     base, job_id, ref = staged
     fake = FakeDocker()
     fake.wait_code = 1
@@ -299,7 +300,54 @@ def test_run_review_job_keeps_http_envelope_when_lookup_is_down(staged) -> None:
 
     with pytest.raises(LauncherJobError, match="codex exit 1") as excinfo:
         run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)  # type: ignore[arg-type]
+    assert excinfo.value.code == "CODEX_UNAVAILABLE"
+
+
+def test_run_review_job_keeps_pool_timeout_from_the_proxy(staged, monkeypatch) -> None:
+    """AR51-068: a retrieved pool-timeout outcome stays an upstream failure."""
+    from app.services.constants import CODEX_UPSTREAM_UNAVAILABLE
+
+    base, job_id, ref = staged
+    fake = FakeDocker()
+    fake.wait_code = 1
+    fake.logs = lambda container_id, tail=200: "opr-review: codex exit 1"  # type: ignore[method-assign]
+    work = base / job_id / ".opr-work"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "codex-session.log").write_text("Error: failed to write review result\n", encoding="utf-8")
+    monkeypatch.setattr("app.launcher.jobs.read_proxy_job_result", lambda *_a, **_k: "upstream_pool_timeout")
+
+    with pytest.raises(LauncherJobError, match="codex exit 1") as excinfo:
+        run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)  # type: ignore[arg-type]
     assert excinfo.value.code == CODEX_UPSTREAM_UNAVAILABLE
+
+
+def test_truncated_outcome_keeps_the_review_classification(staged, monkeypatch) -> None:
+    """AR51-072: a short outcome body falls back to the session-log classification."""
+    import http.client
+
+    base, job_id, ref = staged
+    fake = FakeDocker()
+    fake.wait_code = 1
+    fake.logs = lambda container_id, tail=200: "opr-review: codex exit 1"  # type: ignore[method-assign]
+    work = base / job_id / ".opr-work"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "codex-session.log").write_text("Error: failed to write review result\n", encoding="utf-8")
+
+    class _Short:
+        def read(self, _n: int = -1) -> bytes:
+            raise http.client.IncompleteRead(partial=b'{"result":')
+
+        def __enter__(self) -> _Short:
+            return self
+
+        def __exit__(self, *_exc: object) -> bool:
+            return False
+
+    monkeypatch.setattr("app.launcher.jobs.urllib.request.urlopen", lambda *_a, **_k: _Short())
+
+    with pytest.raises(LauncherJobError, match="codex exit 1") as excinfo:
+        run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)  # type: ignore[arg-type]
+    assert excinfo.value.code == "CODEX_UNAVAILABLE"
 
 
 def test_run_review_job_uses_proxy_rate_limit_when_the_marker_was_dropped(staged, monkeypatch) -> None:
