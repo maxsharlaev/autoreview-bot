@@ -886,6 +886,148 @@ async def test_journal_wait_respects_upstream_deadline(monkeypatch: pytest.Monke
             client.app.state.http = old
 
 
+@pytest.mark.parametrize("fail_checkpoint", [False, True])
+def test_sse_quota_requires_durable_outcome_before_delivery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, fail_checkpoint: bool
+) -> None:
+    import anyio
+    from app.launcher.jobs import _read_persisted_job_result
+    from app.model_proxy import tokens
+    from app.model_proxy.proxy import _TRUSTED_SSE
+
+    state = tmp_path / "jobs.json"
+    replace_synced = tokens._replace_synced
+    failed = []
+
+    def replace_snapshot(path, contents):
+        if fail_checkpoint and path == state and '"last_result": "upstream_quota"' in contents:
+            failed.append(path)
+            raise OSError("simulated outcome snapshot replacement failure")
+        return replace_synced(path, contents)
+
+    monkeypatch.setattr(tokens, "_replace_synced", replace_snapshot)
+    frame = b'event: error\ndata: {"code":"insufficient_quota","message":"provider quota"}\n\n'
+    outgoing = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                200, headers={"content-type": "text/event-stream", "x-request-id": "req_quota"}, content=frame
+            )
+        )
+    )
+    with _open_proxy(monkeypatch, PROXY_JOB_STATE_PATH=str(state)) as client:
+        old = _rebind_upstream(client, http=outgoing)
+        token = _issue(client, "quota-checkpoint")
+        try:
+            response = client.post("/v1/responses", headers={"Authorization": f"Bearer {token}"}, content=b"{}")
+            assert response.status_code == 200
+            assert bool(failed) == fail_checkpoint
+            assert response.content == (b"" if fail_checkpoint else _TRUSTED_SSE["upstream_quota"])
+        finally:
+            anyio.run(outgoing.aclose)
+            client.app.state.http = old
+
+    expected = "persist_failed" if fail_checkpoint else "upstream_quota"
+    assert _read_persisted_job_result("quota-checkpoint", token, request_id="req_quota") == expected
+
+
+def test_overall_timeout_is_visible_while_outcome_checkpoint_is_blocked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    import anyio
+    from app.launcher.jobs import _read_persisted_job_result, _select_proxy_result, apply_proxy_job_result
+    from app.model_proxy import tokens
+    from app.services.constants import CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE
+
+    entered = threading.Event()
+    release = threading.Event()
+    state = tmp_path / "jobs.json"
+    replace_synced = tokens._replace_synced
+
+    def block_snapshot(path, contents):
+        if path == state and '"last_result": "upstream_timeout"' in contents:
+            entered.set()
+            assert release.wait(5)
+        return replace_synced(path, contents)
+
+    async def wait_for_headers(_: httpx.Request) -> httpx.Response:
+        await asyncio.Event().wait()
+        raise AssertionError("upstream should have been cancelled")
+
+    monkeypatch.setattr(tokens, "_replace_synced", block_snapshot)
+    outgoing = httpx.AsyncClient(transport=httpx.MockTransport(wait_for_headers))
+    with _open_proxy(monkeypatch, PROXY_JOB_STATE_PATH=str(state), PROXY_UPSTREAM_TIMEOUT_SECONDS="0.3") as client:
+        old = client.app.state.http
+        client.app.state.http = outgoing
+        token = _issue(client, "overall-timeout")
+        headers = {"Authorization": f"Bearer {token}"}
+        try:
+            response = client.post("/v1/responses", headers=headers, content=b"{}")
+            assert response.status_code == 504 and response.content == b""
+            assert entered.wait(2)
+            request_id = response.headers["x-request-id"]
+            assert _read_persisted_job_result("overall-timeout", token, request_id=request_id) == ""
+            live = client.get("/internal/jobs/overall-timeout/outcome?include_attempts=true", headers=headers).json()
+            selected = _select_proxy_result(live["result"], live["attempts"], live["request_ids"], "", request_id)
+            assert selected == "upstream_timeout"
+            assert apply_proxy_job_result(CODEX_UNAVAILABLE, selected) == CODEX_UPSTREAM_UNAVAILABLE
+        finally:
+            release.set()
+            anyio.run(outgoing.aclose)
+            client.app.state.http = old
+
+    assert _read_persisted_job_result("overall-timeout", token, request_id=request_id) == "upstream_timeout"
+
+
+@pytest.mark.asyncio
+async def test_older_provider_rejection_remains_addressable_after_local_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from app.launcher.jobs import _read_persisted_job_result, _select_proxy_result, apply_proxy_job_result
+    from app.services.constants import CODEX_AUTH, CODEX_UNAVAILABLE
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def reject(_: httpx.Request) -> httpx.Response:
+        entered.set()
+        await release.wait()
+        return httpx.Response(401, headers={"x-request-id": "req_auth"}, json={"error": "invalid_api_key"})
+
+    state = tmp_path / "jobs.json"
+    outgoing = httpx.AsyncClient(transport=httpx.MockTransport(reject))
+    with _open_proxy(monkeypatch, PROXY_JOB_STATE_PATH=str(state), PROXY_MAX_CONCURRENT_PER_JOB="1") as client:
+        old = client.app.state.http
+        client.app.state.http = outgoing
+        token = _issue(client, "overlap-local")
+        headers = {"Authorization": f"Bearer {token}"}
+        try:
+            transport = httpx.ASGITransport(app=client.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                older = asyncio.create_task(ac.post("/v1/responses", headers=headers, content=b"{}"))
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=3)
+                    newer = await ac.post("/v1/responses", headers=headers, content=b"{}")
+                    assert newer.status_code == 429 and newer.json()["error"] == "concurrency_limit"
+                finally:
+                    release.set()
+                    response = await asyncio.wait_for(older, timeout=3)
+                assert response.status_code == 401
+                request_id = response.headers["x-request-id"]
+                live = (
+                    await ac.get("/internal/jobs/overlap-local/outcome?include_attempts=true", headers=headers)
+                ).json()
+                assert live["result"] == "concurrency_limit"
+                selected = _select_proxy_result(live["result"], live["attempts"], live["request_ids"], "", request_id)
+                assert selected == "upstream_auth"
+                assert apply_proxy_job_result(CODEX_UNAVAILABLE, selected) == CODEX_AUTH
+        finally:
+            await outgoing.aclose()
+            client.app.state.http = old
+
+    assert _read_persisted_job_result("overlap-local", token, request_id=request_id) == "upstream_auth"
+    assert _read_persisted_job_result("overlap-local", token) == "concurrency_limit"
+
+
 def test_failed_checkpoint_does_not_restore_spent_allowance(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed write must not leave memory ahead of the file a restart loads."""
     from app.model_proxy.tokens import TokenStore
@@ -1780,15 +1922,15 @@ async def test_sse_yield_rechecks_the_token_after_the_checkpoint(monkeypatch: py
     body = b'{"stream":true}'
     started = threading.Event()
     release = threading.Event()
-    real_note = TokenStore.note_result
+    real_checkpoint = TokenStore.checkpoint
 
-    def slow_note(self, rec, result, *, attempt=None):
-        if result == "ok":
+    def slow_checkpoint(self):
+        if any(rec.last_result == "ok" for rec in self._by_hash.values()):
             started.set()
             assert release.wait(3)
-        return real_note(self, rec, result, attempt=attempt)
+        return real_checkpoint(self)
 
-    monkeypatch.setattr(TokenStore, "note_result", slow_note)
+    monkeypatch.setattr(TokenStore, "checkpoint", slow_checkpoint)
 
     class _Hang(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -2171,7 +2313,7 @@ async def test_cancel_during_generated_error_journal_refunds(
     release = threading.Event()
     stream = phase == "sse_journal"
     real_append = TokenStore.append_journal_line
-    real_note = TokenStore.note_result
+    real_checkpoint = TokenStore.checkpoint
     blocked = {"done": False}
 
     def block_first(self, seq: int, token_hash: str, delta: int) -> bool:
@@ -2181,14 +2323,14 @@ async def test_cancel_during_generated_error_journal_refunds(
             assert release.wait(3)
         return real_append(self, seq, token_hash, delta)
 
-    def block_note(self, rec, result, *, attempt=None):
-        if phase == "5xx_checkpoint" and result == "upstream_5xx":
+    def block_checkpoint(self):
+        if phase == "5xx_checkpoint" and any(rec.last_result == "upstream_5xx" for rec in self._by_hash.values()):
             started.set()
             assert release.wait(3)
-        return real_note(self, rec, result, attempt=attempt)
+        return real_checkpoint(self)
 
     monkeypatch.setattr(TokenStore, "append_journal_line", block_first)
-    monkeypatch.setattr(TokenStore, "note_result", block_note)
+    monkeypatch.setattr(TokenStore, "checkpoint", block_checkpoint)
 
     class _Down(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -2888,13 +3030,13 @@ async def test_json_body_is_not_sent_when_the_token_expires(
     request_body = b'{"model":"x"}'
     started = threading.Event()
     release = threading.Event()
-    real_note = TokenStore.note_result
+    real_checkpoint = TokenStore.checkpoint
 
-    def slow_note(self, rec, result, *, attempt=None):
-        if result == "upstream_status":
+    def slow_checkpoint(self):
+        if any(rec.last_result == "upstream_status" for rec in self._by_hash.values()):
             started.set()
             assert release.wait(3)
-        return real_note(self, rec, result, attempt=attempt)
+        return real_checkpoint(self)
 
     real_end = TokenStore.end_request
 
@@ -2904,7 +3046,7 @@ async def test_json_body_is_not_sent_when_the_token_expires(
         return real_end(self, rec, refund_request=refund_request)
 
     if phase == "checkpoint":
-        monkeypatch.setattr(TokenStore, "note_result", slow_note)
+        monkeypatch.setattr(TokenStore, "checkpoint", slow_checkpoint)
     else:
         monkeypatch.setattr(TokenStore, "end_request", slow_end)
     state = tmp_path / "jobs.json"
@@ -2959,10 +3101,10 @@ async def test_json_body_is_not_sent_when_the_token_expires(
 
 
 @pytest.mark.parametrize("padding", [b"", b"x" * 1024])
-def test_generated_sse_charge_survives_restart_before_the_outcome_snapshot(
+def test_generated_sse_charge_survives_restart_after_a_refund_checkpoint(
     monkeypatch: pytest.MonkeyPatch, tmp_path, padding: bytes
 ) -> None:
-    """A delivered trusted SSE frame stays charged even if its outcome snapshot is skipped."""
+    """A checkpoint between reservation and refund preserves the marker charge."""
     from app.model_proxy.proxy import _TRUSTED_SSE
     from app.model_proxy.tokens import TokenStore
 
@@ -2977,7 +3119,6 @@ def test_generated_sse_charge_survives_restart_before_the_outcome_snapshot(
         return append(self, seq, token_hash, delta)
 
     monkeypatch.setattr(TokenStore, "append_journal_line", checkpoint_before_refund)
-    monkeypatch.setattr(TokenStore, "note_result", lambda self, rec, result, attempt=None: None)
     state = tmp_path / "jobs.json"
     with _open_proxy(
         monkeypatch,

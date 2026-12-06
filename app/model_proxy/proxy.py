@@ -844,16 +844,6 @@ async def _durable_refund(store: TokenStore, rec: JobTokenRecord, n: int) -> int
     return refunded
 
 
-async def _durable_note(
-    store: TokenStore,
-    rec: JobTokenRecord,
-    result: str,
-    attempt: int | None,
-) -> None:
-    """Checkpoint the outcome off the event loop."""
-    await asyncio.to_thread(store.note_result, rec, result, attempt=attempt)
-
-
 def _5xx_forward_headers(response: httpx.Response) -> dict[str, str]:
     out: dict[str, str] = {}
     for key, value in response.headers.items():
@@ -937,13 +927,17 @@ async def forward_responses(
         _track_settlement(task)
         try:
             async with asyncio.timeout(_remaining(overall_deadline)):
-                await asyncio.shield(task)
+                return bool(await asyncio.shield(task))
         except TimeoutError:
             return False
-        return True
 
     async def _publish(result: str) -> bool:
-        return await _wait_for_settlement(_durable_note(store, rec, result, attempt_id))
+        # Make the correlated result visible before returning, even when the
+        # deadline has elapsed and the snapshot must settle in the background.
+        recorded = store.record_result(rec, result, attempt=attempt_id)
+        if not recorded or not settings.job_state_path:
+            return True
+        return await _wait_for_settlement(asyncio.to_thread(store.checkpoint))
 
     async def _refund(n: int) -> None:
         if n:
@@ -1594,7 +1588,7 @@ async def forward_responses(
         if not await _publish(result):
             metrics.REQUESTS.labels(result="persist_failed").inc()
             await _publish("persist_failed")
-            return Response(status_code=503, media_type="application/json")
+            return Response(status_code=503, media_type="application/json", headers={"x-request-id": request_id})
         await _close_upstream()
         metrics.ACTIVE_JOBS.set(store.active_job_count())
         buffered = BufferedProviderResponse(

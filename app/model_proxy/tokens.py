@@ -62,6 +62,7 @@ LOCAL_FAILURE_RESULTS = frozenset(
         "expired",
     }
 )
+_ATTEMPT_RESULTS = _PROVIDER_RESULTS | LOCAL_FAILURE_RESULTS | _GENERIC_TERMINAL_RESULTS
 _MAX_ATTEMPT_RESULTS = 32
 
 
@@ -75,7 +76,7 @@ def load_attempt_results(value: object) -> dict[str, str]:
         and key.isascii()
         and key.isdecimal()
         and isinstance(label, str)
-        and label in _PROVIDER_RESULTS | LOCAL_FAILURE_RESULTS | _GENERIC_TERMINAL_RESULTS
+        and label in _ATTEMPT_RESULTS
     }
 
 
@@ -881,8 +882,12 @@ class TokenStore:
                 del live.failure_at_start[next(iter(live.failure_at_start))]
             return live.attempt_seq
 
-    def note_result(self, rec: JobTokenRecord, result: str, *, attempt: int | None = None) -> None:
-        """Remember the outcome of one attempt (AR51-046 / AR51-041).
+    def note_result(self, rec: JobTokenRecord, result: str, *, attempt: int | None = None) -> bool:
+        """Record an outcome and report whether any required checkpoint succeeded."""
+        return not self.record_result(rec, result, attempt=attempt) or self.checkpoint()
+
+    def record_result(self, rec: JobTokenRecord, result: str, *, attempt: int | None = None) -> bool:
+        """Remember an outcome in memory and return whether to checkpoint it.
 
         Keep the aggregate for clients that lack a terminal diagnostic.
         Preserve competing failures for the launcher to match to Codex's
@@ -890,11 +895,11 @@ class TokenStore:
         """
         label = (result or "").strip()
         if not label:
-            return
+            return False
         with self._lock:
             live = self._by_hash.get(rec.token_hash)
             if live is None:
-                return
+                return False
             if attempt is None:
                 live.attempt_seq += 1
                 attempt = live.attempt_seq
@@ -902,56 +907,45 @@ class TokenStore:
             else:
                 previous_failure = live.failure_at_start.get(attempt)
             after = live.result_attempt is not None and previous_failure == live.result_attempt
-            # A second note from an attempt that already published is cleanup.
-            # An older in-flight request can still publish the failure that
-            # terminates the review, including quota and authentication errors.
-            if live.result_attempt is not None and attempt < live.result_attempt and attempt in live.published:
-                return
-            if (
-                live.result_attempt is not None
-                and attempt < live.result_attempt
-                and attempt not in live.published
-                and label not in _PROVIDER_RESULTS
-                and label not in LOCAL_FAILURE_RESULTS
-            ):
-                self._remember_published(live, attempt, label)
-                if label in _GENERIC_TERMINAL_RESULTS:
-                    self._persist_locked()
-                return
-            if live.last_result in LOCAL_FAILURE_RESULTS:
-                if label in {"ok", "cancelled"} or (live.result_attempt is not None and attempt < live.result_attempt):
-                    return
+            local_result = live.last_result in LOCAL_FAILURE_RESULTS
+            if live.result_attempt is not None and attempt < live.result_attempt:
+                if attempt in live.published:
+                    return live.recent_failures.get(str(attempt)) == label
+                # Keep an older terminal failure available by request ID even
+                # when it cannot replace the newer aggregate.
+                if local_result or label not in _PROVIDER_RESULTS | LOCAL_FAILURE_RESULTS:
+                    self._remember_published(live, attempt, label)
+                    return label in _ATTEMPT_RESULTS
+            if local_result and label in {"ok", "cancelled"}:
+                return False
             if not after and (
                 (live.last_result in _TERMINAL_REJECTIONS and label == "upstream_rate_limit")
                 or (live.last_result in _ACTIONABLE_RESULTS and label in _OUTAGE_RESULTS)
             ):
                 self._remember_published(live, attempt, label)
-                self._persist_locked()
-                return
+                return True
             if label in _OUTAGE_RESULTS:
                 live.outage_attempt = attempt
                 live.last_result = label
                 live.result_attempt = attempt
                 self._remember_published(live, attempt, label)
-                self._persist_locked()
-                return
+                return True
             if label in LOCAL_FAILURE_RESULTS:
                 live.outage_attempt = None
                 live.last_result = label
                 live.result_attempt = attempt
                 self._remember_published(live, attempt, label)
-                self._persist_locked()
-                return
+                return True
             concurrent_outage = live.outage_attempt is not None and not after
             concurrent_rejection = live.last_result in _ACTIONABLE_RESULTS and not after
             if (concurrent_outage and label in {"ok", "cancelled"}) or (
                 concurrent_rejection and label in {"ok", "cancelled"}
             ):
                 self._remember_published(live, attempt, label)
-                return
+                return False
             if label == "cancelled" and live.last_result in _PROVIDER_RESULTS:
                 self._remember_published(live, attempt, label)
-                return
+                return False
             if label in _ACTIONABLE_RESULTS or (after and label == "ok"):
                 live.outage_attempt = None
             if label == "ok":
@@ -959,7 +953,7 @@ class TokenStore:
             live.last_result = label
             live.result_attempt = attempt
             self._remember_published(live, attempt, label)
-            self._persist_locked()
+            return True
 
     def register_request_id(self, rec: JobTokenRecord, attempt: int, preferred: str = "") -> str:
         request_id = preferred if valid_proxy_request_id(preferred) else f"opr-{secrets.token_hex(12)}"
@@ -980,7 +974,7 @@ class TokenStore:
     def _remember_published(live: JobTokenRecord, attempt: int, label: str) -> None:
         """Keep a bounded map of the first label each attempt published."""
         live.published[attempt] = label
-        if label in _PROVIDER_RESULTS | LOCAL_FAILURE_RESULTS | _GENERIC_TERMINAL_RESULTS:
+        if label in _ATTEMPT_RESULTS:
             key = str(attempt)
             live.recent_failures.pop(key, None)
             live.recent_failures[key] = label
