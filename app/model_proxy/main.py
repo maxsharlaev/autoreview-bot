@@ -17,7 +17,7 @@ from app.model_proxy.auth import require_issuer_auth, resolve_job_bearer
 from app.model_proxy.providers import build_provider
 from app.model_proxy.proxy import allowlist_check, forward_responses, read_bounded_body
 from app.model_proxy.settings import ProxySettings, validate_settings
-from app.model_proxy.tokens import TokenStore
+from app.model_proxy.tokens import TokenPersistError, TokenStore
 from app.model_proxy.upstream_client import close_upstream_clients, lease_app_client, open_upstream_client
 
 logger = logging.getLogger(__name__)
@@ -94,7 +94,7 @@ def issue_token(
     body: IssueTokenRequest,
     request: Request,
     authorization: str | None = Header(default=None),
-) -> IssueTokenResponse:
+) -> IssueTokenResponse | Response:
     settings = _settings(request)
     try:
         require_issuer_auth(settings, authorization)
@@ -116,6 +116,13 @@ def issue_token(
     except ValueError as exc:
         metrics.TOKEN_ISSUE.labels(result="invalid").inc()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except TokenPersistError:
+        metrics.TOKEN_ISSUE.labels(result="persist_failed").inc()
+        return Response(
+            status_code=503,
+            content='{"error":"persist_failed"}',
+            media_type="application/json",
+        )
     metrics.TOKEN_ISSUE.labels(result="ok").inc()
     metrics.ACTIVE_JOBS.set(_store(request).active_job_count())
     return IssueTokenResponse(
@@ -176,7 +183,44 @@ async def catch_all(full_path: str, request: Request) -> Response:
         except ValueError:
             pass
 
-    limit_err = await asyncio.to_thread(store.begin_request, rec, body_len=0)
+    # Await a gate so cancelling this request does not cancel the admission
+    # thread. The slot is released only after that thread finishes.
+    loop = asyncio.get_running_loop()
+    gate: asyncio.Future[str | None] = loop.create_future()
+
+    async def _admit() -> str | None:
+        return await asyncio.to_thread(store.begin_request, rec, body_len=0)
+
+    admission = asyncio.create_task(_admit())
+
+    def _finish_admission(task: asyncio.Task[str | None]) -> None:
+        if gate.done():
+            return
+        if task.cancelled():
+            gate.set_exception(asyncio.CancelledError())
+            return
+        exc = task.exception()
+        if exc is not None:
+            gate.set_exception(exc)
+            return
+        gate.set_result(task.result())
+
+    admission.add_done_callback(_finish_admission)
+    try:
+        limit_err = await gate
+    except asyncio.CancelledError:
+        # The worker thread keeps running after this await is cancelled.
+        # Release the slot only when admission actually took it, then re-raise.
+        task = asyncio.current_task()
+        if task is not None:
+            while task.uncancel():
+                pass
+        limit_err = await asyncio.shield(admission)
+        if limit_err is None:
+            await asyncio.shield(asyncio.to_thread(store.end_request, rec, refund_request=True))
+        if task is not None:
+            task.cancel()
+        raise
     if limit_err:
         metrics.REQUESTS.labels(result=limit_err).inc()
         if limit_err == "persist_failed":

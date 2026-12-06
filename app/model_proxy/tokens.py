@@ -99,6 +99,10 @@ class IssuedToken:
     owner_id: str
 
 
+class TokenPersistError(RuntimeError):
+    """The job-state file was not replaced. Do not hand out the new bearer."""
+
+
 class TokenStore:
     """Hashed job tokens. A configured state file reloads them after a process restart."""
 
@@ -110,6 +114,9 @@ class TokenStore:
         self._io_lock = threading.Lock()
         self._journal_seq = 0
         self._snapshot_seq = 0
+        # None until a snapshot file supplies ``_seq``. A sidecar alone is stale
+        # if the jobs file was replaced and the process died before the sidecar.
+        self._embedded_seq: int | None = None
         self._by_hash: dict[str, JobTokenRecord] = {}
         self._by_job: dict[str, str] = {}  # job_id -> token_hash
         self._load_state()
@@ -131,9 +138,12 @@ class TokenStore:
             return
         if not isinstance(data, dict):
             return
+        embedded = data.get("_seq")
+        if isinstance(embedded, int) and not isinstance(embedded, bool):
+            self._embedded_seq = max(0, embedded)
         now = time.time()
         for token_hash, item in data.items():
-            if not isinstance(token_hash, str) or not isinstance(item, dict):
+            if token_hash == "_seq" or not isinstance(token_hash, str) or not isinstance(item, dict):
                 continue
             try:
                 job_id = str(item["job_id"])
@@ -187,11 +197,14 @@ class TokenStore:
         if paths is None:
             return
         journal, seq_file = paths
-        base = 0
-        try:
-            base = int(seq_file.read_text(encoding="utf-8").strip() or "0")
-        except (OSError, ValueError):
+        if self._embedded_seq is not None:
+            base = self._embedded_seq
+        else:
             base = 0
+            try:
+                base = int(seq_file.read_text(encoding="utf-8").strip() or "0")
+            except (OSError, ValueError):
+                base = 0
         self._snapshot_seq = max(0, base)
         high = self._snapshot_seq
         try:
@@ -263,9 +276,9 @@ class TokenStore:
     def _write_snapshot(self, path: str, payload: dict[str, dict[str, object]], seq: int) -> bool:
         """Replace the state file. Does not take ``_lock``.
 
-        An older snapshot must not overwrite a newer one. Journal lines newer
-        than ``seq`` stay, so a crash between the file replace and the seq
-        sidecar can only double-count (stricter), never restore spent allowance.
+        An older snapshot must not overwrite a newer one. ``_seq`` is stored in
+        the same file as the jobs, so a restart cannot replay a refund the
+        snapshot already includes (security / resource-limits).
         """
         dest = Path(path)
         paths = self._journal_paths()
@@ -273,6 +286,8 @@ class TokenStore:
             return True
         journal, seq_file = paths
         replaced = False
+        document = dict(payload)
+        document["_seq"] = seq
         try:
             with self._io_lock:
                 if seq < self._snapshot_seq:
@@ -280,11 +295,12 @@ class TokenStore:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 tmp = dest.with_suffix(dest.suffix + ".tmp")
                 with tmp.open("w", encoding="utf-8") as handle:
-                    handle.write(json.dumps(payload))
+                    handle.write(json.dumps(document))
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.replace(tmp, dest)
                 replaced = True
+                self._embedded_seq = seq
                 seq_tmp = seq_file.with_suffix(seq_file.suffix + ".tmp")
                 with seq_tmp.open("w", encoding="utf-8") as handle:
                     handle.write(str(seq))
@@ -463,11 +479,14 @@ class TokenStore:
         now = time.time()
         with self._lock:
             self._purge_expired(now)
+            old: JobTokenRecord | None = None
             old_hash = self._by_job.get(jid)
             if old_hash:
                 old = self._by_hash.get(old_hash)
                 if old is not None:
-                    self._drop_record(old, persist=False)
+                    # Keep the old bearer valid until the replacement is durable.
+                    self._by_hash.pop(old.token_hash, None)
+                    self._by_job.pop(old.job_id, None)
             rec = JobTokenRecord(
                 token_hash=token_hash,
                 job_id=jid,
@@ -478,7 +497,16 @@ class TokenStore:
             )
             self._by_hash[token_hash] = rec
             self._by_job[jid] = token_hash
-            self._persist_locked()
+            if not self._persist_locked():
+                self._by_hash.pop(token_hash, None)
+                if self._by_job.get(jid) == token_hash:
+                    self._by_job.pop(jid, None)
+                if old is not None:
+                    self._by_hash[old.token_hash] = old
+                    self._by_job[old.job_id] = old.token_hash
+                raise TokenPersistError("job state write failed")
+            if old is not None:
+                old.invalidated.set()
         logger.info(
             "model_proxy token issued job_id=%s owner_id=%s first_use_ttl=%s",
             jid,

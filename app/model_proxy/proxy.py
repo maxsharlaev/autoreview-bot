@@ -728,7 +728,48 @@ async def _durable_consume(store: TokenStore, rec: JobTokenRecord, n: int) -> tu
     taken, seq = store.stage_out(rec, n)
     if taken == 0 or seq == 0:
         return taken, False
-    ok = await asyncio.to_thread(store.append_journal_line, seq, rec.token_hash, taken)
+    # Await a gate, not the append task. Cancelling this request would otherwise
+    # cancel the task it is waiting on, and the thread would still write the
+    # charge with nobody left to refund it (security / resource-limits).
+    loop = asyncio.get_running_loop()
+    gate: asyncio.Future[bool] = loop.create_future()
+
+    async def _append() -> bool:
+        return await asyncio.to_thread(store.append_journal_line, seq, rec.token_hash, taken)
+
+    append = asyncio.create_task(_append())
+
+    def _finish(task: asyncio.Task[bool]) -> None:
+        if gate.done():
+            return
+        if task.cancelled():
+            gate.set_result(False)
+            return
+        exc = task.exception()
+        if exc is not None:
+            gate.set_exception(exc)
+            return
+        gate.set_result(bool(task.result()))
+
+    append.add_done_callback(_finish)
+    try:
+        ok = await gate
+    except asyncio.CancelledError:
+        # Cancellation here is before the caller records the chunk, so the
+        # request finally cannot refund it. Wait for the append, then journal
+        # the opposite delta so a restart agrees with this process.
+        task = asyncio.current_task()
+        if task is not None:
+            while task.uncancel():
+                pass
+        ok = bool(await asyncio.shield(append))
+        if ok:
+            await asyncio.shield(_durable_refund(store, rec, taken))
+        else:
+            store.rollback_out(rec, taken)
+        if task is not None:
+            task.cancel()
+        raise
     if not ok:
         store.rollback_out(rec, taken)
         return 0, True
@@ -1125,6 +1166,18 @@ async def forward_responses(
                         out.extend(marker)
             return bytes(out), terminal
 
+        async def _unsent_after_expiry(emitted: bytes) -> bytes:
+            """Drop buffered upstream bytes when the token died during the checkpoint.
+
+            Re-check immediately before the yield. The timeout drain and the
+            chunk path both await storage between the earlier validity check
+            and this point (security / authorization).
+            """
+            if not emitted or store.still_valid(rec):
+                return emitted
+            await _durable_refund(store, rec, len(emitted))
+            return b""
+
         def _byte_limit_trailer() -> bytes:
             """Refund unyielded hold and emit a fully charged local trailer.
 
@@ -1161,8 +1214,12 @@ async def forward_responses(
                         terminal_forwarded = True
                         await _publish_terminal()
                     if emitted:
-                        metrics.BYTES.labels(direction="out").inc(len(emitted))
-                        yield emitted
+                        forwarded = await _unsent_after_expiry(emitted)
+                        if not forwarded:
+                            result_label = "expired"
+                            return
+                        metrics.BYTES.labels(direction="out").inc(len(forwarded))
+                        yield forwarded
                     if terminal_done:
                         return
                     if _apply_terminal():
@@ -1192,8 +1249,12 @@ async def forward_responses(
                         terminal_forwarded = True
                         await _publish_terminal()
                     if emitted:
-                        metrics.BYTES.labels(direction="out").inc(len(emitted))
-                        yield emitted
+                        forwarded = await _unsent_after_expiry(emitted)
+                        if not forwarded:
+                            result_label = "expired"
+                            return
+                        metrics.BYTES.labels(direction="out").inc(len(forwarded))
+                        yield forwarded
                     if terminal_done:
                         return
                     if _apply_terminal():
@@ -1223,8 +1284,12 @@ async def forward_responses(
                         terminal_forwarded = True
                         await _publish_terminal()
                     if emitted:
-                        metrics.BYTES.labels(direction="out").inc(len(emitted))
-                        yield emitted
+                        forwarded = await _unsent_after_expiry(emitted)
+                        if not forwarded:
+                            result_label = "expired"
+                            return
+                        metrics.BYTES.labels(direction="out").inc(len(forwarded))
+                        yield forwarded
                     if terminal_done:
                         return
                     if not store.still_valid(rec):
@@ -1263,8 +1328,12 @@ async def forward_responses(
                     terminal_forwarded = True
                     await _publish_terminal()
                 if emitted:
-                    metrics.BYTES.labels(direction="out").inc(len(emitted))
-                    yield emitted
+                    forwarded = await _unsent_after_expiry(emitted)
+                    if not forwarded:
+                        result_label = "expired"
+                        return
+                    metrics.BYTES.labels(direction="out").inc(len(forwarded))
+                    yield forwarded
                 if terminal_done:
                     # Drop and refund any bytes buffered after the terminal so
                     # undelivered payload cannot linger charged (security).
