@@ -802,6 +802,21 @@ async def _durable_consume(store: TokenStore, rec: JobTokenRecord, n: int) -> tu
     return taken, False
 
 
+async def _journal_existing_delta(store: TokenStore, rec: JobTokenRecord, delta: int) -> bool:
+    """Append a journal line for bytes already moved in memory.
+
+    Generated SSE replacements and trailers adjust the counter without a new
+    reservation. The line has to land before the next snapshot, or a restart
+    keeps the pre-adjustment charge (security / resource-limits).
+    """
+    if delta == 0:
+        return True
+    seq = store.alloc_journal_seq()
+    if seq == 0:
+        return True
+    return await asyncio.to_thread(store.append_journal_line, seq, rec.token_hash, delta)
+
+
 async def _durable_refund(store: TokenStore, rec: JobTokenRecord, n: int) -> int:
     """Return outbound bytes and journal the refund off the event loop."""
     refunded, seq = store.stage_refund(rec, n)
@@ -1154,7 +1169,7 @@ async def forward_responses(
                 return True
             return False
 
-        def _drain_complete_frames(*, eof: bool = False) -> tuple[bytes, bool]:
+        async def _drain_complete_frames(*, eof: bool = False) -> tuple[bytes, bool]:
             """Return ``(forwardable frames, terminal_committed)`` from ``hold``.
 
             When ``eof`` is set, flush inspector bare-CR state before committing
@@ -1175,15 +1190,23 @@ async def forward_responses(
                     if marker:
                         # Swap the provider frame for the trusted token so Codex
                         # consumes the classification itself (AR51-041 / security).
+                        # Journal the net delta before anything snapshots memory.
                         if store.refund_and_try_consume_out(rec, len(frame), len(marker)):
-                            out.extend(marker)
+                            if await _journal_existing_delta(store, rec, len(marker) - len(frame)):
+                                out.extend(marker)
+                            else:
+                                store.refund_and_try_consume_out(rec, len(marker), len(frame))
                         else:
                             # Rollback left the dropped frame charged (AR51-052).
                             store.refund_bytes_out(rec, len(frame))
+                            if not await _journal_existing_delta(store, rec, -len(frame)):
+                                store.try_consume_bytes_out(rec, len(frame))
                     else:
                         out.extend(frame)
                     for extra in frames[index + 1 :]:
                         store.refund_bytes_out(rec, len(extra))
+                        if not await _journal_existing_delta(store, rec, -len(extra)):
+                            store.try_consume_bytes_out(rec, len(extra))
                     break
                 out.extend(frame)
             if eof and not terminal:
@@ -1192,7 +1215,10 @@ async def forward_responses(
                     terminal = True
                     marker = _trusted_outcome_sse(result_label)
                     if marker and store.try_consume_bytes_out(rec, len(marker)):
-                        out.extend(marker)
+                        if await _journal_existing_delta(store, rec, len(marker)):
+                            out.extend(marker)
+                        else:
+                            store.refund_bytes_out(rec, len(marker))
             return bytes(out), terminal
 
         async def _unsent_after_expiry(emitted: bytes) -> bytes:
@@ -1232,20 +1258,27 @@ async def forward_responses(
             metrics.BYTES.labels(direction="out").inc(len(forwarded))
             return forwarded
 
-        def _byte_limit_trailer() -> bytes:
+        async def _byte_limit_trailer() -> bytes:
             """Refund unyielded hold and emit a fully charged local trailer.
 
             Never send the trailer unless every byte is metered (security).
+            The net delta is journaled before the trailer is returned so a
+            later snapshot cannot keep only the pre-trailer charge.
             """
             dropped = len(hold)
             hold.clear()
             n = len(_BYTE_LIMIT_SSE)
             if store.refund_and_try_consume_out(rec, dropped, n):
+                if not await _journal_existing_delta(store, rec, n - dropped):
+                    store.refund_and_try_consume_out(rec, n, dropped)
+                    return b""
                 metrics.BYTES.labels(direction="out").inc(n)
                 return _BYTE_LIMIT_SSE
             # The rollback put the discarded hold back on the counter, and the
             # finalizer sees an empty hold (AR51-052).
             store.refund_bytes_out(rec, dropped)
+            if not await _journal_existing_delta(store, rec, -dropped):
+                store.try_consume_bytes_out(rec, dropped)
             return b""
 
         try:
@@ -1263,7 +1296,7 @@ async def forward_responses(
                     if kind == "expired" or not store.still_valid(rec):
                         result_label = "expired"
                         return
-                    emitted, terminal_done = _drain_complete_frames(eof=True)
+                    emitted, terminal_done = await _drain_complete_frames(eof=True)
                     forwarded = await _prepare_forward(emitted, terminal_done)
                     if forwarded is None:
                         return
@@ -1293,7 +1326,7 @@ async def forward_responses(
                     if not store.still_valid(rec):
                         result_label = "expired"
                         return
-                    emitted, terminal_done = _drain_complete_frames(eof=True)
+                    emitted, terminal_done = await _drain_complete_frames(eof=True)
                     forwarded = await _prepare_forward(emitted, terminal_done)
                     if forwarded is None:
                         return
@@ -1323,7 +1356,7 @@ async def forward_responses(
                     if not store.still_valid(rec):
                         result_label = "expired"
                         return
-                    emitted, terminal_done = _drain_complete_frames(eof=True)
+                    emitted, terminal_done = await _drain_complete_frames(eof=True)
                     forwarded = await _prepare_forward(emitted, terminal_done)
                     if forwarded is None:
                         return
@@ -1360,7 +1393,7 @@ async def forward_responses(
                     return
                 if accepted > 0:
                     hold.extend(chunk[:accepted])
-                emitted, terminal_done = _drain_complete_frames()
+                emitted, terminal_done = await _drain_complete_frames()
                 # Commit before yield so a disconnect mid-send keeps the outcome
                 # without treating an unsent hold inspection as success (security).
                 forwarded = await _prepare_forward(emitted, terminal_done)
@@ -1388,7 +1421,7 @@ async def forward_responses(
                     result_label = "byte_limit"
                     await _durable_note(store, rec, "byte_limit", attempt_id)
                     await _close_upstream()
-                    trailer = _byte_limit_trailer()
+                    trailer = await _byte_limit_trailer()
                     if trailer:
                         yield trailer
                     return
@@ -1627,6 +1660,16 @@ async def forward_responses(
             extra={"job_id": rec.job_id, "kind": result},
         )
         await _durable_note(store, rec, result, attempt_id)
+        # The body was charged while the token was valid. Re-check after the
+        # checkpoint await and before active_job_count purges the row, so the
+        # refund still finds the bearer (security / authorization).
+        if not store.still_valid(rec):
+            await _release_buffered()
+            return Response(
+                status_code=401,
+                content=await _durable_fit(b'{"error":"expired"}'),
+                media_type="application/json",
+            )
         metrics.ACTIVE_JOBS.set(store.active_job_count())
         delivered = True
         return Response(

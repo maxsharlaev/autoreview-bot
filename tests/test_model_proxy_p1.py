@@ -2193,3 +2193,195 @@ async def test_cancel_during_terminal_publish_is_not_a_success(monkeypatch: pyte
                     await task
             await client.app.state.http.aclose()
             client.app.state.http = old
+
+
+def test_overlapping_replacement_keeps_only_the_committed_bearer(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed replacement must not revive the old bearer after a later one commits."""
+    import secrets
+
+    from app.model_proxy.tokens import TOKEN_PREFIX, TokenPersistError, TokenStore
+
+    settings = _budget_settings(str(tmp_path / "jobs.json"))
+    store = TokenStore(settings)
+    minted: list[str] = []
+
+    def capture(nbytes: int) -> str:
+        raw = f"{len(minted):02d}" + ("a" * (nbytes - 2))
+        minted.append(TOKEN_PREFIX + raw)
+        return raw
+
+    monkeypatch.setattr(secrets, "token_urlsafe", capture)
+    original = store.issue(job_id="b" * 32, timeout_seconds=60)
+    assert original.token == minted[0]
+    real = TokenStore._write_snapshot
+    started = threading.Event()
+    release = threading.Event()
+    writes = {"n": 1}
+
+    def fail_second(self, path, payload, seq):
+        writes["n"] += 1
+        if writes["n"] == 2:
+            started.set()
+            assert release.wait(3)
+            return False
+        return real(self, path, payload, seq)
+
+    monkeypatch.setattr(TokenStore, "_write_snapshot", fail_second)
+    outcome: dict[str, str] = {}
+
+    def _failing() -> None:
+        try:
+            store.issue(job_id="b" * 32, timeout_seconds=60)
+            outcome["fail"] = "returned"
+        except TokenPersistError:
+            outcome["fail"] = "persist"
+
+    first = threading.Thread(target=_failing)
+    first.start()
+    assert started.wait(2)
+    second_box: dict[str, str] = {}
+
+    def _succeed() -> None:
+        issued = store.issue(job_id="b" * 32, timeout_seconds=60)
+        second_box["token"] = issued.token
+
+    second = threading.Thread(target=_succeed)
+    second.start()
+    release.set()
+    first.join(3)
+    second.join(3)
+    assert outcome["fail"] == "persist"
+    assert second_box["token"] == minted[2]
+    assert store.resolve(original.token) is None
+    assert store.resolve(minted[1]) is None
+    assert store.resolve(minted[2]) is not None
+    monkeypatch.setattr(TokenStore, "_write_snapshot", real)
+    restarted = TokenStore(settings)
+    assert restarted.resolve(original.token) is None
+    assert restarted.resolve(minted[1]) is None
+    assert restarted.resolve(minted[2]) is not None
+
+
+@pytest.mark.asyncio
+async def test_json_body_is_not_sent_when_the_token_expires_during_the_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Expiry during the outcome write drops the buffered JSON body."""
+    import json
+
+    from app.model_proxy.tokens import TokenStore
+
+    provider = b'{"secret":"PROVIDER_BODY"}'
+    request_body = b'{"model":"x"}'
+    started = threading.Event()
+    release = threading.Event()
+    real_note = TokenStore.note_result
+
+    def slow_note(self, rec, result, *, attempt=None):
+        if result == "upstream_status":
+            started.set()
+            assert release.wait(3)
+        return real_note(self, rec, result, attempt=attempt)
+
+    monkeypatch.setattr(TokenStore, "note_result", slow_note)
+    state = tmp_path / "jobs.json"
+    with _open_proxy(
+        monkeypatch,
+        PROXY_JOB_STATE_PATH=str(state),
+        PROXY_MAX_BYTES_PER_JOB="100000",
+        PROXY_UPSTREAM_TIMEOUT_SECONDS="5",
+        PROXY_STREAM_IDLE_TIMEOUT_SECONDS="5",
+    ) as client:
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=provider, headers={"content-type": "application/json"})
+
+        old = _rebind_upstream(client, http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        token = _issue(client, "c" * 32)
+        live = client.app.state.store.resolve(token)
+        assert live is not None
+        box: dict[str, httpx.Response] = {}
+
+        def _post() -> None:
+            box["resp"] = client.post(
+                "/v1/responses",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                content=request_body,
+            )
+
+        worker = threading.Thread(target=_post)
+        worker.start()
+        try:
+            assert started.wait(3)
+            live.expires_at = time.time() - 1
+            release.set()
+            worker.join(5)
+            response = box["resp"]
+            assert response.status_code == 401
+            assert b"PROVIDER_BODY" not in response.content
+            assert live.bytes_in + live.bytes_out == len(request_body) + len(response.content)
+            saved = json.loads(state.read_text())
+            digest = TokenStore.hash_token(token)
+            saved[digest]["expires_at"] = time.time() + 3600
+            state.write_text(json.dumps(saved))
+            restarted = TokenStore(_budget_settings(str(state), max_bytes=100000))
+            again = restarted.resolve(token)
+            assert again is not None
+            assert restarted.bytes_used(again) == len(request_body) + len(response.content)
+        finally:
+            release.set()
+            worker.join(3)
+            await client.app.state.http.aclose()
+            client.app.state.http = old
+
+
+def test_generated_sse_charge_survives_restart_before_the_outcome_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """A delivered trusted SSE frame stays charged even if its outcome snapshot is skipped."""
+    from app.model_proxy.proxy import _TRUSTED_SSE
+    from app.model_proxy.tokens import TokenStore
+
+    frame = b'event: error\ndata: {"code":"api_error"}\n\n'
+    marker = _TRUSTED_SSE["upstream_5xx"]
+    assert len(frame) < len(marker)
+    monkeypatch.setattr(TokenStore, "note_result", lambda self, rec, result, attempt=None: None)
+    state = tmp_path / "jobs.json"
+    with _open_proxy(
+        monkeypatch,
+        PROXY_JOB_STATE_PATH=str(state),
+        PROXY_MAX_BYTES_PER_JOB="100000",
+        PROXY_STREAM_IDLE_TIMEOUT_SECONDS="2",
+        PROXY_UPSTREAM_TIMEOUT_SECONDS="5",
+    ) as client:
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=frame, headers={"content-type": "text/event-stream"})
+
+        old = _rebind_upstream(client, http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        token = _issue(client, "d" * 32)
+        body = b'{"stream":true}'
+        try:
+            with client.stream(
+                "POST",
+                "/v1/responses",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                },
+                content=body,
+            ) as resp:
+                assert resp.status_code == 200
+                forwarded = b"".join(resp.iter_bytes())
+            assert marker in forwarded
+            assert b"api_error" not in forwarded
+            restarted = TokenStore(_budget_settings(str(state), max_bytes=100000))
+            again = restarted.resolve(token)
+            assert again is not None
+            assert restarted.bytes_used(again) == len(body) + len(marker)
+        finally:
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
+            client.app.state.http = old

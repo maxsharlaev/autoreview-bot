@@ -326,12 +326,14 @@ class TokenStore:
                 return True
             return False
 
-    def _persist_locked(self) -> bool:
+    def _persist_locked(self, *, release_lock: bool = True) -> bool:
         """Checkpoint live jobs. Caller holds ``_lock`` once.
 
         The file write runs without ``_lock`` so a slow volume cannot stall
-        another job's in-memory accounting. Returns False only when the jobs
-        file was not replaced. No-op (True) without a state path.
+        another job's in-memory accounting. ``release_lock=False`` keeps the
+        replacement invisible to other checkpoints until it commits
+        (security / authorization). Returns False only when the jobs file was
+        not replaced. No-op (True) without a state path.
         """
         path = self._state_path()
         if not path:
@@ -339,11 +341,13 @@ class TokenStore:
         self._journal_seq += 1
         seq = self._journal_seq
         payload = self._payload_locked()
-        self._lock.release()
+        if release_lock:
+            self._lock.release()
         try:
             return self._write_snapshot(path, payload, seq)
         finally:
-            self._lock.acquire()
+            if release_lock:
+                self._lock.acquire()
 
     def stage_out(self, rec: JobTokenRecord, n: int) -> tuple[int, int]:
         """Reserve up to ``n`` outbound bytes. Returns ``(taken, journal_seq)``.
@@ -367,6 +371,17 @@ class TokenStore:
                 return take, 0
             self._journal_seq += 1
             return take, self._journal_seq
+
+    def alloc_journal_seq(self) -> int:
+        """Reserve a journal sequence for a charge already applied in memory.
+
+        Zero when the store is memory-only. Does not change byte counters.
+        """
+        with self._lock:
+            if not self._state_path():
+                return 0
+            self._journal_seq += 1
+            return self._journal_seq
 
     def stage_refund(self, rec: JobTokenRecord, n: int) -> tuple[int, int]:
         """Give back up to ``n`` outbound bytes. Returns ``(refunded, journal_seq)``."""
@@ -503,13 +518,15 @@ class TokenStore:
             )
             self._by_hash[token_hash] = rec
             self._by_job[jid] = token_hash
-            if not self._persist_locked():
+            # Hold the lock across the write so another replacement or checkpoint
+            # cannot publish this bearer, or restore the previous one, first.
+            if not self._persist_locked(release_lock=False):
                 self._by_hash.pop(token_hash, None)
                 if self._by_job.get(jid) == token_hash:
                     self._by_job.pop(jid, None)
-                if old is not None:
-                    self._by_hash[old.token_hash] = old
-                    self._by_job[old.job_id] = old.token_hash
+                    if old is not None:
+                        self._by_hash[old.token_hash] = old
+                        self._by_job[old.job_id] = old.token_hash
                 raise TokenPersistError("job state write failed")
             if old is not None:
                 old.invalidated.set()
