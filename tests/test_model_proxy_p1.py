@@ -548,6 +548,10 @@ def test_overlapping_outage_preserves_terminal_provider_rejection(tmp_path, labe
     assert rec is not None
     outage = store.open_attempt(rec)
     rejection = store.open_attempt(rec)
+    ids = {
+        str(outage): store.register_request_id(rec, outage, "req_transport"),
+        str(rejection): store.register_request_id(rec, rejection, "req_rejection"),
+    }
     results = [(outage, "upstream_read_timeout"), (rejection, label)]
     for attempt, result in results if rejection_last else reversed(results):
         store.note_result(rec, result, attempt=attempt)
@@ -558,6 +562,7 @@ def test_overlapping_outage_preserves_terminal_provider_rejection(tmp_path, labe
     assert restored_store.job_results(restored) == (
         label,
         {str(outage): "upstream_read_timeout", str(rejection): label},
+        ids,
     )
     retry = store.open_attempt(rec)
     store.note_result(rec, "ok", attempt=retry)
@@ -2524,6 +2529,107 @@ def test_job_checkpoint_compacts_only_after_syncing_the_snapshot(
     assert restored is not None and restored_store.bytes_used(restored) == charged
 
 
+@pytest.mark.parametrize("deferred_repair", [False, True])
+def test_partial_journal_append_is_repaired_before_next_charge(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, deferred_repair: bool
+) -> None:
+    from app.model_proxy.tokens import TokenStore
+
+    path = tmp_path / "jobs.json"
+    journal = path.with_suffix(".json.journal")
+    settings = _budget_settings(str(path))
+    store = TokenStore(settings)
+    issued = store.issue(job_id="partial-journal", timeout_seconds=60)
+    rec = store.resolve(issued.token)
+    assert rec is not None
+    original, seq = store.stage_out(rec, 8)
+    assert store.append_journal_line(seq, rec.token_hash, original)
+    previous = journal.read_bytes()
+    real_open = Path.open
+
+    class _ShortWriter:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.handle.close()
+
+        def seek(self, *args):
+            return self.handle.seek(*args)
+
+        def truncate(self, length):
+            if deferred_repair:
+                raise OSError("temporary truncate failure")
+            return self.handle.truncate(length)
+
+        def fileno(self):
+            return self.handle.fileno()
+
+        def write(self, data):
+            return self.handle.write(data[:8])
+
+    def open_short_writer(target, mode="r", *args, **kwargs):
+        handle = real_open(target, mode, *args, **kwargs)
+        return _ShortWriter(handle) if target == journal and mode == "ab" else handle
+
+    failed, seq = store.stage_out(rec, 11)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", open_short_writer)
+        assert not store.append_journal_line(seq, rec.token_hash, failed)
+    if deferred_repair:
+        assert journal.read_bytes() != previous
+    else:
+        assert journal.read_bytes() == previous
+
+    delivered, seq = store.stage_out(rec, 17)
+    if deferred_repair:
+
+        def refuse_repair(target, mode="r", *args, **kwargs):
+            if target == journal and mode == "r+b":
+                raise OSError("repair still unavailable")
+            return real_open(target, mode, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "open", refuse_repair)
+            assert not store.append_journal_line(seq, rec.token_hash, delivered)
+    # The next writer runs before the failed request can checkpoint its rollback.
+    assert store.append_journal_line(seq, rec.token_hash, delivered)
+    store.rollback_out(rec, failed)
+    reopened = TokenStore(settings)
+    loaded = reopened.resolve(issued.token)
+    assert loaded is not None and reopened.bytes_used(loaded) == original + delivered
+
+
+@pytest.mark.parametrize("tail", [b"99 incomplete", b"99 malformed\n"])
+def test_journal_startup_distinguishes_an_incomplete_tail_from_corruption(tmp_path: Path, tail: bytes) -> None:
+    from app.model_proxy.tokens import TokenPersistError, TokenStore
+
+    path = tmp_path / "jobs.json"
+    journal = path.with_suffix(".json.journal")
+    settings = _budget_settings(str(path))
+    store = TokenStore(settings)
+    issued = store.issue(job_id="restart-tail", timeout_seconds=60)
+    rec = store.resolve(issued.token)
+    assert rec is not None
+    charged, seq = store.stage_out(rec, 8)
+    assert store.append_journal_line(seq, rec.token_hash, charged)
+    original = journal.read_bytes()
+    journal.write_bytes(original + tail)
+
+    if tail.endswith(b"\n"):
+        with pytest.raises(TokenPersistError, match="cannot replay"):
+            TokenStore(settings)
+        assert journal.read_bytes() == original + tail
+    else:
+        restarted = TokenStore(settings)
+        loaded = restarted.resolve(issued.token)
+        assert loaded is not None and restarted.bytes_used(loaded) == charged
+        assert journal.read_bytes() == original
+
+
 def test_cannot_load_spent_allowance_when_journal_is_unreadable(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -2536,15 +2642,15 @@ def test_cannot_load_spent_allowance_when_journal_is_unreadable(
     assert rec is not None
     charged, seq = store.stage_out(rec, 8)
     assert store.append_journal_line(seq, rec.token_hash, charged)
-    read_text = Path.read_text
+    read_bytes = Path.read_bytes
 
     def fail_journal_read(path, *args, **kwargs):
         if path.name == "jobs.json.journal":
             raise PermissionError("cannot read job journal")
-        return read_text(path, *args, **kwargs)
+        return read_bytes(path, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "read_text", fail_journal_read)
+        patch.setattr(Path, "read_bytes", fail_journal_read)
         with pytest.raises(TokenPersistError, match="cannot replay"):
             TokenStore(settings)
     restarted = TokenStore(settings)

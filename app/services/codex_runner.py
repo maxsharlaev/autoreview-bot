@@ -377,6 +377,15 @@ def codex_terminal_message(line: bytes) -> str:
     return error["message"].strip()
 
 
+_CODEX_REQUEST_ID_RE = re.compile(r"(?:^|,\s*)request id:\s*([A-Za-z0-9_.:-]{1,128})(?=\s*(?:,|$))")
+
+
+def codex_terminal_request_id(message: str) -> str:
+    """Read the request id Codex appends to its terminal diagnostic, if present."""
+    ids = _CODEX_REQUEST_ID_RE.findall(message)
+    return ids[-1] if ids else ""
+
+
 def codex_provider_diagnostic(message: str) -> str:
     """Provider category from a trusted terminal message."""
     low = message.lower()
@@ -386,17 +395,17 @@ def codex_provider_diagnostic(message: str) -> str:
         return "upstream_quota"
     if code == CODEX_AUTH or "upstream_auth" in tokens:
         return "upstream_auth"
-    if (
-        low.startswith("rate limit")
-        or "429 too many requests" in low
-        or tokens & {"rate_limit_exceeded", "upstream_rate_limit"}
-    ):
+    if low.startswith("rate limit") or tokens & {"rate_limit_exceeded", "upstream_rate_limit"}:
         return "upstream_rate_limit"
+    if tokens & (_EXACT_UPSTREAM_TOKENS - {"stream_disconnect"}):
+        return "outage"
     if (
-        code == CODEX_UPSTREAM_UNAVAILABLE
+        "stream disconnected before completion" in low
         or "stream closed before response.completed" in low
-        or tokens & _EXACT_UPSTREAM_TOKENS
+        or "stream_disconnect" in tokens
     ):
+        return "disconnect"
+    if code == CODEX_UPSTREAM_UNAVAILABLE:
         return "outage"
     return ""
 
@@ -813,6 +822,7 @@ async def run_codex(
                 "upstream_quota": CODEX_QUOTA,
                 "upstream_auth": CODEX_AUTH,
                 "outage": CODEX_UPSTREAM_UNAVAILABLE,
+                "disconnect": CODEX_UPSTREAM_UNAVAILABLE,
             }.get(family, CODEX_UNAVAILABLE)
             snippet = _error_snippet(message) if message else "Codex emitted no terminal error event"
             record_codex_attempt(result=code, duration_s=elapsed)

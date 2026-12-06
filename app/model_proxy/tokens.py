@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -74,6 +75,19 @@ def load_attempt_results(value: object) -> dict[str, str]:
     }
 
 
+_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+
+
+def valid_proxy_request_id(value: object) -> bool:
+    return isinstance(value, str) and _REQUEST_ID_RE.fullmatch(value) is not None
+
+
+def load_attempt_request_ids(value: object, failures: dict[str, str]) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    return {key: value[key] for key in failures if valid_proxy_request_id(value.get(key))}
+
+
 def _nonneg(value: object) -> int:
     try:
         parsed = int(value)  # type: ignore[arg-type]
@@ -117,6 +131,7 @@ class JobTokenRecord:
     # attempt is cleanup. Bounded so a long job cannot grow it without limit.
     published: dict[int, str] = field(default_factory=dict)
     recent_failures: dict[str, str] = field(default_factory=dict)
+    request_ids: dict[str, str] = field(default_factory=dict)
     # Thread-safe signal: set on expiry so async waiters wake immediately
     # even when upstream is silent (ARB32-006).
     invalidated: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
@@ -170,6 +185,7 @@ class TokenStore:
         self._snapshot_seq = 0
         self._durable_snapshot_seq = 0
         self._journal_entry_synced = False
+        self._journal_repair_offset: int | None = None
         self._uncertain_snapshot = threading.Event()
         # None until a snapshot file supplies ``_seq``. A sidecar alone is stale
         # if the jobs file was replaced and the process died before the sidecar.
@@ -228,6 +244,7 @@ class TokenStore:
                 continue
             if req_count < 0 or bytes_in < 0 or bytes_out < 0:
                 continue
+            failures = load_attempt_results(item.get("recent_failures"))
             rec = JobTokenRecord(
                 token_hash=token_hash,
                 job_id=job_id,
@@ -242,7 +259,8 @@ class TokenStore:
                 attempt_seq=_nonneg(item.get("attempt_seq")),
                 outage_attempt=_optional_int(item.get("outage_attempt")),
                 result_attempt=_optional_int(item.get("result_attempt") or item.get("outage_attempt")),
-                recent_failures=load_attempt_results(item.get("recent_failures")),
+                recent_failures=failures,
+                request_ids=load_attempt_request_ids(item.get("request_ids"), failures),
             )
             self._by_hash[token_hash] = rec
             self._by_job[job_id] = token_hash
@@ -273,25 +291,19 @@ class TokenStore:
         self._snapshot_seq = self._durable_snapshot_seq = max(0, base)
         high = self._snapshot_seq
         try:
-            text = journal.read_text(encoding="utf-8")
-        except FileNotFoundError:
+            records = self._read_journal(journal)
+        except FileNotFoundError as exc:
+            if self._journal_repair_offset is not None:
+                raise TokenPersistError(f"cannot repair model-proxy job journal: {journal}") from exc
             self._journal_seq = high
             return
-        except (OSError, UnicodeError) as exc:
+        except (OSError, ValueError) as exc:
             raise TokenPersistError(f"cannot replay model-proxy job journal: {journal}") from exc
-        for line in text.splitlines():
-            parts = line.split()
-            if len(parts) != 3:
-                continue
-            try:
-                line_seq = int(parts[0])
-                delta = int(parts[2])
-            except ValueError:
-                continue
+        for line_seq, token_hash, delta in records:
             high = max(high, line_seq)
             if line_seq <= self._snapshot_seq:
                 continue
-            rec = self._by_hash.get(parts[1])
+            rec = self._by_hash.get(token_hash)
             if rec is None:
                 continue
             rec.bytes_out += delta
@@ -324,26 +336,49 @@ class TokenStore:
             "outage_attempt": rec.outage_attempt,
             "result_attempt": rec.result_attempt,
             "recent_failures": dict(rec.recent_failures),
+            "request_ids": load_attempt_request_ids(rec.request_ids, rec.recent_failures),
         }
+
+    def _repair_journal(self, journal: Path) -> None:
+        if self._journal_repair_offset is not None:
+            with journal.open("r+b", buffering=0) as handle:
+                if handle.seek(0, os.SEEK_END) < self._journal_repair_offset:
+                    raise OSError("journal is shorter than its last valid offset")
+                handle.truncate(self._journal_repair_offset)
+                os.fsync(handle.fileno())
+            self._journal_repair_offset = None
+
+    def _read_journal(self, journal: Path) -> list[tuple[int, str, int]]:
+        self._repair_journal(journal)
+        data = journal.read_bytes()
+        if data and not data.endswith(b"\n"):
+            # A crash can leave an unacknowledged record at the end. Reclaim
+            # only that tail, after validating every complete record.
+            end = data.rfind(b"\n") + 1
+        else:
+            end = len(data)
+        records = []
+        for line in data[:end].split(b"\n")[:-1]:
+            seq, token_hash, delta = line.decode("ascii").split()
+            if not token_hash.isalnum():
+                raise ValueError("invalid journal record")
+            records.append((int(seq), token_hash, int(delta)))
+        if end < len(data):
+            self._journal_repair_offset = end
+            self._repair_journal(journal)
+        return records
 
     def _filter_journal(self, journal: Path, seq: int) -> None:
         """Drop journal lines already included in snapshot ``seq``. Caller holds ``_io_lock``."""
         try:
-            text = journal.read_text(encoding="utf-8")
+            records = self._read_journal(journal)
         except FileNotFoundError:
+            if self._journal_repair_offset is not None:
+                raise
             return
-        kept: list[str] = []
-        for line in text.splitlines():
-            parts = line.split()
-            if len(parts) != 3:
-                continue
-            try:
-                line_seq = int(parts[0])
-            except ValueError:
-                continue
-            if line_seq > seq:
-                kept.append(line)
-        data = ("\n".join(kept) + "\n") if kept else ""
+        data = "".join(
+            f"{entry_seq} {token_hash} {delta}\n" for entry_seq, token_hash, delta in records if entry_seq > seq
+        )
         self._journal_entry_synced = False
         _replace_synced(journal, data)
         _sync_parent(journal)
@@ -383,7 +418,7 @@ class TokenStore:
                 _replace_synced(seq_file, str(seq))
                 self._filter_journal(journal, seq)
             return True
-        except (OSError, UnicodeError):
+        except (OSError, ValueError):
             metrics.JOB_STATE_WRITE_FAILURES.inc()
             logger.error("model_proxy job state write failed path=%s", path)
             return committed
@@ -479,22 +514,33 @@ class TokenStore:
         paths = self._journal_paths()
         if paths is None or seq <= 0 or delta == 0:
             return True
-        if not token_hash.isalnum():
+        if not (token_hash.isascii() and token_hash.isalnum()):
             return False
         journal, _seq_file = paths
-        line = f"{seq} {token_hash} {int(delta)}\n"
+        line = f"{seq} {token_hash} {int(delta)}\n".encode("ascii")
         try:
             with self._io_lock:
+                self._repair_journal(journal)
                 if seq <= self._durable_snapshot_seq:
                     return True
                 journal.parent.mkdir(parents=True, exist_ok=True)
-                with journal.open("a", encoding="utf-8") as handle:
-                    handle.write(line)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                if not self._journal_entry_synced:
-                    _sync_parent(journal)
-                    self._journal_entry_synced = True
+                with journal.open("ab", buffering=0) as handle:
+                    offset = handle.seek(0, os.SEEK_END)
+                    try:
+                        if handle.write(line) != len(line):
+                            raise OSError("short journal write")
+                        os.fsync(handle.fileno())
+                        if not self._journal_entry_synced:
+                            _sync_parent(journal)
+                            self._journal_entry_synced = True
+                    except OSError:
+                        self._journal_repair_offset = offset
+                        # Keep the I/O lock through rollback. If it fails,
+                        # another writer must repair the tail before appending.
+                        handle.truncate(offset)
+                        os.fsync(handle.fileno())
+                        self._journal_repair_offset = None
+                        raise
             return True
         except OSError:
             metrics.JOB_STATE_WRITE_FAILURES.inc()
@@ -864,9 +910,20 @@ class TokenStore:
             self._remember_published(live, attempt, label)
             self._persist_locked()
 
-    def job_results(self, rec: JobTokenRecord) -> tuple[str, dict[str, str]]:
+    def register_request_id(self, rec: JobTokenRecord, attempt: int, preferred: str = "") -> str:
+        request_id = preferred if valid_proxy_request_id(preferred) else f"opr-{secrets.token_hex(12)}"
         with self._lock:
-            return rec.last_result, dict(rec.recent_failures)
+            key = str(attempt)
+            rec.request_ids.pop(key, None)
+            rec.request_ids[key] = request_id
+            if len(rec.request_ids) > _MAX_ATTEMPT_RESULTS:
+                del rec.request_ids[next(iter(rec.request_ids))]
+        return request_id
+
+    def job_results(self, rec: JobTokenRecord) -> tuple[str, dict[str, str], dict[str, str]]:
+        with self._lock:
+            failures = dict(rec.recent_failures)
+            return rec.last_result, failures, load_attempt_request_ids(rec.request_ids, failures)
 
     @staticmethod
     def _remember_published(live: JobTokenRecord, attempt: int, label: str) -> None:

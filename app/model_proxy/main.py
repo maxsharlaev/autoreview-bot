@@ -156,9 +156,9 @@ def job_outcome(
         raise
     if rec.job_id != job_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="unknown job")
-    result, attempts = _store(request).job_results(rec)
+    result, attempts, request_ids = _store(request).job_results(rec)
     if include_attempts:
-        return {"result": result, "attempts": attempts}
+        return {"result": result, "attempts": attempts, "request_ids": request_ids}
     return {"result": result}
 
 

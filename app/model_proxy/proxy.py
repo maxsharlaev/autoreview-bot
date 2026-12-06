@@ -895,6 +895,7 @@ async def forward_responses(
     # Opened before the upstream result, so a sibling cannot be mistaken for a retry.
     if attempt_id is None:
         attempt_id = store.open_attempt(rec)
+    request_id = store.register_request_id(rec, attempt_id)
 
     target = provider.responses_target()
     headers = {
@@ -964,7 +965,7 @@ async def forward_responses(
                 store=store,
                 rec=rec,
                 status_code=status_code,
-                headers=response_headers,
+                headers={**(response_headers or {}), "x-request-id": request_id},
                 media_type="application/json",
             )
         except Exception:
@@ -1020,6 +1021,10 @@ async def forward_responses(
     content_type = response.headers.get("content-type", "application/json")
     is_stream = "text/event-stream" in content_type.lower()
     out_headers = _forward_response_headers(response)
+    upstream_request_id = out_headers.get("x-request-id") or out_headers.get("x-oai-request-id")
+    if upstream_request_id:
+        request_id = store.register_request_id(rec, attempt_id, upstream_request_id)
+    out_headers["x-request-id"] = request_id
 
     ownership_released = False
 

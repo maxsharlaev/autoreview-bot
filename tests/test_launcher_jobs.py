@@ -462,27 +462,45 @@ def test_run_review_job_classifies_auth_from_logs(staged) -> None:
 
 @pytest.mark.parametrize("outage_last", [False, True])
 @pytest.mark.parametrize(
-    ("terminal", "expected_code"),
+    ("terminal", "expected_result", "expected_code"),
     [
-        ("stream disconnected before completion", "CODEX_UPSTREAM_UNAVAILABLE"),
-        ("rate limit exceeded: upstream_rate_limit", "CODEX_UNAVAILABLE"),
+        ("stream disconnected before completion", "", "CODEX_UNAVAILABLE"),
+        ("rate limit exceeded: upstream_rate_limit", "upstream_rate_limit", "CODEX_UNAVAILABLE"),
+        (
+            "stream disconnected before completion, request id: req_outage",
+            "upstream_read_timeout",
+            "CODEX_UPSTREAM_UNAVAILABLE",
+        ),
+        ("stream disconnected before completion, request id: req_throttle", "upstream_rate_limit", "CODEX_UNAVAILABLE"),
+        ("stream disconnected before completion, request id: req_unknown", "", "CODEX_UNAVAILABLE"),
     ],
 )
 def test_launcher_matches_terminal_event_to_overlapping_proxy_failures(
-    staged, monkeypatch, outage_last: bool, terminal: str, expected_code: str
+    staged, monkeypatch, outage_last: bool, terminal: str, expected_result: str, expected_code: str
 ) -> None:
     from io import BytesIO
 
     from app.launcher import jobs
 
     _, job_id, ref = staged
-    first, final = (
-        ("upstream_rate_limit", "upstream_read_timeout")
-        if outage_last
-        else ("upstream_read_timeout", "upstream_rate_limit")
-    )
-    outcome = {"result": "upstream_rate_limit", "attempts": {"1": first, "2": final}}
+    labels = ["upstream_read_timeout", "upstream_rate_limit"]
+    ids = ["req_outage", "req_throttle"]
+    if outage_last:
+        labels.reverse()
+        ids.reverse()
+    outcome = {
+        "result": "upstream_rate_limit",
+        "attempts": dict(zip(("1", "2"), labels, strict=True)),
+        "request_ids": dict(zip(("1", "2"), ids, strict=True)),
+    }
     monkeypatch.setattr(jobs.urllib.request, "urlopen", lambda *_a, **_k: BytesIO(json.dumps(outcome).encode()))
+    observed = jobs.read_proxy_job_result(
+        job_id,
+        "opr_job_test_token_ok",
+        diagnostic=jobs.codex_provider_diagnostic(terminal),
+        request_id=jobs.codex_terminal_request_id(terminal),
+    )
+    assert observed == expected_result
     fake = FakeDocker()
     fake.wait_code = 1
     event = {"type": "turn.failed", "error": {"message": terminal}}
@@ -491,3 +509,29 @@ def test_launcher_matches_terminal_event_to_overlapping_proxy_failures(
     with pytest.raises(LauncherJobError) as exc:
         run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)
     assert exc.value.code == expected_code
+
+
+def test_launcher_uses_proxy_outcome_when_terminal_logs_fail(staged, monkeypatch) -> None:
+    import httpx
+    from app.launcher.docker_api import DockerClient
+
+    _, job_id, ref = staged
+    log_reads = []
+
+    def handle_logs(request):
+        log_reads.append(request.url.params["stderr"])
+        if len(log_reads) == 1:
+            return httpx.Response(200, content=b"opr-review: Codex exited")
+        raise httpx.ReadError("Docker log stream closed", request=request)
+
+    monkeypatch.setattr("app.launcher.jobs.read_proxy_job_result", lambda *_a, **_k: "upstream_5xx")
+    with httpx.Client(base_url="http://docker", transport=httpx.MockTransport(handle_logs)) as http:
+        client = DockerClient(http)
+        fake = FakeDocker()
+        fake.wait_code = 1
+        fake.logs = client.logs
+        fake.codex_terminal_stdout = client.codex_terminal_stdout
+        with pytest.raises(LauncherJobError) as exc:
+            run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)
+    assert log_reads == ["true", "false"]
+    assert exc.value.code == "CODEX_UPSTREAM_UNAVAILABLE"

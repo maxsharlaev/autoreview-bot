@@ -3224,7 +3224,9 @@ def test_retry_rejected_locally_replaces_previous_outage(monkeypatch: pytest.Mon
         headers = {"Authorization": f"Bearer {token}"}
         url = "/internal/jobs/request-limit/outcome?include_attempts=true"
         try:
-            assert client.post("/v1/responses", headers=headers, content=b"{}").status_code == 504
+            outage = client.post("/v1/responses", headers=headers, content=b"{}")
+            assert outage.status_code == 504
+            assert outage.headers["x-request-id"].startswith("opr-")
             before = client.get(url, headers=headers).json()
             assert before["result"] == "upstream_connect_timeout"
             if limit == "request_limit":
@@ -3239,6 +3241,7 @@ def test_retry_rejected_locally_replaces_previous_outage(monkeypatch: pytest.Mon
             assert after == {
                 "result": label,
                 "attempts": {"1": "upstream_connect_timeout", "2": label},
+                "request_ids": {"1": outage.headers["x-request-id"]},
             }
         finally:
             import anyio

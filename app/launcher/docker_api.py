@@ -326,10 +326,13 @@ class DockerClient:
         return int(data.get("StatusCode", 1))
 
     def logs(self, container_id: str, *, tail: int = 200) -> str:
-        r = self._http().get(
-            f"/containers/{container_id}/logs",
-            params={"stdout": "true", "stderr": "true", "tail": str(tail)},
-        )
+        try:
+            r = self._http().get(
+                f"/containers/{container_id}/logs",
+                params={"stdout": "true", "stderr": "true", "tail": str(tail)},
+            )
+        except httpx.RequestError:
+            return ""
         if r.status_code != 200:
             return ""
         # Raw multiplexed stream; decode lossily for diagnostics (no secrets expected in logs).
@@ -337,10 +340,13 @@ class DockerClient:
 
     def codex_terminal_stdout(self, container_id: str) -> bytes:
         """Read Codex JSONL from the non-TTY container's stdout stream."""
-        response = self._http().get(
-            f"/containers/{container_id}/logs",
-            params={"stdout": "true", "stderr": "false", "tail": "16"},
-        )
+        try:
+            response = self._http().get(
+                f"/containers/{container_id}/logs",
+                params={"stdout": "true", "stderr": "false", "tail": "16"},
+            )
+        except httpx.RequestError:
+            return b""
         if response.status_code != 200:
             return b""
         raw = response.content

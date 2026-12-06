@@ -30,8 +30,8 @@ from app.launcher.timeouts import (
     max_review_timeout_seconds,
     validate_checkout_orphan_ttl,
 )
-from app.model_proxy.tokens import LOCAL_FAILURE_RESULTS, load_attempt_results
-from app.services.codex_runner import codex_provider_diagnostic, codex_terminal_message
+from app.model_proxy.tokens import LOCAL_FAILURE_RESULTS, load_attempt_request_ids, load_attempt_results
+from app.services.codex_runner import codex_provider_diagnostic, codex_terminal_message, codex_terminal_request_id
 from app.services.constants import CODEX_AUTH, CODEX_QUOTA, CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE
 
 _RUN_ID_RE = re.compile(r"\A[0-9a-fA-F-]{1,36}\Z")
@@ -65,7 +65,9 @@ _PROXY_UPSTREAM_RESULTS = frozenset(
 )
 
 
-def read_proxy_job_result(job_id: str, proxy_token: str, *, timeout_s: float = 1.0, diagnostic: str = "") -> str:
+def read_proxy_job_result(
+    job_id: str, proxy_token: str, *, timeout_s: float = 1.0, diagnostic: str = "", request_id: str = ""
+) -> str:
     """Get a recorded outcome consistent with the terminal Codex diagnostic."""
     base = model_proxy_base_url()
     if base.endswith("/v1"):
@@ -91,34 +93,40 @@ def read_proxy_job_result(job_id: str, proxy_token: str, *, timeout_s: float = 1
     ):
         # The proxy process is down. The outcome file is written by that
         # process and is not the review log (AR51-001).
-        return _read_persisted_job_result(job_id, proxy_token, diagnostic=diagnostic)
+        return _read_persisted_job_result(job_id, proxy_token, diagnostic=diagnostic, request_id=request_id)
     if not isinstance(payload, dict):
         return ""
-    return _select_proxy_result(payload.get("result"), payload.get("attempts"), diagnostic)
+    return _select_proxy_result(
+        payload.get("result"), payload.get("attempts"), payload.get("request_ids"), diagnostic, request_id
+    )
 
 
-def _select_proxy_result(result: object, history: object, diagnostic: str) -> str:
+def _select_proxy_result(result: object, history: object, request_ids: object, diagnostic: str, request_id: str) -> str:
     fallback = result if isinstance(result, str) else ""
     attempts = load_attempt_results(history)
+    observed_ids = load_attempt_request_ids(request_ids, attempts)
+    if request_id:
+        matched = [attempts[key] for key, observed_id in observed_ids.items() if request_id == observed_id]
+        if len(matched) == 1:
+            return matched[0]
     if fallback in LOCAL_FAILURE_RESULTS:
         return fallback
 
     def family(label: str) -> str:
         return "outage" if label in _PROXY_UPSTREAM_RESULTS else label
 
-    if diagnostic:
+    if diagnostic and diagnostic != "disconnect" and not request_id:
         for observed in reversed(attempts.values()):
             if family(observed) == diagnostic:
                 return observed
-    # Older proxies may supply only an aggregate. With competing departures
-    # and no matching trusted terminal event, there is no definitive cause.
-    categories = {family(label) for label in attempts.values()}
-    if len(categories) > 1:
+    # A disconnect without a matching request id is inconclusive when recent
+    # attempts disagree. The same applies to an unknown or duplicated id.
+    if len({family(label) for label in attempts.values()}) > 1:
         return ""
     return fallback
 
 
-def _read_persisted_job_result(job_id: str, proxy_token: str, *, diagnostic: str = "") -> str:
+def _read_persisted_job_result(job_id: str, proxy_token: str, *, diagnostic: str = "", request_id: str = "") -> str:
     """Outcome row for this bearer, or ``""`` when the file is missing or stale."""
     path = os.environ.get("PROXY_JOB_STATE_PATH", "").strip()
     token = (proxy_token or "").strip()
@@ -140,7 +148,9 @@ def _read_persisted_job_result(job_id: str, proxy_token: str, *, diagnostic: str
             return ""
     except (TypeError, ValueError):
         return ""
-    return _select_proxy_result(item.get("last_result"), item.get("recent_failures"), diagnostic)
+    return _select_proxy_result(
+        item.get("last_result"), item.get("recent_failures"), item.get("request_ids"), diagnostic, request_id
+    )
 
 
 def apply_proxy_job_result(classified: str, proxy_result: str) -> str:
@@ -367,16 +377,19 @@ def run_review_job(
                     f"review container timed out: {snippet[:240]}",
                 )
             diagnostic = ""
+            request_id = ""
             try:
                 if not allow_unsandboxed:
                     for line in reversed(docker.codex_terminal_stdout(container_id).splitlines()):
                         if message := codex_terminal_message(line):
                             diagnostic = codex_provider_diagnostic(message)
+                            request_id = codex_terminal_request_id(message)
                             break
             except DockerApiError:
                 pass
             code = apply_proxy_job_result(
-                CODEX_UNAVAILABLE, read_proxy_job_result(job_id, proxy_token, diagnostic=diagnostic)
+                CODEX_UNAVAILABLE,
+                read_proxy_job_result(job_id, proxy_token, diagnostic=diagnostic, request_id=request_id),
             )
             if code not in (CODEX_QUOTA, CODEX_AUTH, CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE):
                 code = "CODEX_SANDBOX"
