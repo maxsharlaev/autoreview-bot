@@ -202,10 +202,34 @@ def test_run_review_job_classifies_quota_from_session_log(staged) -> None:
 def test_apply_proxy_job_result_prefers_byte_limit_over_disconnect() -> None:
     """AR51-046: a proxy byte_limit beats a session log that only saw a disconnect."""
     from app.launcher.jobs import apply_proxy_job_result
-    from app.services.constants import CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE
+    from app.services.constants import CODEX_AUTH, CODEX_QUOTA, CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE
 
     assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "byte_limit") == CODEX_UNAVAILABLE
     assert apply_proxy_job_result(CODEX_UNAVAILABLE, "upstream_5xx") == CODEX_UPSTREAM_UNAVAILABLE
+    # AR51-064: quota and auth win when Codex dropped the SSE marker.
+    assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "upstream_quota") == CODEX_QUOTA
+    assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "upstream_auth") == CODEX_AUTH
+
+
+def test_run_review_job_uses_proxy_quota_when_the_session_log_dropped_it(staged, monkeypatch) -> None:
+    """AR51-064: outcome metadata wins over a bare disconnect in the session log."""
+    from app.services.constants import CODEX_QUOTA
+
+    base, job_id, ref = staged
+    fake = FakeDocker()
+    fake.wait_code = 1
+    fake.logs = lambda container_id, tail=200: "opr-review: codex exit 1"  # type: ignore[method-assign]
+    work = base / job_id / ".opr-work"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "codex-session.log").write_text(
+        "Error: stream disconnected before completion\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("app.launcher.jobs.read_proxy_job_result", lambda *_a, **_k: "upstream_quota")
+
+    with pytest.raises(LauncherJobError, match="codex exit 1") as excinfo:
+        run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)  # type: ignore[arg-type]
+    assert excinfo.value.code == CODEX_QUOTA
 
 
 def test_run_review_job_classifies_upstream_from_session_log(staged) -> None:

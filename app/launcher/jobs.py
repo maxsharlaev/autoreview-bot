@@ -89,11 +89,19 @@ def read_proxy_job_result(job_id: str, proxy_token: str, *, timeout_s: float = 1
 
 
 def apply_proxy_job_result(classified: str, proxy_result: str) -> str:
-    """Prefer the proxy's own result over a session log that dropped the marker."""
-    if classified in (CODEX_QUOTA, CODEX_AUTH):
-        return classified
+    """Prefer the proxy's own result over a session log that dropped the marker.
+
+    Quota and authentication outcomes win even when Codex only logged a
+    disconnect (AR51-064). ``byte_limit`` stays a local failure.
+    """
+    if proxy_result == "upstream_quota":
+        return CODEX_QUOTA
+    if proxy_result == "upstream_auth":
+        return CODEX_AUTH
     if proxy_result == "byte_limit":
         return CODEX_UNAVAILABLE
+    if classified in (CODEX_QUOTA, CODEX_AUTH):
+        return classified
     if proxy_result in _PROXY_UPSTREAM_RESULTS and classified == CODEX_UNAVAILABLE:
         return CODEX_UPSTREAM_UNAVAILABLE
     return classified

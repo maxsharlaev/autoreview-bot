@@ -276,13 +276,19 @@ class TokenStore:
             return True
 
     def note_result(self, rec: JobTokenRecord, result: str) -> None:
-        """Remember the latest terminal result for this job (AR51-046 / AR51-041)."""
+        """Remember the latest terminal result for this job (AR51-046 / AR51-041).
+
+        ``byte_limit`` sticks. A later request on the same job must not erase
+        the local-limit outcome the launcher reads after the failing stream.
+        """
         label = (result or "").strip()
         if not label:
             return
         with self._lock:
             live = self._by_hash.get(rec.token_hash)
             if live is None:
+                return
+            if live.last_result == "byte_limit":
                 return
             live.last_result = label
 

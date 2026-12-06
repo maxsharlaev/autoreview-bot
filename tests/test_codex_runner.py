@@ -193,6 +193,33 @@ def test_classify_codex_upstream_unavailable() -> None:
         == CODEX_UNAVAILABLE
     )
     assert classify_codex_error("insufficient_quota upstream_timeout") == CODEX_QUOTA
+    # HTTP 502/503 envelopes from Codex when the outcome lookup is down (AR51-001).
+    assert (
+        classify_codex_error(
+            'Error: unexpected status 503 Service Unavailable: {"error":"upstream_5xx","kind":"upstream_5xx"}'
+        )
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    assert (
+        classify_codex_error('Error: unexpected status 502 Bad Gateway\n{"error":"upstream_dns","kind":"dns"}')
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    # Reviewed text that mentions the status, or a disconnect phrase inside source,
+    # must not become an outage (security).
+    assert (
+        classify_codex_error(
+            'the handler returns 503 {"error":"upstream_5xx","kind":"upstream_5xx"}\n'
+            "Error: failed to write review result"
+        )
+        == CODEX_UNAVAILABLE
+    )
+    assert (
+        classify_codex_error(
+            "reviewed note about stream disconnected before completion\nError: failed to write review result"
+        )
+        == CODEX_UNAVAILABLE
+    )
+    assert classify_codex_error('data: {"error":"upstream_rate_limit"}') == CODEX_UNAVAILABLE
 
 
 def test_emit_codex_line_truncates_json(caplog) -> None:

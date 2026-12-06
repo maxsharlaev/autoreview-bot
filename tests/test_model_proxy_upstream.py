@@ -486,12 +486,11 @@ def test_proxy_5xx_replacement_does_not_bypass_the_job_byte_cap(monkeypatch: pyt
         jid="2" * 32,
         PROXY_MAX_BYTES_PER_JOB=str(len(request)),
     )
-    assert status == 429
+    assert status == 503
     assert body == b""
     assert b"upstream_5xx" not in body
     assert b"overloaded" not in body
-    assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") == before_5xx
-    assert _sample(metrics.REQUESTS, result="byte_limit") >= 1
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") == before_5xx + 1
 
     # The same token is delivered once the cap can hold it.
     payload = error_body("upstream_5xx", "upstream_5xx")
@@ -1189,7 +1188,7 @@ def test_sse_rate_limit_error_event_is_not_a_connectivity_failure(
 def test_sse_server_error_event_counts_as_upstream_5xx(monkeypatch: pytest.MonkeyPatch) -> None:
     """AR51-036/041: structured SSE server_error becomes a trusted upstream_5xx frame."""
     from app.services.codex_runner import classify_codex_error
-    from app.services.constants import CODEX_UPSTREAM_UNAVAILABLE
+    from app.services.constants import CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE
 
     metrics.reset_model_health_for_tests()
     before_5xx = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx")
@@ -1213,6 +1212,18 @@ def test_sse_server_error_event_counts_as_upstream_5xx(monkeypatch: pytest.Monke
     trusted = 'event: error\ndata: {"error":"upstream_5xx"}\n\n'
     assert trusted.encode() in body
     assert classify_codex_error(trusted) == CODEX_UPSTREAM_UNAVAILABLE
+    # If Codex drops the marker, the launcher still reads the proxy outcome
+    # (AR51-041). The pinned CLI is not in this CI job; this is that contract.
+    from app.launcher.jobs import apply_proxy_job_result
+
+    assert (
+        apply_proxy_job_result(
+            classify_codex_error("Error: failed to write review result\n"),
+            "upstream_5xx",
+        )
+        == CODEX_UPSTREAM_UNAVAILABLE
+    )
+    assert apply_proxy_job_result(CODEX_UNAVAILABLE, "upstream_5xx") == CODEX_UPSTREAM_UNAVAILABLE
     assert _sample(metrics.REQUESTS, result="upstream_5xx") >= 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") == before_5xx + 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="client_error") == before_client
@@ -1284,6 +1295,81 @@ def test_nonstream_failed_server_error_is_upstream_5xx(monkeypatch: pytest.Monke
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_5xx") >= 1
     assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 1
     assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == 0
+
+
+def test_nonstream_outcome_is_visible_to_the_launcher(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-065: a non-streaming failure is stored for the outcome lookup."""
+    body = b'{"status":"failed","error":{"type":"server_error","code":"server_error","message":"boom"}}'
+    jid = "n" * 32
+    with _open_proxy(monkeypatch) as client:
+        assert isinstance(client, TestClient)
+        old = _rebind_upstream(
+            client,
+            http=httpx.AsyncClient(
+                transport=_Status(200, body),
+                http2=False,
+                follow_redirects=False,
+            ),
+        )
+        token = _issue(client, jid)
+        try:
+            response = client.post(
+                "/v1/responses",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                content=b'{"model":"x"}',
+            )
+            assert response.status_code == 200
+            outcome = client.get(
+                f"/internal/jobs/{jid}/outcome",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert outcome.status_code == 200
+            assert outcome.json()["result"] == "upstream_5xx"
+        finally:
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
+            client.app.state.http = old
+
+
+def test_tight_cap_503_keeps_status_and_retry_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-063: a 503 whose replacement does not fit stays 503 with safe headers."""
+    request = b'{"model":"x"}'
+    with _open_proxy(monkeypatch, PROXY_MAX_BYTES_PER_JOB=str(len(request))) as client:
+        assert isinstance(client, TestClient)
+        old = _rebind_upstream(
+            client,
+            http=httpx.AsyncClient(
+                transport=_Status(
+                    503,
+                    b'{"error":"overloaded"}',
+                    headers={"Retry-After": "7", "x-request-id": "req_cap"},
+                ),
+                http2=False,
+                follow_redirects=False,
+            ),
+        )
+        token = _issue(client, "k" * 32)
+        try:
+            response = client.post(
+                "/v1/responses",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                content=request,
+            )
+            assert response.status_code == 503
+            assert response.content == b""
+            assert response.headers.get("retry-after") == "7"
+            assert response.headers.get("x-request-id") == "req_cap"
+            outcome = client.get(
+                "/internal/jobs/" + "k" * 32 + "/outcome",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert outcome.json()["result"] == "upstream_5xx"
+        finally:
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
+            client.app.state.http = old
 
 
 def test_large_sse_terminal_within_job_budget_is_success(monkeypatch: pytest.MonkeyPatch) -> None:

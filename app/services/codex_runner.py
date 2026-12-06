@@ -136,6 +136,49 @@ def _bare_json_line(line: str) -> bool:
     return stripped.startswith("{") and not stripped.startswith("data:")
 
 
+_HTTP_STATUS_RE = re.compile(r"\b(502|503)\b")
+
+
+def _http_diagnostic_line(line: str) -> bool:
+    """Codex/httpx line that reports HTTP 502 or 503, not a source comment."""
+    stripped = line.strip().lower()
+    if not (stripped.startswith("error:") or stripped.startswith("warning:")):
+        return False
+    return _HTTP_STATUS_RE.search(stripped) is not None
+
+
+def _suffix_proxy_token(line: str) -> str:
+    """Proxy token when a JSON object occupies the end of ``line``."""
+    start = line.rfind("{")
+    if start < 0:
+        return ""
+    return _proxy_object_token(line[start:])
+
+
+def _http_envelope_token(message: str) -> str:
+    """Token from a terminating HTTP 502/503 diagnostic (AR51-001).
+
+    Codex logs the status and the proxy body on the ``Error:`` line, or on the
+    following line when that line is only the JSON object. Other lines that
+    merely mention 502 or 503 are ignored.
+    """
+    lines = [ln for ln in message.splitlines() if ln.strip()]
+    for index, line in enumerate(lines):
+        if not _http_diagnostic_line(line):
+            continue
+        token = _suffix_proxy_token(line.lower())
+        if token:
+            return token
+        if index + 1 >= len(lines):
+            continue
+        nxt = lines[index + 1].strip().lower()
+        if nxt.startswith("{"):
+            token = _proxy_object_token(nxt)
+            if token:
+                return token
+    return ""
+
+
 def _picked_diagnostic_lines(message: str) -> str:
     """Error / SSE / proxy lines from a session log (AR51-053 / security).
 
@@ -159,10 +202,7 @@ def _picked_diagnostic_lines(message: str) -> str:
         if stripped.startswith("error:") or stripped.startswith("warning:"):
             picked.append(ln)
             continue
-        if " error:" in low:
-            picked.append(ln)
-            continue
-        if "stream disconnect" in low:
+        if stripped.startswith("stream disconnected before completion") or stripped == "stream_disconnect":
             picked.append(ln)
     return "\n".join(picked[-40:])
 
@@ -176,8 +216,8 @@ def _tail_diagnostic_text(message: str) -> str:
         if (
             low.startswith("error:")
             or low.startswith("warning:")
-            or " error:" in ln.lower()
-            or "stream disconnect" in low
+            or low.startswith("stream disconnected before completion")
+            or low == "stream_disconnect"
             or "gateway timeout" in low
             or low in _EXACT_UPSTREAM_TOKENS
         ):
@@ -186,9 +226,10 @@ def _tail_diagnostic_text(message: str) -> str:
                 break
     if picked:
         return "\n".join(reversed(picked)).lower()
-    # Single-line proxy tokens / phrases with no Error: prefix.
-    if lines:
-        return lines[-1].strip().lower()
+    # A one-line message is the diagnostic itself. A later line of a session
+    # log is reviewed output and must not supply quota or outage phrases.
+    if len(lines) == 1:
+        return lines[0].strip().lower()
     return ""
 
 
@@ -222,6 +263,15 @@ def classify_codex_error(message: str) -> str:
         )
     ):
         return CODEX_AUTH
+    http_token = _http_envelope_token(message)
+    if http_token in {"byte_limit", "upstream_rate_limit"}:
+        return CODEX_UNAVAILABLE
+    if http_token == "upstream_quota":
+        return CODEX_QUOTA
+    if http_token == "upstream_auth":
+        return CODEX_AUTH
+    if http_token in _EXACT_UPSTREAM_TOKENS:
+        return CODEX_UPSTREAM_UNAVAILABLE
     # Exact JSON tokens on proxy-shaped lines only (P1 / security).
     # A bare JSON object is the proxy body only when it is the whole message.
     # The same line inside a session log is reviewed output and must not win.
@@ -237,7 +287,10 @@ def classify_codex_error(message: str) -> str:
             return CODEX_QUOTA
         if token == "upstream_auth":
             return CODEX_AUTH
-        if token in _EXACT_UPSTREAM_TOKENS or token == "upstream_rate_limit":
+        if token == "upstream_rate_limit":
+            # Rate limit is not a connectivity outage (security / log integrity).
+            return CODEX_UNAVAILABLE
+        if token in _EXACT_UPSTREAM_TOKENS:
             return CODEX_UPSTREAM_UNAVAILABLE
         bare = ln.strip().lower().removeprefix("error:").strip().strip('"')
         if bare in _EXACT_UPSTREAM_TOKENS:

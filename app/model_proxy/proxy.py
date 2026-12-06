@@ -989,7 +989,10 @@ async def forward_responses(
                 result_label = "response_incomplete"
                 return True
             if terminal == "response.failed":
-                result_label = seen.error_result or "response_failed"
+                # Only labels the proxy itself produced. A provider string is not
+                # copied into the outcome (security).
+                label = seen.error_result if seen.error_result in {"upstream_5xx", "response_failed"} else ""
+                result_label = label or "response_failed"
                 return True
             return False
 
@@ -1048,7 +1051,13 @@ async def forward_responses(
                 try:
                     chunk = await _next_chunk(aiter)
                 except TimeoutError as exc:
+                    kind = str(exc) or "timeout"
                     emitted, terminal_done = _drain_complete_frames(eof=True)
+                    # An expired token must not release buffered provider bytes.
+                    # A terminal frame already committed is the finished attempt.
+                    if kind == "expired" and not terminal_done:
+                        result_label = "expired"
+                        return
                     if terminal_done:
                         terminal_forwarded = True
                     if emitted:
@@ -1058,7 +1067,6 @@ async def forward_responses(
                         return
                     if _apply_terminal():
                         return
-                    kind = str(exc) or "timeout"
                     if kind == "idle":
                         metrics.UPSTREAM_ERRORS.labels(kind="idle_timeout").inc()
                         result_label = "idle_timeout"
@@ -1135,11 +1143,15 @@ async def forward_responses(
                     await _close_upstream()
                     return
                 if accepted < len(chunk):
+                    # Commit before the cancellable close/yield so a disconnect
+                    # during the trailer cannot record ``cancelled`` instead
+                    # (AR51-046).
+                    result_label = "byte_limit"
+                    store.note_result(rec, "byte_limit")
                     await _close_upstream()
                     trailer = _byte_limit_trailer()
                     if trailer:
                         yield trailer
-                    result_label = "byte_limit"
                     return
         except (asyncio.CancelledError, GeneratorExit):
             # Only treat cancel as cancelled when no terminal frame was committed
@@ -1158,7 +1170,7 @@ async def forward_responses(
                 # Record even when cleanup is cancelled (AR51-059).
                 if terminal_forwarded:
                     cancelled = False
-                if cancelled:
+                if cancelled and result_label != "byte_limit":
                     result_label = "cancelled"
                 elif result_label in ("expired", "byte_limit"):
                     metrics.REQUESTS.labels(result=result_label).inc()
@@ -1185,15 +1197,15 @@ async def forward_responses(
         payload = error_body("upstream_5xx", "upstream_5xx")
         charged = _charge_outbound(store, rec, payload)
         if charged is None:
-            metrics.REQUESTS.labels(result="byte_limit").inc()
-            store.note_result(rec, "byte_limit")
-            logger.info(
-                "model_proxy outcome job_id=%s kind=%s duration_ms=%s",
-                rec.job_id,
-                "byte_limit",
-                int((time.monotonic() - started) * 1000),
+            # The provider failed. Withholding the body is local; the status,
+            # safe headers, and attempt stay the provider 5xx (AR51-063).
+            _finish("upstream_5xx")
+            return Response(
+                status_code=response.status_code,
+                content=b"",
+                media_type="application/json",
+                headers=_5xx_forward_headers(response),
             )
-            return Response(status_code=429, content=b"", media_type="application/json")
         _finish("upstream_5xx")
         return Response(
             status_code=response.status_code,
@@ -1271,6 +1283,7 @@ async def forward_responses(
             if accepted < len(chunk):
                 await _close_upstream()
                 metrics.REQUESTS.labels(result="byte_limit").inc()
+                store.note_result(rec, "byte_limit")
                 return Response(
                     status_code=429,
                     content='{"error":"byte_limit"}',
@@ -1282,6 +1295,7 @@ async def forward_responses(
         data = b"".join(chunks)
         result, _outcome = classify_upstream_status(response.status_code, data)
         metrics.note_model_attempt(result, time.monotonic() - started)
+        store.note_result(rec, result)
         logger.info(
             "model_proxy outcome job_id=%s kind=%s duration_ms=%s",
             rec.job_id,

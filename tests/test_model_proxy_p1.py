@@ -433,6 +433,9 @@ def test_refund_and_try_consume_out_is_atomic() -> None:
     assert store.bytes_used(rec) == 90
     assert store.refund_and_try_consume_out(rec, 5, 10) is True
     assert store.bytes_used(rec) == 95
+    store.note_result(rec, "byte_limit")
+    store.note_result(rec, "ok")
+    assert rec.last_result == "byte_limit"
     store.end_request(rec)
 
 
