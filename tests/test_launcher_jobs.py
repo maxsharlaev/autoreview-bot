@@ -182,7 +182,7 @@ def test_run_review_job_maps_exit_44_to_codex_timeout(staged) -> None:
 
 
 def test_run_review_job_classifies_quota_from_session_log(staged) -> None:
-    """Launcher classifies CODEX_QUOTA from session log, not just last docker log line."""
+    """A quota phrase in the session log is not a billing failure without the proxy."""
     base, job_id, ref = staged
     fake = FakeDocker()
     fake.wait_code = 1
@@ -196,7 +196,7 @@ def test_run_review_job_classifies_quota_from_session_log(staged) -> None:
 
     with pytest.raises(LauncherJobError, match="codex exit 1") as excinfo:
         run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)  # type: ignore[arg-type]
-    assert excinfo.value.code == "CODEX_QUOTA"
+    assert excinfo.value.code == "CODEX_UNAVAILABLE"
 
 
 def test_apply_proxy_job_result_prefers_byte_limit_over_disconnect() -> None:
@@ -212,8 +212,13 @@ def test_apply_proxy_job_result_prefers_byte_limit_over_disconnect() -> None:
     assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "upstream_auth") == CODEX_AUTH
     # AR51-055: throttling is not a connection failure when the marker was dropped.
     assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "upstream_rate_limit") == CODEX_UNAVAILABLE
-    assert apply_proxy_job_result(CODEX_QUOTA, "upstream_rate_limit") == CODEX_QUOTA
-    assert apply_proxy_job_result(CODEX_AUTH, "upstream_rate_limit") == CODEX_AUTH
+    # Reviewed quota or auth text does not override an authenticated result.
+    assert apply_proxy_job_result(CODEX_QUOTA, "upstream_rate_limit") == CODEX_UNAVAILABLE
+    assert apply_proxy_job_result(CODEX_AUTH, "upstream_rate_limit") == CODEX_UNAVAILABLE
+    assert apply_proxy_job_result(CODEX_QUOTA, "upstream_5xx") == CODEX_UPSTREAM_UNAVAILABLE
+    assert apply_proxy_job_result(CODEX_AUTH, "upstream_5xx") == CODEX_UPSTREAM_UNAVAILABLE
+    assert apply_proxy_job_result(CODEX_QUOTA, "") == CODEX_UNAVAILABLE
+    assert apply_proxy_job_result(CODEX_AUTH, "") == CODEX_UNAVAILABLE
     # Reviewed proxy-shaped text is not an outage when lookup is missing or succeeded.
     assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "") == CODEX_UNAVAILABLE
     assert apply_proxy_job_result(CODEX_UPSTREAM_UNAVAILABLE, "ok") == CODEX_UNAVAILABLE
@@ -424,7 +429,7 @@ def test_run_review_job_uses_proxy_rate_limit_when_the_marker_was_dropped(staged
 
 
 def test_run_review_job_classifies_quota_from_docker_logs(staged) -> None:
-    """Launcher classifies CODEX_QUOTA from docker logs when session log is absent."""
+    """Docker-log quota text is not a billing failure without the proxy outcome."""
     _, job_id, ref = staged
     fake = FakeDocker()
     fake.wait_code = 1
@@ -434,11 +439,11 @@ def test_run_review_job_classifies_quota_from_docker_logs(staged) -> None:
 
     with pytest.raises(LauncherJobError, match="codex exit 1") as excinfo:
         run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)  # type: ignore[arg-type]
-    assert excinfo.value.code == "CODEX_QUOTA"
+    assert excinfo.value.code == "CODEX_UNAVAILABLE"
 
 
 def test_run_review_job_classifies_auth_from_logs(staged) -> None:
-    """Launcher classifies CODEX_AUTH from logs."""
+    """An auth phrase in container logs is not a credential failure without the proxy."""
     _, job_id, ref = staged
     fake = FakeDocker()
     fake.wait_code = 1
@@ -448,4 +453,4 @@ def test_run_review_job_classifies_auth_from_logs(staged) -> None:
 
     with pytest.raises(LauncherJobError, match="codex exit 1") as excinfo:
         run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)  # type: ignore[arg-type]
-    assert excinfo.value.code == "CODEX_AUTH"
+    assert excinfo.value.code == "CODEX_UNAVAILABLE"

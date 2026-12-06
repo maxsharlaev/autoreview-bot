@@ -497,6 +497,128 @@ def test_job_outcome_survives_a_new_process(monkeypatch: pytest.MonkeyPatch, tmp
         assert outcome.json() == {"result": "upstream_5xx"}
 
 
+def test_restart_keeps_an_exhausted_request_allowance(tmp_path) -> None:
+    """A restarted token does not get a fresh request budget."""
+    from app.model_proxy.settings import ProxySettings
+    from app.model_proxy.tokens import TokenStore
+
+    settings = ProxySettings(
+        issuer_token="x" * 32,
+        default_upstream_key="sk",
+        owner_upstream_keys={},
+        legacy_owner_upstream_keys={},
+        upstream_host="api.openai.com",
+        upstream_scheme="https",
+        provider="openai",
+        max_review_timeout_seconds=600,
+        token_grace_seconds=0,
+        token_first_use_ttl_seconds=120,
+        max_body_bytes=1000,
+        max_requests_per_job=1,
+        max_bytes_per_job=100,
+        max_concurrent_per_job=10,
+        stream_idle_timeout_seconds=5.0,
+        upstream_timeout_seconds=5.0,
+        job_state_path=str(tmp_path / "jobs.json"),
+    )
+    store = TokenStore(settings)
+    issued = store.issue(job_id="e" * 32, timeout_seconds=60)
+    rec = store.resolve(issued.token)
+    assert rec is not None
+    assert store.begin_request(rec, body_len=0) is None
+    store.end_request(rec)
+    restarted = TokenStore(settings)
+    again = restarted.resolve(issued.token)
+    assert again is not None
+    assert restarted.begin_request(again, body_len=1) == "request_limit"
+    assert restarted.bytes_used(again) == 0
+
+
+def test_restart_keeps_an_exhausted_byte_allowance(tmp_path) -> None:
+    """A restarted token does not get a fresh byte budget."""
+    from app.model_proxy.settings import ProxySettings
+    from app.model_proxy.tokens import TokenStore
+
+    settings = ProxySettings(
+        issuer_token="x" * 32,
+        default_upstream_key="sk",
+        owner_upstream_keys={},
+        legacy_owner_upstream_keys={},
+        upstream_host="api.openai.com",
+        upstream_scheme="https",
+        provider="openai",
+        max_review_timeout_seconds=600,
+        token_grace_seconds=0,
+        token_first_use_ttl_seconds=120,
+        max_body_bytes=1000,
+        max_requests_per_job=10,
+        max_bytes_per_job=8,
+        max_concurrent_per_job=10,
+        stream_idle_timeout_seconds=5.0,
+        upstream_timeout_seconds=5.0,
+        job_state_path=str(tmp_path / "jobs.json"),
+    )
+    store = TokenStore(settings)
+    issued = store.issue(job_id="b" * 32, timeout_seconds=60)
+    rec = store.resolve(issued.token)
+    assert rec is not None
+    assert store.begin_request(rec, body_len=8) is None
+    store.end_request(rec)
+    restarted = TokenStore(settings)
+    again = restarted.resolve(issued.token)
+    assert again is not None
+    assert restarted.bytes_used(again) == 8
+    assert restarted.begin_request(again, body_len=1) == "byte_limit"
+
+
+def test_restored_row_without_budgets_is_not_authorized(tmp_path) -> None:
+    """An older state file that omitted counters must not authorize the bearer."""
+    import json
+
+    from app.model_proxy.settings import ProxySettings
+    from app.model_proxy.tokens import TokenStore
+
+    token = "opr_job_" + "c" * 24
+    path = tmp_path / "jobs.json"
+    path.write_text(
+        json.dumps(
+            {
+                TokenStore.hash_token(token): {
+                    "job_id": "c" * 32,
+                    "owner_id": "",
+                    "issued_at": 1,
+                    "expires_at": 10**12,
+                    "first_used_at": None,
+                    "last_result": "upstream_5xx",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = TokenStore(
+        ProxySettings(
+            issuer_token="x" * 32,
+            default_upstream_key="sk",
+            owner_upstream_keys={},
+            legacy_owner_upstream_keys={},
+            upstream_host="api.openai.com",
+            upstream_scheme="https",
+            provider="openai",
+            max_review_timeout_seconds=600,
+            token_grace_seconds=0,
+            token_first_use_ttl_seconds=120,
+            max_body_bytes=1000,
+            max_requests_per_job=10,
+            max_bytes_per_job=100,
+            max_concurrent_per_job=10,
+            stream_idle_timeout_seconds=5.0,
+            upstream_timeout_seconds=5.0,
+            job_state_path=str(path),
+        )
+    )
+    assert store.resolve(token) is None
+
+
 def test_unwritable_job_state_directory_is_counted(tmp_path, caplog: pytest.LogCaptureFixture) -> None:
     """AR51-001: a root-owned volume must not fail the write in silence."""
     from app.model_proxy import metrics

@@ -115,6 +115,15 @@ class TokenStore:
                 first_used_at = float(first_used) if first_used is not None else None
             except (TypeError, ValueError):
                 first_used_at = None
+            try:
+                req_count = int(item["req_count"])
+                bytes_in = int(item["bytes_in"])
+                bytes_out = int(item["bytes_out"])
+            except (KeyError, TypeError, ValueError):
+                # A row without its spent allowance must not authorize again.
+                continue
+            if req_count < 0 or bytes_in < 0 or bytes_out < 0:
+                continue
             rec = JobTokenRecord(
                 token_hash=token_hash,
                 job_id=job_id,
@@ -122,6 +131,9 @@ class TokenStore:
                 issued_at=issued_at,
                 expires_at=expires_at,
                 first_used_at=first_used_at,
+                req_count=req_count,
+                bytes_in=bytes_in,
+                bytes_out=bytes_out,
                 last_result=str(item.get("last_result") or ""),
             )
             self._by_hash[token_hash] = rec
@@ -143,6 +155,9 @@ class TokenStore:
                 "expires_at": rec.expires_at,
                 "first_used_at": rec.first_used_at,
                 "last_result": rec.last_result,
+                "req_count": rec.req_count,
+                "bytes_in": rec.bytes_in,
+                "bytes_out": rec.bytes_out,
             }
         dest = Path(path)
         try:
@@ -302,6 +317,7 @@ class TokenStore:
             live.req_count += 1
             live.bytes_in += inbound
             live.active_streams += 1
+            self._persist_locked()
             return None
 
     def record_bytes_in(self, rec: JobTokenRecord, body_len: int) -> str | None:
@@ -316,6 +332,7 @@ class TokenStore:
             if live.bytes_in + live.bytes_out + inbound > self._settings.max_bytes_per_job:
                 return "byte_limit"
             live.bytes_in += inbound
+            self._persist_locked()
             return None
 
     def consume_bytes_out(self, rec: JobTokenRecord, n: int) -> int:
@@ -335,6 +352,8 @@ class TokenStore:
             remaining = max(0, int(self._settings.max_bytes_per_job) - used)
             take = min(want, remaining)
             live.bytes_out += take
+            if take:
+                self._persist_locked()
             return take
 
     def refund_bytes_out(self, rec: JobTokenRecord, n: int) -> int:
@@ -348,6 +367,8 @@ class TokenStore:
                 return 0
             take = min(give, max(0, int(live.bytes_out)))
             live.bytes_out -= take
+            if take:
+                self._persist_locked()
             return take
 
     def try_consume_bytes_out(self, rec: JobTokenRecord, n: int) -> bool:
@@ -364,6 +385,7 @@ class TokenStore:
             if want > remaining:
                 return False
             live.bytes_out += want
+            self._persist_locked()
             return True
 
     def refund_and_try_consume_out(self, rec: JobTokenRecord, refund_n: int, want_n: int) -> bool:
@@ -382,6 +404,8 @@ class TokenStore:
             if give:
                 live.bytes_out = max(0, before - min(give, max(0, before)))
             if want == 0:
+                if live.bytes_out != before:
+                    self._persist_locked()
                 return True
             used = live.bytes_in + live.bytes_out
             remaining = max(0, int(self._settings.max_bytes_per_job) - used)
@@ -389,6 +413,7 @@ class TokenStore:
                 live.bytes_out = before
                 return False
             live.bytes_out += want
+            self._persist_locked()
             return True
 
     def note_result(self, rec: JobTokenRecord, result: str) -> None:
@@ -426,6 +451,7 @@ class TokenStore:
             live.active_streams = max(0, live.active_streams - 1)
             if refund_request:
                 live.req_count = max(0, live.req_count - 1)
+                self._persist_locked()
 
     def active_stream_count(self, rec: JobTokenRecord) -> int:
         with self._lock:

@@ -131,9 +131,9 @@ def apply_proxy_job_result(classified: str, proxy_result: str) -> str:
     """Prefer the proxy's own result over a session log that dropped the marker.
 
     Quota, authentication, and rate-limit outcomes win even when Codex only
-    logged a disconnect (AR51-064 / AR51-055). A provider outage taken from the
-    merged session log is kept only when the proxy outcome agrees. An empty
-    lookup is not agreement: the review can write the same stream (security).
+    logged a disconnect (AR51-064 / AR51-055). A quota or auth phrase in the
+    merged log does not override an authenticated throttle or outage, and does
+    not become a billing or credential failure on its own (security).
     """
     if proxy_result == "upstream_quota":
         return CODEX_QUOTA
@@ -143,17 +143,13 @@ def apply_proxy_job_result(classified: str, proxy_result: str) -> str:
         # Authenticated metadata. A 502/503 line in the merged log is the same
         # untrusted text as the classification and must not restore an outage.
         return CODEX_UNAVAILABLE
-    # An explicit quota or auth line in the log still wins over throttling.
-    # Rate-limit only replaces a disconnect / outage classification (AR51-055).
-    if classified in (CODEX_QUOTA, CODEX_AUTH):
-        return classified
     if proxy_result == "upstream_rate_limit":
         return CODEX_UNAVAILABLE
-    if proxy_result in _PROXY_UPSTREAM_RESULTS and classified == CODEX_UNAVAILABLE:
+    if proxy_result in _PROXY_UPSTREAM_RESULTS:
         return CODEX_UPSTREAM_UNAVAILABLE
-    if classified == CODEX_UPSTREAM_UNAVAILABLE and proxy_result not in _PROXY_UPSTREAM_RESULTS:
-        # Merged stdout/stderr is not a diagnostic channel. An HTTP-shaped line
-        # does not prove a provider failure when lookup is missing or disagrees.
+    # Quota and auth phrases in the merged log are reviewed content. They count
+    # only when the proxy recorded them above (security / log integrity).
+    if classified in (CODEX_QUOTA, CODEX_AUTH, CODEX_UPSTREAM_UNAVAILABLE):
         return CODEX_UNAVAILABLE
     return classified
 
