@@ -97,6 +97,9 @@ services:
       PROXY_MAX_CONCURRENT_PER_JOB: "${PROXY_MAX_CONCURRENT_PER_JOB:-2}"
       PROXY_STREAM_IDLE_TIMEOUT_SECONDS: "${PROXY_STREAM_IDLE_TIMEOUT_SECONDS:-300}"
       PROXY_UPSTREAM_TIMEOUT_SECONDS: "${PROXY_UPSTREAM_TIMEOUT_SECONDS:-660}"
+      PROXY_JOB_STATE_PATH: /var/lib/model-proxy/jobs.json
+    volumes:
+      - model_proxy_jobs:/var/lib/model-proxy
     expose:
       - "8081"
     networks:
@@ -115,6 +118,8 @@ services:
 volumes:
   opr_checkouts:
     name: opr_checkouts
+  model_proxy_jobs:
+    name: model_proxy_jobs
 
 networks:
   review_egress:

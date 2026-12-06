@@ -446,7 +446,43 @@ def test_refund_and_try_consume_out_is_atomic() -> None:
     assert rec.last_result == "stream_disconnect"
     store.note_result(rec, "byte_limit")
     assert rec.last_result == "byte_limit"
+    store.note_result(rec, "upstream_5xx")
+    store.note_result(rec, "cancelled")
+    assert rec.last_result == "upstream_5xx"
+    store.note_result(rec, "cancelled")
+    store.note_result(rec, "upstream_dns")
+    assert rec.last_result == "upstream_dns"
+    issued_later = store.issue(job_id="z" * 32, timeout_seconds=60)
+    later = store.resolve(issued_later.token)
+    assert later is not None
+    assert store.begin_request(later, body_len=0) is None
+    store.note_result(later, "cancelled")
+    store.note_result(later, "upstream_5xx")
+    assert later.last_result == "upstream_5xx"
     store.end_request(rec)
+    store.end_request(later)
+
+
+def test_job_outcome_survives_a_new_process(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """AR51-001: a restarted proxy still returns the outcome for the same bearer."""
+    state = tmp_path / "jobs.json"
+    monkeypatch.setenv("PROXY_JOB_STATE_PATH", str(state))
+    jid = "p" * 32
+    with _open_proxy(monkeypatch) as client:
+        token = _issue(client, jid)
+        rec = client.app.state.store.resolve(token)
+        assert rec is not None
+        client.app.state.store.note_result(rec, "upstream_5xx")
+    stored = state.read_text(encoding="utf-8")
+    assert token not in stored
+    assert "upstream_5xx" in stored
+    with _open_proxy(monkeypatch) as restarted:
+        outcome = restarted.get(
+            f"/internal/jobs/{jid}/outcome",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert outcome.status_code == 200
+        assert outcome.json() == {"result": "upstream_5xx"}
 
 
 # ---------------------------------------------------------------------------

@@ -176,9 +176,18 @@ def classify_failed_response(payload: dict) -> tuple[str, str]:
         nested = response_obj.get("error")
         if isinstance(nested, dict):
             checks.append({"error": nested})
-    for item in checks:
-        if classify_structured_error(item) == "upstream_5xx":
-            return "upstream_5xx", "upstream_5xx"
+    # Quota, auth, and rate-limit are actionable. A nested server_error is the
+    # outage. Anything else stays a generic failed response (AR51-074).
+    ranked = (
+        ("upstream_quota", "quota"),
+        ("upstream_auth", "upstream_auth"),
+        ("upstream_rate_limit", "rate_limit"),
+        ("upstream_5xx", "upstream_5xx"),
+    )
+    labels = [classify_structured_error(item) for item in checks]
+    for label, outcome in ranked:
+        if label in labels:
+            return label, outcome
     return "response_failed", "response_failed"
 
 

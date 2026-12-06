@@ -168,6 +168,15 @@ def test_classify_status_keeps_auth_quota_and_rate_limit_apart() -> None:
         b'{"status":"failed","error":{"type":"server_error","code":"server_error","message":"provider boom"}}'
     )
     assert classify_upstream_status(200, failed_server) == ("upstream_5xx", "upstream_5xx")
+    failed_quota = (
+        b'{"status":"failed","response":{"status":"failed","error":'
+        b'{"code":"insufficient_quota","message":"exceeded your current quota"}}}'
+    )
+    assert classify_upstream_status(200, failed_quota) == ("upstream_quota", "quota")
+    failed_auth = b'{"status":"failed","response":{"error":{"code":"invalid_api_key","message":"unauthorized"}}}'
+    assert classify_upstream_status(200, failed_auth) == ("upstream_auth", "upstream_auth")
+    failed_rate = b'{"status":"failed","response":{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded"}}}'
+    assert classify_upstream_status(200, failed_rate) == ("upstream_rate_limit", "rate_limit")
     assert classify_upstream_status(307, b"") == ("upstream_redirect", "client_error")
     assert classify_upstream_status(302, b"") == ("upstream_redirect", "client_error")
     assert classify_upstream_status(401, b"nope") == ("upstream_auth", "upstream_auth")
@@ -1261,6 +1270,35 @@ def test_sse_response_failed_server_error_counts_as_upstream_5xx(
     assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 1
 
 
+def test_sse_response_failed_quota_is_not_a_generic_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-074: nested quota on response.failed stays quota when the CLI omits it."""
+    from app.launcher.jobs import apply_proxy_job_result
+    from app.services.constants import CODEX_QUOTA, CODEX_UNAVAILABLE
+
+    metrics.reset_model_health_for_tests()
+    before_quota = _sample(metrics.MODEL_ATTEMPTS, outcome="quota")
+    payload = {
+        "type": "response.failed",
+        "response": {
+            "id": "resp_quota",
+            "status": "failed",
+            "error": {"code": "insufficient_quota", "message": "exceeded your current quota"},
+        },
+    }
+    frame = b"event: response.failed\ndata: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n"
+    status, body = _post(
+        monkeypatch,
+        _Status(200, frame, content_type="text/event-stream"),
+        jid="N" * 32,
+        stream=True,
+    )
+    assert status == 200
+    assert b'"error":"upstream_quota"' in body
+    assert b"insufficient_quota" not in body
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="quota") == before_quota + 1
+    assert apply_proxy_job_result(CODEX_UNAVAILABLE, "upstream_quota") == CODEX_QUOTA
+
+
 def test_sse_decoder_limit_error_does_not_record_success(monkeypatch: pytest.MonkeyPatch) -> None:
     """AR51-042: json decoder-limit failures are inspection misses, not model success."""
     metrics.reset_model_health_for_tests()
@@ -1905,6 +1943,55 @@ def test_unfinished_sse_hold_is_refunded_when_the_trailer_does_not_fit(
                 assert response.status_code == 200
                 body = b"".join(response.iter_bytes())
             assert body == b""
+            rec = client.app.state.store.resolve(token)
+            assert rec is not None
+            assert client.app.state.store.bytes_used(rec) == len(request)
+            second = client.post("/v1/responses", headers=headers, content=tiny)
+            assert second.status_code == 200
+            assert second.content == tiny
+        finally:
+            import anyio
+
+            anyio.run(client.app.state.http.aclose)
+            client.app.state.http = old
+
+
+def test_partial_nonstream_body_is_refunded_after_a_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AR51-075: bytes discarded on a read error do not shrink the next request."""
+    request = b'{"model":"x"}'
+    partial = b"x" * 40
+    tiny = b'{"ok":true}'
+    cap = len(request) + len(partial)
+    assert len(tiny) <= len(partial)
+
+    class _Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield partial
+            raise httpx.ReadError("reset")
+
+        async def aclose(self) -> None:
+            return None
+
+    class _Transport(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            self.calls += 1
+            if self.calls == 1:
+                return httpx.Response(200, headers={"content-type": "application/json"}, stream=_Stream())
+            return httpx.Response(200, content=tiny)
+
+    with _open_proxy(monkeypatch, PROXY_MAX_BYTES_PER_JOB=str(cap)) as client:
+        old = _rebind_upstream(
+            client,
+            http=httpx.AsyncClient(transport=_Transport(), http2=False, follow_redirects=False),
+        )
+        token = _issue(client, "v" * 32)
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        try:
+            first = client.post("/v1/responses", headers=headers, content=request)
+            assert first.status_code == 502
             rec = client.app.state.store.resolve(token)
             assert rec is not None
             assert client.app.state.store.bytes_used(rec) == len(request)

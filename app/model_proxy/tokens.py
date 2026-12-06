@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import os
 import secrets
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from app.model_proxy.settings import ProxySettings
 
@@ -16,6 +19,28 @@ logger = logging.getLogger(__name__)
 TOKEN_PREFIX = "opr_job_"
 _JOB_ID_RE_MIN = 1
 _JOB_ID_RE_MAX = 128
+# A sibling cancellation must not erase the failure that ended the review.
+_PROVIDER_RESULTS = frozenset(
+    {
+        "upstream_5xx",
+        "upstream_auth",
+        "upstream_quota",
+        "upstream_rate_limit",
+        "upstream_timeout",
+        "upstream_connect_timeout",
+        "upstream_read_timeout",
+        "upstream_write_timeout",
+        "upstream_pool_timeout",
+        "upstream_dns",
+        "upstream_tls",
+        "upstream_connect",
+        "upstream_reset",
+        "upstream_protocol",
+        "upstream_error",
+        "idle_timeout",
+        "stream_disconnect",
+    }
+)
 
 
 @dataclass
@@ -47,19 +72,91 @@ class IssuedToken:
 
 
 class TokenStore:
-    """In-memory hashed job tokens (process-local; lost on restart -> 401)."""
+    """Hashed job tokens. A configured state file reloads them after a process restart."""
 
     def __init__(self, settings: ProxySettings) -> None:
         self._settings = settings
         self._lock = threading.RLock()
         self._by_hash: dict[str, JobTokenRecord] = {}
         self._by_job: dict[str, str] = {}  # job_id -> token_hash
+        self._load_state()
+
+    def _state_path(self) -> str:
+        return (getattr(self._settings, "job_state_path", "") or "").strip()
+
+    def _load_state(self) -> None:
+        """Reload unexpired jobs written by a previous process (AR51-001)."""
+        path = self._state_path()
+        if not path:
+            return
+        try:
+            raw = Path(path).read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except (OSError, json.JSONDecodeError, ValueError, UnicodeError):
+            return
+        if not isinstance(data, dict):
+            return
+        now = time.time()
+        for token_hash, item in data.items():
+            if not isinstance(token_hash, str) or not isinstance(item, dict):
+                continue
+            try:
+                job_id = str(item["job_id"])
+                expires_at = float(item["expires_at"])
+                issued_at = float(item["issued_at"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not job_id or expires_at <= now:
+                continue
+            first_used = item.get("first_used_at")
+            try:
+                first_used_at = float(first_used) if first_used is not None else None
+            except (TypeError, ValueError):
+                first_used_at = None
+            rec = JobTokenRecord(
+                token_hash=token_hash,
+                job_id=job_id,
+                owner_id=str(item.get("owner_id") or ""),
+                issued_at=issued_at,
+                expires_at=expires_at,
+                first_used_at=first_used_at,
+                last_result=str(item.get("last_result") or ""),
+            )
+            self._by_hash[token_hash] = rec
+            self._by_job[job_id] = token_hash
+
+    def _persist_locked(self) -> None:
+        """Write the live jobs. Caller holds ``_lock``. No-op without a state path."""
+        path = self._state_path()
+        if not path:
+            return
+        payload: dict[str, dict[str, object]] = {}
+        for token_hash, rec in self._by_hash.items():
+            if rec.invalidated.is_set():
+                continue
+            payload[token_hash] = {
+                "job_id": rec.job_id,
+                "owner_id": rec.owner_id,
+                "issued_at": rec.issued_at,
+                "expires_at": rec.expires_at,
+                "first_used_at": rec.first_used_at,
+                "last_result": rec.last_result,
+            }
+        dest = Path(path)
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix(dest.suffix + ".tmp")
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, dest)
+        except OSError:
+            logger.warning("model_proxy job state write failed path=%s", path)
 
     def _drop_record(self, rec: JobTokenRecord) -> None:
         """Remove ``rec`` and signal waiters. Caller holds ``_lock``."""
         rec.invalidated.set()
         self._by_hash.pop(rec.token_hash, None)
         self._by_job.pop(rec.job_id, None)
+        self._persist_locked()
 
     def _purge_expired(self, now: float) -> None:
         expired = [h for h, rec in self._by_hash.items() if rec.expires_at <= now]
@@ -75,6 +172,7 @@ class TokenStore:
         rec.first_used_at = now
         # Post-first-use lifetime: max review timeout + grace (ARB34-017).
         rec.expires_at = now + float(self._settings.max_token_ttl_seconds)
+        self._persist_locked()
 
     @staticmethod
     def hash_token(token: str) -> str:
@@ -118,6 +216,7 @@ class TokenStore:
             )
             self._by_hash[token_hash] = rec
             self._by_job[jid] = token_hash
+            self._persist_locked()
         logger.info(
             "model_proxy token issued job_id=%s owner_id=%s first_use_ttl=%s",
             jid,
@@ -279,9 +378,9 @@ class TokenStore:
         """Remember the latest terminal result for this job (AR51-046 / AR51-041).
 
         ``byte_limit`` sticks against ``ok`` and ``cancelled`` on the same
-        attempt. It does not stick against a later disconnect, and a provider
-        diagnostic does not hide a later local cap: one job-wide label must not
-        permanently override a different request (tokens.py precedence finding).
+        attempt. A provider diagnostic sticks against a later sibling
+        ``cancelled``: that shutdown must not erase the failure that ended the
+        review (AR51-046). A later provider result still replaces ``cancelled``.
         """
         label = (result or "").strip()
         if not label:
@@ -292,7 +391,10 @@ class TokenStore:
                 return
             if live.last_result == "byte_limit" and label in {"ok", "cancelled"}:
                 return
+            if label == "cancelled" and live.last_result in _PROVIDER_RESULTS:
+                return
             live.last_result = label
+            self._persist_locked()
 
     def end_request(self, rec: JobTokenRecord, *, refund_request: bool = False) -> None:
         """Release one concurrent slot; optionally refund request count (upload abort).

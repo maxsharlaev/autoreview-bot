@@ -312,7 +312,9 @@ def _frame_terminal(frame: bytes) -> tuple[str, str]:
         return "", ""
     if kind == "response.failed":
         label, _outcome = classify_failed_response(payload)
-        return kind, label if label == "upstream_5xx" else ""
+        if label in {"upstream_5xx", "upstream_quota", "upstream_auth", "upstream_rate_limit"}:
+            return kind, label
+        return kind, ""
     return kind, ""
 
 
@@ -1020,8 +1022,20 @@ async def forward_responses(
                 return True
             if terminal == "response.failed":
                 # Only labels the proxy itself produced. A provider string is not
-                # copied into the outcome (security).
-                label = seen.error_result if seen.error_result in {"upstream_5xx", "response_failed"} else ""
+                # copied into the outcome (security). Nested quota, auth, and
+                # rate-limit are those labels (AR51-074).
+                label = (
+                    seen.error_result
+                    if seen.error_result
+                    in {
+                        "upstream_5xx",
+                        "upstream_quota",
+                        "upstream_auth",
+                        "upstream_rate_limit",
+                        "response_failed",
+                    }
+                    else ""
+                )
                 result_label = label or "response_failed"
                 return True
             return False
@@ -1290,12 +1304,21 @@ async def forward_responses(
     # Non-stream: caller retains slot ownership; we never end_request here.
     chunks: list[bytes] = []
     aiter = response.aiter_bytes()
+
+    def _release_buffered() -> None:
+        """Return charged bytes that this response will not forward (AR51-075)."""
+        discarded = sum(len(part) for part in chunks)
+        chunks.clear()
+        if discarded:
+            store.refund_bytes_out(rec, discarded)
+
     try:
         while True:
             try:
                 chunk = await _next_chunk(aiter)
             except TimeoutError as exc:
                 kind = str(exc) or "timeout"
+                _release_buffered()
                 if kind == "idle":
                     _finish("idle_timeout", error_kind="idle_timeout")
                     return Response(
@@ -1317,6 +1340,7 @@ async def forward_responses(
                     media_type="application/json",
                 )
             except httpx.HTTPError as exc:
+                _release_buffered()
                 error, fail_kind, status_code, metric_kind = classify_transport(exc)
                 _finish(error, error_kind=metric_kind)
                 logger.info("model_proxy upstream error kind=%s job_id=%s", type(exc).__name__, rec.job_id)
