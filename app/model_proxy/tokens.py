@@ -137,6 +137,8 @@ class JobTokenRecord:
     published: dict[int, str] = field(default_factory=dict)
     recent_failures: dict[str, str] = field(default_factory=dict)
     request_ids: dict[str, str] = field(default_factory=dict)
+    # The provider confirmed quota, but a typed SSE error exceeded the byte cap.
+    quota_retry_stopped: bool = False
     # Thread-safe signal: set on expiry so async waiters wake immediately
     # even when upstream is silent (ARB32-006).
     invalidated: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
@@ -307,6 +309,7 @@ class TokenStore:
                 result_attempt=_optional_int(item.get("result_attempt") or item.get("outage_attempt")),
                 recent_failures=failures,
                 request_ids=load_attempt_request_ids(item.get("request_ids"), failures),
+                quota_retry_stopped=item.get("quota_retry_stopped") is True,
             )
             self._by_hash[token_hash] = rec
             self._by_job[job_id] = token_hash
@@ -383,6 +386,7 @@ class TokenStore:
             "result_attempt": rec.result_attempt,
             "recent_failures": dict(rec.recent_failures),
             "request_ids": load_attempt_request_ids(rec.request_ids, rec.recent_failures),
+            "quota_retry_stopped": rec.quota_retry_stopped,
         }
 
     def _repair_journal(self, journal: Path) -> None:
@@ -886,7 +890,9 @@ class TokenStore:
         """Record an outcome and report whether any required checkpoint succeeded."""
         return not self.record_result(rec, result, attempt=attempt) or self.checkpoint()
 
-    def record_result(self, rec: JobTokenRecord, result: str, *, attempt: int | None = None) -> bool:
+    def record_result(
+        self, rec: JobTokenRecord, result: str, *, attempt: int | None = None, stop_quota_retries: bool = False
+    ) -> bool:
         """Remember an outcome in memory and return whether to checkpoint it.
 
         Keep the aggregate for clients that lack a terminal diagnostic.
@@ -900,6 +906,8 @@ class TokenStore:
             live = self._by_hash.get(rec.token_hash)
             if live is None:
                 return False
+            if stop_quota_retries and label == "upstream_quota":
+                live.quota_retry_stopped = True
             if attempt is None:
                 live.attempt_seq += 1
                 attempt = live.attempt_seq

@@ -194,6 +194,7 @@ _COMPACT_SSE: dict[str, bytes] = {
     for label, code in _SSE_ERROR_CODES.items()
 }
 _COMMITTABLE_SSE_ERRORS = frozenset(_TRUSTED_SSE)
+_SHORT_QUOTA_SSE = b'event:error\ndata:{"code":"insufficient_quota"}\n\n'
 
 
 def _trusted_outcome_sse(label: str) -> bytes:
@@ -957,13 +958,27 @@ async def forward_responses(
         except TimeoutError:
             return False
 
-    async def _publish(result: str) -> bool:
+    async def _publish(result: str, *, stop_quota_retries: bool = False) -> bool:
         # Make the correlated result visible before returning, even when the
         # deadline has elapsed and the snapshot must settle in the background.
-        recorded = store.record_result(rec, result, attempt=attempt_id)
-        if not recorded or not settings.job_state_path:
+        recorded = store.record_result(rec, result, attempt=attempt_id, stop_quota_retries=stop_quota_retries)
+        return not recorded or await _checkpoint()
+
+    async def _checkpoint() -> bool:
+        if not settings.job_state_path:
             return True
         return await _wait_for_settlement(asyncio.to_thread(store.checkpoint))
+
+    async def _prepare_delivery(result: str, *, stop_quota_retries: bool = False) -> bool:
+        # Check storage before exposing the response. A successful retry may
+        # clear the preceding failure only when its authorized body starts.
+        if result == "ok":
+            return await _checkpoint()
+        return await _publish(result, stop_quota_retries=stop_quota_retries)
+
+    def _record_delivered_success() -> None:
+        if store.record_result(rec, "ok", attempt=attempt_id) and settings.job_state_path:
+            _track_settlement(asyncio.create_task(asyncio.to_thread(store.checkpoint)))
 
     async def _refund(n: int) -> None:
         if n:
@@ -1188,12 +1203,13 @@ async def forward_responses(
         # Drained bytes not yet yielded. Publication can be cancelled before the send.
         unsent = 0
         outcome_published = False
+        quota_needs_http_stop = False
 
         async def _publish_terminal() -> bool:
             """Store the terminal label before the client is sent the frame (AR51-079)."""
             nonlocal outcome_published
             if not outcome_published:
-                outcome_published = await _publish(result_label)
+                outcome_published = await _prepare_delivery(result_label, stop_quota_retries=quota_needs_http_stop)
             return outcome_published
 
         # A known non-2xx status was already counted when the body did not fit.
@@ -1262,7 +1278,7 @@ async def forward_responses(
             return marker
 
         async def _normalize_terminal(frame: bytes) -> bytes:
-            nonlocal unsent
+            nonlocal unsent, quota_needs_http_stop
             marker = _trusted_outcome_sse(result_label)
             if not marker:
                 return frame
@@ -1270,6 +1286,12 @@ async def forward_responses(
             replacement = await _durable_fit(marker, count=False, reserved=len(frame))
             if not replacement:
                 replacement = await _durable_fit(_COMPACT_SSE[result_label], count=False, reserved=len(frame))
+            if not replacement and result_label == "upstream_quota":
+                # The pinned client ignores standalone errors on a 200 stream.
+                # Preserve a safe error for SSE clients and stop any retry at
+                # the proxy with a non-retryable HTTP status.
+                quota_needs_http_stop = True
+                replacement = await _durable_fit(_SHORT_QUOTA_SSE, count=False, reserved=len(frame))
             delta = len(replacement) - len(frame)
             if delta > 0:
                 unsent += delta
@@ -1318,6 +1340,8 @@ async def forward_responses(
                 return None
             if terminal_done:
                 terminal_forwarded = True
+                if result_label == "ok":
+                    _record_delivered_success()
             unsent -= len(emitted)
             metrics.BYTES.labels(direction="out").inc(len(emitted))
             return emitted
@@ -1492,7 +1516,8 @@ async def forward_responses(
                     elapsed_ms,
                 )
                 metrics.ACTIVE_JOBS.set(store.active_job_count())
-                await _publish(result_label)
+                if result_label != "ok":
+                    await _publish(result_label)
 
     if response.status_code >= 500:
         # Codex only classifies the body it can log. Keep the status, replace the body
@@ -1622,12 +1647,17 @@ async def forward_responses(
         result, _outcome = classify_upstream_status(response.status_code, data)
         if result != "ok":
             _note_attempt(result)
-        if not await _publish(result):
+        if not await _prepare_delivery(result):
             metrics.REQUESTS.labels(result="persist_failed").inc()
             await _publish("persist_failed")
             return Response(status_code=503, media_type="application/json", headers={"x-request-id": request_id})
         await _close_upstream()
         metrics.ACTIVE_JOBS.set(store.active_job_count())
+
+        def _on_success_body() -> None:
+            _record_delivered_success()
+            _note_attempt("ok")
+
         buffered = BufferedProviderResponse(
             content=data,
             store=store,
@@ -1635,7 +1665,7 @@ async def forward_responses(
             status_code=response.status_code,
             headers=out_headers,
             media_type=content_type,
-            on_body_start=(lambda: _note_attempt(result)) if result == "ok" else None,
+            on_body_start=_on_success_body if result == "ok" else None,
         )
         delivered = True
         return buffered

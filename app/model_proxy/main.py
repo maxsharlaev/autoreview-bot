@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from contextlib import asynccontextmanager
+import time
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
@@ -17,6 +18,7 @@ from app.model_proxy.auth import require_issuer_auth, resolve_job_bearer
 from app.model_proxy.providers import build_provider
 from app.model_proxy.proxy import (
     BufferedProviderResponse,
+    LocalProxyRejection,
     _track_settlement,
     allowlist_check,
     drain_settlements,
@@ -177,17 +179,36 @@ async def catch_all(full_path: str, request: Request) -> Response:
 
     settings = _settings(request)
     store = _store(request)
+    loop = asyncio.get_running_loop()
+    admission_deadline = loop.time() + settings.upstream_timeout_seconds
     try:
-        rec = await asyncio.to_thread(resolve_job_bearer, store, request.headers.get("authorization"))
+        async with asyncio.timeout_at(admission_deadline):
+            rec = await asyncio.to_thread(resolve_job_bearer, store, request.headers.get("authorization"))
+    except TimeoutError:
+        metrics.REQUESTS.labels(result="persist_failed").inc()
+        return LocalProxyRejection(503, "persist_failed")
     except HTTPException:
         metrics.AUTH_FAIL.labels(kind="job").inc()
         metrics.REQUESTS.labels(result="auth_fail").inc()
         raise
 
     attempt_id = store.open_attempt(rec)
+    admission_deadline = min(admission_deadline, loop.time() + max(0.0, rec.expires_at - time.time()))
 
     async def _local_result(result: str) -> None:
-        await asyncio.to_thread(store.note_result, rec, result, attempt=attempt_id)
+        if store.record_result(rec, result, attempt=attempt_id) and settings.job_state_path:
+            checkpoint = asyncio.create_task(asyncio.to_thread(store.checkpoint))
+            _track_settlement(checkpoint)
+            with suppress(TimeoutError):
+                async with asyncio.timeout_at(admission_deadline):
+                    await asyncio.shield(checkpoint)
+
+    if rec.quota_retry_stopped:
+        request_id = store.register_request_id(rec, attempt_id)
+        await _local_result("upstream_quota")
+        # A non-retryable status terminates the client without spending a
+        # single byte of the exhausted allowance or calling the provider again.
+        return Response(status_code=400, headers={"x-request-id": request_id})
 
     cl_raw = request.headers.get("content-length")
     if cl_raw is not None and cl_raw.strip() != "":
@@ -203,65 +224,37 @@ async def catch_all(full_path: str, request: Request) -> Response:
         except ValueError:
             pass
 
-    # Await a gate so cancelling this request does not cancel the admission
-    # thread. A second cancellation must still release a slot this request
-    # never claimed (AR51-083).
-    loop = asyncio.get_running_loop()
-    gate: asyncio.Future[str | None] = loop.create_future()
+    # Admission may commit after the caller leaves. The independent reaper
+    # releases its slot and request charge unless the caller has claimed them.
     keep_slot: asyncio.Future[bool] = loop.create_future()
-
-    async def _admit() -> str | None:
-        return await asyncio.to_thread(store.begin_request, rec, body_len=0)
-
-    admission = asyncio.create_task(_admit())
-
-    def _finish_admission(task: asyncio.Task[str | None]) -> None:
-        if gate.done():
-            return
-        if task.cancelled():
-            gate.set_exception(asyncio.CancelledError())
-            return
-        exc = task.exception()
-        if exc is not None:
-            gate.set_exception(exc)
-            return
-        gate.set_result(task.result())
-
-    admission.add_done_callback(_finish_admission)
+    admission = asyncio.create_task(asyncio.to_thread(store.begin_request, rec, body_len=0))
 
     async def _reap_unclaimed() -> None:
-        try:
-            err = await admission
-        except asyncio.CancelledError:
-            return
-        try:
-            claimed = await keep_slot
-        except asyncio.CancelledError:
-            claimed = False
-        if err is None and not claimed:
+        err = await admission
+        if err is None and not await keep_slot:
             await asyncio.to_thread(store.end_request, rec, refund_request=True)
 
     reap = asyncio.create_task(_reap_unclaimed())
     _track_settlement(reap)
     try:
-        limit_err = await gate
+        async with asyncio.timeout_at(admission_deadline):
+            limit_err = await asyncio.shield(admission)
+    except TimeoutError:
+        keep_slot.set_result(False)
+        result = "persist_failed" if store.still_valid(rec) else "expired"
+        metrics.REQUESTS.labels(result=result).inc()
+        await _local_result(result)
+        return LocalProxyRejection(503 if result == "persist_failed" else 401, result)
     except asyncio.CancelledError:
-        if not keep_slot.done():
-            keep_slot.set_result(False)
-        current = asyncio.current_task()
-        if current is not None:
-            while current.uncancel():
-                pass
-        try:
-            await asyncio.shield(reap)
-        except asyncio.CancelledError:
-            # The reap task is already running and still releases the slot.
-            pass
-        if current is not None:
-            current.cancel()
+        keep_slot.set_result(False)
+        with suppress(asyncio.CancelledError, TimeoutError):
+            async with asyncio.timeout_at(admission_deadline):
+                await asyncio.shield(reap)
         raise
-    if not keep_slot.done():
-        keep_slot.set_result(limit_err is None)
+    except BaseException:
+        keep_slot.set_result(False)
+        raise
+    keep_slot.set_result(limit_err is None)
     if limit_err:
         metrics.REQUESTS.labels(result=limit_err).inc()
         await _local_result(limit_err)
