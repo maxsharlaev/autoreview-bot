@@ -2495,7 +2495,7 @@ def test_over_budget_401_resets_the_outage_streak(monkeypatch: pytest.MonkeyPatc
     assert status == 429
     assert body == b""
     assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth") == before_auth + 1
-    assert _sample(metrics.REQUESTS, result="byte_limit") == before_byte
+    assert _sample(metrics.REQUESTS, result="byte_limit") == before_byte + 1
     assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
 
 
