@@ -3500,8 +3500,8 @@ def test_job_outcome_is_job_bearer_only(monkeypatch: pytest.MonkeyPatch) -> None
         assert missing.status_code == 401
 
 
-def test_5xx_forward_headers_drop_crlf() -> None:
-    from app.model_proxy.proxy import _5xx_forward_headers
+def test_replacement_headers_drop_crlf() -> None:
+    from app.model_proxy.proxy import _replacement_headers
 
     class _Headers:
         def items(self):
@@ -3513,7 +3513,7 @@ def test_5xx_forward_headers_drop_crlf() -> None:
     class _Response:
         headers = _Headers()
 
-    headers = _5xx_forward_headers(_Response())  # type: ignore[arg-type]
+    headers = _replacement_headers(_Response())  # type: ignore[arg-type]
     assert "retry-after" not in {key.lower() for key in headers}
     assert headers["x-request-id"] == "req_1"
 
