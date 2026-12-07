@@ -2899,10 +2899,14 @@ async def test_cancel_during_generated_error_journal_refunds(
 
 
 @pytest.mark.asyncio
-async def test_cancel_during_terminal_publish_is_not_a_success(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    """A disconnect while the terminal outcome is saved is not a delivered success."""
+@pytest.mark.parametrize("server_failure", [False, True])
+async def test_cancel_during_terminal_publish_preserves_confirmed_failure_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, server_failure: bool
+) -> None:
+    """A cancelled delivery still counts a provider failure already classified."""
     import json
 
+    from app.model_proxy import metrics
     from app.model_proxy.tokens import TokenStore
 
     payload = {
@@ -2910,6 +2914,13 @@ async def test_cancel_during_terminal_publish_is_not_a_success(monkeypatch: pyte
         "response": {"id": "resp_secret", "status": "completed", "output": []},
     }
     frame = f"event: response.completed\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n".encode()
+    if server_failure:
+        frame = b'event:error\ndata:{"code":"server_error"}\n\n'
+    metrics.reset_model_health_for_tests()
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    metrics.note_model_attempt("upstream_read_timeout", 0.01)
+    before = metrics.MODEL_ATTEMPTS.labels(outcome="upstream_5xx")._value.get()
+    before_ok = metrics.MODEL_ATTEMPTS.labels(outcome="ok")._value.get()
     body = b'{"stream":true}'
     started = threading.Event()
     release = threading.Event()
@@ -2996,20 +3007,23 @@ async def test_cancel_during_terminal_publish_is_not_a_success(monkeypatch: pyte
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=5)
             forwarded = b"".join(part.get("body", b"") for part in sent if isinstance(part.get("body"), bytes))
-            assert b"resp_secret" not in forwarded
+            assert forwarded == b""
             live = client.app.state.store.resolve(token)
             assert live is not None
-            assert store.job_results(live) == (
-                "upstream_read_timeout",
-                {str(previous): "upstream_read_timeout"},
-                {str(previous): "req_previous"},
-            )
+            aggregate, attempts, ids = store.job_results(live)
+            expected = "upstream_5xx" if server_failure else "upstream_read_timeout"
+            assert aggregate == expected
+            assert attempts[str(previous)] == "upstream_read_timeout"
+            assert ids[str(previous)] == "req_previous"
+            assert metrics.MODEL_ATTEMPTS.labels(outcome="upstream_5xx")._value.get() == before + int(server_failure)
+            assert metrics.MODEL_ATTEMPTS.labels(outcome="ok")._value.get() == before_ok
+            assert metrics.CONSECUTIVE_UPSTREAM_FAILURES._value.get() == 2 + int(server_failure)
             await _wait_settled(client.app.state.store, live, len(body))
             restarted = TokenStore(_budget_settings(str(state), max_bytes=100000))
             again = restarted.resolve(token)
             assert again is not None
             assert restarted.bytes_used(again) == len(body)
-            assert again.last_result == "upstream_read_timeout"
+            assert again.last_result == expected
         finally:
             release.set()
             if not task.done():

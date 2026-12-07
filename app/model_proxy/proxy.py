@@ -199,6 +199,17 @@ _COMPACT_SSE: dict[str, bytes] = {
 _COMMITTABLE_SSE_ERRORS = frozenset(_TRUSTED_SSE)
 _SHORT_QUOTA_SSE = b'event:error\ndata:{"code":"insufficient_quota"}\n\n'
 _MIN_QUOTA_SSE = b'event:error\ndata:{"error":"upstream_quota"}\n\n'
+_STANDALONE_SSE = {
+    "upstream_quota": (_SHORT_QUOTA_SSE, _MIN_QUOTA_SSE),
+    "upstream_auth": (
+        b'event:error\ndata:{"code":"invalid_api_key"}\n\n',
+        b'event:error\ndata:{"code":"unauthorized"}\n\n',
+    ),
+    "upstream_rate_limit": (
+        b'event:error\ndata:{"code":"rate_limit_exceeded"}\n\n',
+        b'event:error\ndata:{"code":"rate_limit"}\n\n',
+    ),
+}
 
 
 def _trusted_outcome_sse(label: str) -> bytes:
@@ -347,18 +358,7 @@ def _sse_field(line: bytes, name: bytes) -> bytes | None:
     return value
 
 
-def _frame_terminal(frame: bytes) -> tuple[str, str]:
-    """Return ``(terminal_name, error_result)`` for a finished SSE frame.
-
-    Terminal Responses events need a JSON ``data`` object with matching ``type``,
-    a ``response`` object, and a ``status`` consistent with the event. Structured
-    ``error`` events need a decodeable payload; ``error_result`` carries the
-    classified label. ``response.failed`` with a nested ``server_error`` also
-    sets ``error_result`` to ``upstream_5xx``. Empty or malformed data is not
-    terminal. Decoder-limit failures are inspection misses, not crashes. A BOM
-    is not stripped here: only one BOM at the start of the stream is ignored,
-    and that happens before a frame is committed (AR51-047 / AR51-071).
-    """
+def _sse_event_data(frame: bytes) -> tuple[str, bytes]:
     event_name = ""
     data_parts: list[bytes] = []
     normalized = frame.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
@@ -372,10 +372,21 @@ def _frame_terminal(frame: bytes) -> tuple[str, str]:
         data_value = _sse_field(line, b"data")
         if data_value is not None:
             data_parts.append(data_value)
-    if not data_parts:
+    return event_name, b"\n".join(data_parts)
+
+
+def _frame_terminal(frame: bytes) -> tuple[str, str]:
+    """Return the terminal name and trusted error label for a complete SSE frame.
+
+    Responses events require a typed object with a matching response status.
+    Malformed data is an inspection miss. The inspector handles the first BOM
+    before calling this function so a later BOM cannot hide or create an event.
+    """
+    event_name, data = _sse_event_data(frame)
+    if not data:
         return "", ""
     try:
-        payload = json.loads(b"\n".join(data_parts))
+        payload = json.loads(data)
     except (json.JSONDecodeError, UnicodeError, ValueError, RecursionError):
         return "", ""
     if not isinstance(payload, dict):
@@ -406,6 +417,17 @@ def _frame_terminal(frame: bytes) -> tuple[str, str]:
             return kind, label
         return kind, ""
     return kind, ""
+
+
+def _substantive_sse_data(frame: bytes) -> bool:
+    event, data = _sse_event_data(frame)
+    if not data.strip() or event in {"ping", "keepalive"}:
+        return False
+    try:
+        payload = json.loads(data)
+    except (ValueError, RecursionError):
+        return True
+    return not isinstance(payload, dict) or payload.get("type") not in ("ping", "keepalive")
 
 
 class _SseTerminals:
@@ -455,6 +477,8 @@ class _SseTerminals:
 
     def _commit_frame(self, frame: bytes) -> None:
         name, error_result = _frame_terminal(frame)
+        if self.client_error and _substantive_sse_data(frame):
+            self.client_error = False
         if name == "error":
             if error_result in _COMMITTABLE_SSE_ERRORS:
                 # A later explicit provider error replaces an earlier one, but
@@ -1232,6 +1256,7 @@ async def forward_responses(
 
         # A known non-2xx status was already counted when the body did not fit.
         attempt_recorded = False
+        confirmed_failure = False
 
         def _apply_terminal() -> bool:
             """Commit a finished terminal frame into ``result_label``.
@@ -1301,16 +1326,13 @@ async def forward_responses(
             replacement = await _durable_fit(marker, count=False, reserved=len(frame))
             if not replacement:
                 replacement = await _durable_fit(_COMPACT_SSE[result_label], count=False, reserved=len(frame))
-            if not replacement and result_label == "upstream_quota":
-                # The pinned client ignores standalone errors on a 200 stream.
-                # Preserve a safe error for SSE clients and stop any retry at
-                # the proxy with a non-retryable HTTP status.
-                quota_needs_http_stop = True
-                replacement = await _durable_fit(_SHORT_QUOTA_SSE, count=False, reserved=len(frame))
-                if not replacement and len(_MIN_QUOTA_SSE) <= len(frame):
-                    # Keep the metered bytes of an already safe, minimal quota
-                    # event. Emit a fixed frame with no provider-controlled text.
-                    replacement = _MIN_QUOTA_SSE
+            if not replacement and result_label in _STANDALONE_SSE:
+                # Standalone quota errors need a local retry stop for Codex.
+                quota_needs_http_stop = result_label == "upstream_quota"
+                for standalone in _STANDALONE_SSE[result_label]:
+                    replacement = await _durable_fit(standalone, count=False, reserved=len(frame))
+                    if replacement:
+                        break
             delta = len(replacement) - len(frame)
             if delta > 0:
                 unsent += delta
@@ -1320,7 +1342,7 @@ async def forward_responses(
 
         async def _drain_complete_frames(*, eof: bool = False) -> tuple[bytes, bool]:
             """Transfer complete frames to the send buffer before awaiting I/O."""
-            nonlocal unsent
+            nonlocal unsent, confirmed_failure, attempt_recorded
             out = bytearray()
             frames = hold.take_frames(eof=eof)
             total = sum(map(len, frames))
@@ -1332,6 +1354,10 @@ async def forward_responses(
                 if not _apply_terminal():
                     out.extend(frame)
                     continue
+                if result_label != "ok":
+                    confirmed_failure = True
+                    metrics.note_model_attempt(result_label, time.monotonic() - started)
+                    attempt_recorded = True
                 await _discard_unsent(total - len(out) - len(frame))
                 out.extend(await _normalize_terminal(frame))
                 return bytes(out), True
@@ -1339,11 +1365,8 @@ async def forward_responses(
 
         async def _prepare_forward(emitted: bytes, terminal_done: bool) -> bytes | None:
             """Save the outcome before forwarding and refund on expiry."""
-            nonlocal terminal_forwarded, result_label, unsent, attempt_recorded
+            nonlocal terminal_forwarded, result_label, unsent
             if terminal_done and not await _publish_terminal():
-                if result_label != "ok":
-                    _note_attempt(result_label)
-                    attempt_recorded = True
                 result_label = "persist_failed"
                 return None
             if not emitted:
@@ -1468,7 +1491,10 @@ async def forward_responses(
                     return
                 if accepted > 0:
                     hold.extend(chunk[:accepted])
-                emitted, terminal_done = await _drain_complete_frames()
+                # The first excluded byte can disambiguate an allowed bare CR
+                # without entering the charged or forwarded buffer.
+                bare_cr_at_cap = accepted < len(chunk) and chunk[accepted] != 0x0A
+                emitted, terminal_done = await _drain_complete_frames(eof=bare_cr_at_cap)
                 # Commit before yield so a disconnect mid-send keeps the outcome
                 # without treating an unsent hold inspection as success (security).
                 forwarded = await _prepare_forward(emitted, terminal_done)
@@ -1514,7 +1540,12 @@ async def forward_responses(
                 # Record even when cleanup is cancelled (AR51-059).
                 if terminal_forwarded:
                     cancelled = False
-                if cancelled and stream_open and result_label not in {"byte_limit", "persist_failed"}:
+                if (
+                    cancelled
+                    and stream_open
+                    and not confirmed_failure
+                    and result_label not in {"byte_limit", "persist_failed"}
+                ):
                     result_label = "cancelled"
                 if result_label == "expired" and not attempt_recorded:
                     attempt_recorded = _count_known_rejection()

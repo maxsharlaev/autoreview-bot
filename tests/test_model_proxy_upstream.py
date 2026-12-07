@@ -2481,14 +2481,15 @@ def test_frames_after_a_terminal_are_refunded(monkeypatch: pytest.MonkeyPatch) -
 
 
 @pytest.mark.parametrize(
-    ("code", "label", "outcome"),
+    ("code", "short_code", "label", "outcome"),
     [
-        ("invalid_api_key", "upstream_auth", "upstream_auth"),
-        ("rate_limit_exceeded", "upstream_rate_limit", "rate_limit"),
+        ("invalid_api_key", "unauthorized", "upstream_auth", "upstream_auth"),
+        ("rate_limit_exceeded", "rate_limit", "upstream_rate_limit", "rate_limit"),
     ],
 )
+@pytest.mark.parametrize("shape", ["typed", "standalone", "minimal"])
 def test_compact_provider_error_survives_exact_sse_byte_cap(
-    monkeypatch: pytest.MonkeyPatch, tmp_path, code: str, label: str, outcome: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path, code: str, short_code: str, label: str, outcome: str, shape: str
 ) -> None:
     request = b'{"model":"x","stream":true}'
     frame = (
@@ -2499,6 +2500,10 @@ def test_compact_provider_error_survives_exact_sse_byte_cap(
         ).encode()
         + b"\n\n"
     )
+    expected = {"type": "response.failed", "response": {"error": {"code": code}}}
+    if shape != "typed":
+        expected = {"code": short_code if shape == "minimal" else code}
+        frame = b"event:error\ndata:" + json.dumps(expected, separators=(",", ":")).encode() + b"\n\n"
     before_out = _sample(metrics.BYTES, direction="out")
     before_result = _sample(metrics.REQUESTS, result=label)
     before_attempt = _sample(metrics.MODEL_ATTEMPTS, outcome=outcome)
@@ -2513,8 +2518,11 @@ def test_compact_provider_error_survives_exact_sse_byte_cap(
 
     assert status == 200
     assert len(wire) <= len(frame)
-    assert wire.startswith(b"data:") and wire.endswith(b"\n\n")
-    assert json.loads(wire[len(b"data:") :]) == {"type": "response.failed", "response": {"error": {"code": code}}}
+    if shape == "typed":
+        assert wire.startswith(b"data:") and wire.endswith(b"\n\n")
+        assert json.loads(wire[len(b"data:") :]) == expected
+    else:
+        assert wire == frame
     assert _sample(metrics.REQUESTS, result=label) == before_result + 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome=outcome) == before_attempt + 1
     assert _sample(metrics.BYTES, direction="out") == before_out + len(wire)
@@ -2898,6 +2906,32 @@ def test_forward_path_bare_cr_completion_at_eof(monkeypatch: pytest.MonkeyPatch)
     assert _sample(metrics.LAST_UPSTREAM_SUCCESS) > 0
 
 
+@pytest.mark.parametrize("split_at_cap", [False, True])
+@pytest.mark.parametrize("tail", [b": keepalive", b"\n"])
+def test_sse_exact_byte_cap_resolves_trailing_cr_with_lookahead(
+    monkeypatch: pytest.MonkeyPatch, tail: bytes, split_at_cap: bool
+) -> None:
+    frame = _terminal_frame("response.completed").replace(b"\n", b"\r")
+    chunks = [frame, tail] if split_at_cap else [frame + tail]
+    before_ok = _sample(metrics.REQUESTS, result="ok")
+    before_cap = _sample(metrics.REQUESTS, result="byte_limit")
+    status, body = _post(
+        monkeypatch,
+        _ChunksThenIdleTransport(chunks),
+        jid="bare-cr-byte-cap",
+        stream=True,
+        PROXY_MAX_BYTES_PER_JOB=str(len(b'{"model":"x","stream":true}') + len(frame)),
+    )
+    complete = tail != b"\n"
+    assert status == 200
+    if complete:
+        assert body == frame
+    else:
+        assert b"response.completed" not in body
+    assert _sample(metrics.REQUESTS, result="ok") == before_ok + int(complete)
+    assert _sample(metrics.REQUESTS, result="byte_limit") == before_cap + int(not complete)
+
+
 def test_forward_hold_scan_stays_linear_across_chunks() -> None:
     """AR51-018: unfinished forwarding hold must not rescan prior bytes each chunk."""
     import app.model_proxy.proxy as proxy_mod
@@ -3102,24 +3136,33 @@ def test_generic_sse_error_does_not_hide_a_later_terminal(monkeypatch: pytest.Mo
     assert _sample(metrics.REQUESTS, result="response_incomplete") >= 1
 
 
-def test_generic_sse_error_at_eof_is_client_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """AR51-062: a finished generic SSE error is client_error, not a provider outage."""
+@pytest.mark.parametrize(
+    ("tail", "client_error"),
+    [
+        (b"", True),
+        (b': keepalive\n\nevent:ping\ndata:{}\n\ndata:{"type":"keepalive"}\n\n', True),
+        (b'data:{"type":"response.output_text.delta","delta":"partial"}\n\n', False),
+    ],
+)
+def test_generic_sse_error_at_eof_is_client_error_only_without_later_data(
+    monkeypatch: pytest.MonkeyPatch, tail: bytes, client_error: bool
+) -> None:
     metrics.reset_model_health_for_tests()
+    metrics.note_model_attempt("upstream_read_timeout", 0.01)
     before_disconnect = _sample(metrics.REQUESTS, result="stream_disconnect")
     before_client = _sample(metrics.MODEL_ATTEMPTS, outcome="client_error")
     generic = b'event: error\ndata: {"type":"error","error":{"code":"invalid_request_error","message":"bad field"}}\n\n'
     status, body = _post(
         monkeypatch,
-        _Status(200, generic, content_type="text/event-stream"),
+        _Status(200, generic + tail, content_type="text/event-stream"),
         jid="g" * 32,
         stream=True,
     )
     assert status == 200
     assert b"invalid_request_error" in body
-    assert _sample(metrics.REQUESTS, result="upstream_status") >= 1
-    assert _sample(metrics.REQUESTS, result="stream_disconnect") == before_disconnect
-    assert _sample(metrics.MODEL_ATTEMPTS, outcome="client_error") == before_client + 1
-    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+    assert _sample(metrics.REQUESTS, result="stream_disconnect") == before_disconnect + int(not client_error)
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome="client_error") == before_client + int(client_error)
+    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == (0 if client_error else 2)
 
 
 def test_job_outcome_is_job_bearer_only(monkeypatch: pytest.MonkeyPatch) -> None:
