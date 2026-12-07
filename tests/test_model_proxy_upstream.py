@@ -1895,13 +1895,13 @@ async def test_sse_read_failure_counts_before_upstream_close(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("upstream_status", "cancel"), [(200, False), (200, True), (401, False)])
+@pytest.mark.parametrize(("upstream_status", "cancel"), [(200, False), (200, True), (401, False), (429, False)])
 async def test_buffered_read_failure_counts_before_refund(
     monkeypatch: pytest.MonkeyPatch, upstream_status: int, cancel: bool
 ) -> None:
     from app.model_proxy import proxy
 
-    outcome = "timeout" if upstream_status == 200 else "upstream_auth"
+    outcome = {200: "timeout", 401: "upstream_auth", 429: "rate_limit"}[upstream_status]
     metrics.reset_model_health_for_tests()
     metrics.note_model_attempt("upstream_connect_timeout", 0.01)
     metrics.note_model_attempt("upstream_read_timeout", 0.01)
@@ -1923,7 +1923,10 @@ async def test_buffered_read_failure_counts_before_refund(
     def upstream(request: httpx.Request) -> httpx.Response:
         if request.content == b'{"recover":true}':
             return httpx.Response(200, json={"id": "resp_ok", "status": "completed", "output": []})
-        return httpx.Response(upstream_status, headers={"content-type": "application/json"}, stream=_Body())
+        headers = {"content-type": "application/json"}
+        if upstream_status == 429:
+            headers.update({"retry-after": "17", "content-encoding": "identity", "content-length": "1234"})
+        return httpx.Response(upstream_status, headers=headers, stream=_Body())
 
     monkeypatch.setattr(proxy, "_durable_refund", blocked_refund)
     with _open_proxy(monkeypatch) as client:
@@ -1955,7 +1958,12 @@ async def test_buffered_read_failure_counts_before_refund(
                             assert recovered.status_code == 200
                             release_refund.set()
                             expected = 504 if upstream_status == 200 else upstream_status
-                            assert (await asyncio.wait_for(failed, timeout=3)).status_code == expected
+                            response = await asyncio.wait_for(failed, timeout=3)
+                            assert response.status_code == expected
+                            if upstream_status == 429:
+                                assert response.headers["retry-after"] == "17"
+                                assert "content-encoding" not in response.headers
+                                assert int(response.headers["content-length"]) == len(response.content)
                             assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
                         assert _sample(metrics.MODEL_ATTEMPTS, outcome=outcome) == before + 1
                     finally:
@@ -1964,6 +1972,60 @@ async def test_buffered_read_failure_counts_before_refund(
                             failed.cancel()
                             with contextlib.suppress(asyncio.CancelledError):
                                 await failed
+            finally:
+                client.app.state.http = old
+
+
+@pytest.mark.asyncio
+async def test_oversized_buffered_auth_counts_before_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    metrics.reset_model_health_for_tests()
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    metrics.note_model_attempt("upstream_read_timeout", 0.01)
+    before = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth")
+    close_started = asyncio.Event()
+    release_close = asyncio.Event()
+
+    class _Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"x" * 200
+
+        async def aclose(self) -> None:
+            close_started.set()
+            await release_close.wait()
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.content == b'{"timeout":true}':
+            raise httpx.ConnectTimeout("provider unavailable")
+        return httpx.Response(401, headers={"content-type": "application/json"}, stream=_Body())
+
+    with _open_proxy(monkeypatch, PROXY_MAX_BYTES_PER_JOB="100") as client:
+        token = _issue(client, "oversized-auth")
+        timeout_token = _issue(client, "overlapping-timeout")
+        old = client.app.state.http
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as outgoing:
+            client.app.state.http = outgoing
+            try:
+                transport = httpx.ASGITransport(app=client.app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                    auth = asyncio.create_task(
+                        ac.post("/v1/responses", headers={"Authorization": f"Bearer {token}"}, content=b"{}")
+                    )
+                    try:
+                        await asyncio.wait_for(close_started.wait(), timeout=3)
+                        assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth") == before + 1
+                        timeout = await ac.post(
+                            "/v1/responses",
+                            headers={"Authorization": f"Bearer {timeout_token}"},
+                            content=b'{"timeout":true}',
+                        )
+                        assert timeout.status_code == 504
+                        assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 1
+                    finally:
+                        release_close.set()
+                        auth_response = await asyncio.wait_for(auth, timeout=3)
+                    assert auth_response.status_code == 429
+                    assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth") == before + 1
+                    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 1
             finally:
                 client.app.state.http = old
 

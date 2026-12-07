@@ -159,6 +159,8 @@ Proxy-only secrets file: copy [`model-proxy.env.example`](../model-proxy.env.exa
 
 Public allowlist on the proxy: **`POST /v1/responses`** only (SSE supported). No WebSocket / CONNECT. Logs never include tokens, keys, or bodies. Host operators should still firewall `proxy_egress` to the upstream model host; Compose network isolation alone is not a substitute for host/cloud egress controls.
 
+Keep the job-state directory together when moving or restoring persistent proxy state. The snapshot, its `.rollback` and `.commit.sqlite3` companions, and the byte journal jointly determine the last committed state.
+
 <!-- section: passed-through-to-subprocesses -->
 ## Passed through to subprocesses
 

@@ -253,6 +253,35 @@ tests:
         alertname: OpenPrReviewModelProxyFailureRatio
         exp_alerts: []
 
+  # Three failures before a restart and one after it, among six total attempts.
+  - interval: 2m
+    input_series:
+      - series: 'model_proxy_model_attempts_total{job="open-pr-review-model-proxy",outcome="timeout"}'
+        values: '10 13 0 1 1'
+      - series: 'model_proxy_model_attempts_total{job="open-pr-review-model-proxy",outcome="ok"}'
+        values: '0 1 0 1 1'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: OpenPrReviewModelProxyFailureRatio
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: More than half of recent model attempts failed
+              description: Over the last 10 minutes, more than half of at least 5 real provider model attempts failed on timeout, transport, upstream 5xx, or a broken stream. Local pool_timeout waits are excluded from the ratio and the minimum-traffic gate. Idle (no provider attempts) does not fire. increase() survives a counter reset. See docs/TROUBLESHOOTING.md#model-proxy-connectivity.
+
+  # Separate extrapolation exaggerated the failures because only they had a positive baseline.
+  - interval: 2m
+    input_series:
+      - series: 'model_proxy_model_attempts_total{job="open-pr-review-model-proxy",outcome="timeout"}'
+        values: '10 10 13 13 13'
+      - series: 'model_proxy_model_attempts_total{job="open-pr-review-model-proxy",outcome="ok"}'
+        values: '0 0 3 3 3'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: OpenPrReviewModelProxyFailureRatio
+        exp_alerts: []
+
   # Fresh process: zero baseline then a first-scrape burst (AR51-021).
   - interval: 1m
     input_series:

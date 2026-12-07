@@ -8,10 +8,11 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -164,11 +165,24 @@ def _rollback_path(snapshot: Path) -> Path:
     return snapshot.with_name(snapshot.name + ".rollback")
 
 
-_SNAPSHOT_ROLLBACK_VERSION = "job-snapshot-v1\n"
-_SNAPSHOT_COMMITTED = "committed\n"
+_LEGACY_SNAPSHOT_ROLLBACK = "job-snapshot-v1\n"
+_SNAPSHOT_ROLLBACK_VERSION = "job-snapshot-v2\n"
 
 
-def read_job_snapshot(snapshot: Path) -> str:
+def _snapshot_commit_path(snapshot: Path) -> Path:
+    return snapshot.with_name(snapshot.name + ".commit.sqlite3")
+
+
+def _snapshot_committed(snapshot: Path, digest: str, *, recover: bool) -> bool:
+    uri = _snapshot_commit_path(snapshot).resolve().as_uri()
+    # Only the proxy can recover SQLite's rollback journal after a crash.
+    mode = "rw" if recover else "ro"
+    with closing(sqlite3.connect(f"{uri}?mode={mode}", uri=True)) as conn:
+        row = conn.execute("SELECT digest FROM snapshot_commit WHERE id = 1").fetchone()
+    return row == (digest,)
+
+
+def read_job_snapshot(snapshot: Path, *, recover: bool = False) -> str:
     """Read the last committed snapshot, including an interrupted replacement."""
     rollback_path = _rollback_path(snapshot)
     # Read rollback first so a change to it can distinguish a concurrent
@@ -181,15 +195,27 @@ def read_job_snapshot(snapshot: Path) -> str:
             if not rollback_path.exists():
                 return candidate
             continue
-        if not rollback.startswith(_SNAPSHOT_ROLLBACK_VERSION):
+        version, _, contents = rollback.partition("\n")
+        version += "\n"
+        if version not in (_SNAPSHOT_ROLLBACK_VERSION, _LEGACY_SNAPSHOT_ROLLBACK):
             return rollback  # Legacy rollback files contain only the previous snapshot.
-        prepared, _, marker = rollback.removeprefix(_SNAPSHOT_ROLLBACK_VERSION).partition("\n")
+        prepared, _, marker = contents.partition("\n")
         record = json.loads(prepared)
         if not isinstance(record, list) or len(record) != 2 or not all(isinstance(value, str) for value in record):
             raise ValueError("invalid job snapshot rollback record")
         digest, previous = record
-        if marker != _SNAPSHOT_COMMITTED:
-            return previous
+        try:
+            committed = (
+                _snapshot_committed(snapshot, digest, recover=recover)
+                if version == _SNAPSHOT_ROLLBACK_VERSION
+                else marker == "committed\n"
+            )
+        except sqlite3.Error as exc:
+            raise OSError("cannot read job snapshot commit") from exc
+        if not committed:
+            if rollback_path.read_text(encoding="utf-8") == rollback:
+                return previous
+            continue
         try:
             candidate = snapshot.read_text(encoding="utf-8")
         except FileNotFoundError:
@@ -201,19 +227,11 @@ def read_job_snapshot(snapshot: Path) -> str:
     raise ValueError("job snapshot changed during read")
 
 
-def _commit_snapshot(rollback: Path) -> None:
-    # The previous image remains durable in this file throughout the commit.
-    marker = ("\n" + _SNAPSHOT_COMMITTED).encode("ascii")
-    with rollback.open("ab", buffering=0) as handle:
-        offset = handle.seek(0, os.SEEK_END)
-        try:
-            if handle.write(marker) != len(marker):
-                raise OSError("short snapshot commit write")
-            os.fsync(handle.fileno())
-        except OSError:
-            handle.truncate(offset)
-            os.fsync(handle.fileno())
-            raise
+def _commit_snapshot(conn: sqlite3.Connection, digest: str) -> None:
+    # SQLite rolls back a failed commit using its own journal. The prepared
+    # snapshot and its previous image remain untouched during this transaction.
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO snapshot_commit(id, digest) VALUES (1, ?)", (digest,))
 
 
 def _sync_parent(path: Path) -> None:
@@ -318,7 +336,7 @@ class TokenStore:
         if not path:
             return
         try:
-            raw = read_job_snapshot(Path(path))
+            raw = read_job_snapshot(Path(path), recover=True)
             data = json.loads(raw)
         except FileNotFoundError:
             return
@@ -529,32 +547,35 @@ class TokenStore:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 previous = self._committed_snapshot if self._committed_snapshot is not None else "{}"
                 digest = hashlib.sha256(serialized.encode()).hexdigest()
-                _replace_synced(rollback, _SNAPSHOT_ROLLBACK_VERSION + json.dumps([digest, previous]))
-                _sync_parent(rollback)
-                _replace_synced(dest, serialized)
-                self._snapshot_seq = seq
-                # The rename is visible before the directory commits. Fence
-                # authorization if the durability of the new snapshot is unknown.
-                try:
-                    _sync_parent(dest)
-                    _commit_snapshot(rollback)
-                except OSError:
-                    self._uncertain_snapshot.set()
-                    # Keep a recoverable image even if restoring jobs.json
-                    # also fails. No journal entries have been compacted.
-                    if self._committed_snapshot is None:
-                        dest.unlink()
-                    else:
-                        _replace_synced(dest, self._committed_snapshot)
-                    _sync_parent(dest)
-                    raise
+                with closing(sqlite3.connect(_snapshot_commit_path(dest))) as conn:
+                    conn.execute("PRAGMA synchronous = FULL")
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS snapshot_commit(id INTEGER PRIMARY KEY, digest TEXT NOT NULL)"
+                    )
+                    _replace_synced(rollback, _SNAPSHOT_ROLLBACK_VERSION + json.dumps([digest, previous]))
+                    _sync_parent(rollback)
+                    _replace_synced(dest, serialized)
+                    self._snapshot_seq = seq
+                    try:
+                        _sync_parent(dest)
+                        _commit_snapshot(conn, digest)
+                    except (OSError, sqlite3.Error):
+                        self._uncertain_snapshot.set()
+                        # The previous image stays recoverable if restoration
+                        # fails, and journal entries have not been compacted.
+                        if self._committed_snapshot is None:
+                            dest.unlink()
+                        else:
+                            _replace_synced(dest, self._committed_snapshot)
+                        _sync_parent(dest)
+                        raise
                 self._committed_snapshot = serialized
                 self._durable_snapshot_seq = seq
                 committed = True
                 _replace_synced(seq_file, str(seq))
                 self._filter_journal(journal, seq)
             return True
-        except (OSError, ValueError):
+        except (OSError, ValueError, sqlite3.Error):
             metrics.JOB_STATE_WRITE_FAILURES.inc()
             logger.error("model_proxy job state write failed path=%s", path)
             return committed

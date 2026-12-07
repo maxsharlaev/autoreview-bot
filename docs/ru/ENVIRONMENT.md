@@ -159,6 +159,8 @@ Proxy отправляет upstream `Accept-Encoding: identity` и снимае�
 
 Публичный allowlist proxy: только **`POST /v1/responses`** (SSE поддерживается). Без WebSocket / CONNECT. Логи не содержат токены, ключи и тела запросов. Операторам хоста всё равно стоит ограничить firewall `proxy_egress` upstream-хостом модели; изоляция сети Compose не заменяет host/cloud egress-контроль.
 
+При переносе или восстановлении состояния proxy сохраняйте каталог целиком. Последнее подтверждённое состояние определяется по снимку, его файлам `.rollback` и `.commit.sqlite3` и журналу учёта байтов.
+
 <!-- section: passed-through-to-subprocesses -->
 ## Передаётся подпроцессам
 

@@ -87,7 +87,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Keep in sync with docker-compose.observability.yml.
-      PROMETHEUS_IMAGE: prom/prometheus:v3.7.2
+      PROMETHEUS_IMAGE: prom/prometheus:v3.16.0
     steps:
       - uses: actions/checkout@v4
       - name: Check in-process Prometheus config

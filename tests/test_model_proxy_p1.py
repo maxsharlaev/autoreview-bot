@@ -3263,6 +3263,9 @@ def test_job_state_acknowledgment_requires_durable_directory_entry(
 def test_rejected_upload_recovers_when_snapshot_commit_and_restore_fail(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    import sqlite3
+    from contextlib import closing
+
     from app.model_proxy import tokens
 
     path = tmp_path / "jobs.json"
@@ -3274,22 +3277,19 @@ def test_rejected_upload_recovers_when_snapshot_commit_and_restore_fail(
     assert store.begin_request(rec) is None
     previous = tokens.read_job_snapshot(path)
     replace = tokens._replace_synced
-    fsync = os.fsync
     commit_snapshot = tokens._commit_snapshot
+    failed_commit = False
 
-    def fail_commit(path: Path) -> None:
-        failed = False
-
-        def reject_first_sync(fd: int) -> None:
-            nonlocal failed
-            if not failed:
-                failed = True
-                raise OSError("snapshot commit sync failed")
-            fsync(fd)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(os, "fsync", reject_first_sync)
-            commit_snapshot(path)
+    def fail_commit(conn: sqlite3.Connection, digest: str) -> None:
+        nonlocal failed_commit
+        conn.execute("PRAGMA busy_timeout = 0")
+        try:
+            commit_snapshot(conn, digest)
+        except sqlite3.OperationalError as exc:
+            assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            assert not conn.in_transaction
+            failed_commit = True
+            raise
 
     def replace_without_restore(target: Path, contents: str) -> None:
         if target == path and contents == previous:
@@ -3298,7 +3298,13 @@ def test_rejected_upload_recovers_when_snapshot_commit_and_restore_fail(
 
     monkeypatch.setattr(tokens, "_commit_snapshot", fail_commit)
     monkeypatch.setattr(tokens, "_replace_synced", replace_without_restore)
-    assert store.record_bytes_in(rec, 99) == "persist_failed"
+    with closing(sqlite3.connect(tokens._snapshot_commit_path(path))) as reader:
+        # A concurrent reader lets the writer stage a complete transaction but
+        # prevents COMMIT from obtaining the exclusive lock to publish it.
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT digest FROM snapshot_commit WHERE id = 1").fetchone() is not None
+        assert store.record_bytes_in(rec, 99) == "persist_failed"
+    assert failed_commit
     assert path.read_text(encoding="utf-8") != previous
     assert tokens.read_job_snapshot(path) == previous
     restored = tokens.TokenStore(settings).resolve(issued.token)
