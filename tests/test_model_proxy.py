@@ -60,6 +60,7 @@ async def test_next_request_uses_a_fresh_socket_when_keepalive_would_stall(
     from app.model_proxy.main import app
 
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
     closed = asyncio.Event()
     connections = 0
     finished = 0
