@@ -239,6 +239,7 @@ class AdminRepoFindingItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: uuid.UUID
+    owner_id: str
     stable_id: str
     severity: str
     title: str

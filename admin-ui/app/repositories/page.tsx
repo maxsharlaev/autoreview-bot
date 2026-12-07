@@ -703,6 +703,7 @@ function RepositoriesContent() {
                                     repo: selectedRepo,
                                     pr: String(finding.pull_request_number),
                                     finding: finding.id,
+                                    ...(finding.owner_id ? { owner_id: finding.owner_id } : {}),
                                   })}`}
                                 >
                                   {finding.title}

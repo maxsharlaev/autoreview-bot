@@ -54,6 +54,7 @@ export type RepoPRItem = {
 
 export type RepoFindingItem = {
   id: string;
+  owner_id?: string;
   stable_id: string;
   severity: string;
   title: string;
@@ -161,8 +162,9 @@ export function getFindings(query: string, signal?: AbortSignal): Promise<AdminF
   return apiGet<AdminFindingList>(`/findings?${query}`, signal);
 }
 
-export function getFinding(id: string, signal?: AbortSignal): Promise<AdminFindingDetail> {
-  return apiGet<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}`, signal);
+export function getFinding(id: string, ownerId: string, signal?: AbortSignal): Promise<AdminFindingDetail> {
+  const query = ownerId ? `?${new URLSearchParams({ owner_id: ownerId })}` : "";
+  return apiGet<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}${query}`, signal);
 }
 
 export function suppressFinding(

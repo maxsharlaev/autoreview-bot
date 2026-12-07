@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useEffect, useRef, useState, type FormEvent } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Shell } from "@/components/Shell";
 import {
   AdminApiError,
@@ -33,6 +33,10 @@ const STATUS_FILTERS = ["open", "all", "accepted", "false_positive", "resolved",
 const SEVERITIES = ["P0", "P1", "P2", "P3"];
 const FINDING_ID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 
+function isSessionExpired(error: unknown): boolean {
+  return error instanceof AdminApiError && error.status === 401;
+}
+
 function statusLabel(status: string): string {
   return Object.hasOwn(STATUSES, status) ? STATUSES[status as keyof typeof STATUSES] : status;
 }
@@ -62,14 +66,18 @@ function PullLink({ finding }: { finding: AdminFindingItem }) {
 
 function FindingDetails({
   id,
+  ownerId,
   canEdit,
   closeHref,
   onStatusChange,
+  onSessionExpired,
 }: {
   id: string;
+  ownerId: string;
   canEdit: boolean;
   closeHref: string;
   onStatusChange: () => void;
+  onSessionExpired: () => void;
 }) {
   const [finding, setFinding] = useState<AdminFindingDetail | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -82,15 +90,17 @@ function FindingDetails({
   useEffect(() => {
     heading.current?.focus();
     const controller = new AbortController();
-    getFinding(id, controller.signal)
+    getFinding(id, ownerId, controller.signal)
       .then((detail) => {
         if (!controller.signal.aborted) setFinding(detail);
       })
       .catch((error: Error) => {
-        if (!controller.signal.aborted) setLoadError(error.message);
+        if (controller.signal.aborted) return;
+        if (isSessionExpired(error)) onSessionExpired();
+        else setLoadError(error.message);
       });
     return () => controller.abort();
-  }, [id]);
+  }, [id, ownerId, onSessionExpired]);
 
   async function updateStatus(action: FindingSuppression | "reopen") {
     if (!finding) return;
@@ -106,13 +116,16 @@ function FindingDetails({
       setConfirmation(`Status updated to ${statusLabel(updated.current_status)}.`);
       onStatusChange();
     } catch (error) {
-      if (error instanceof AdminApiError && error.status === 409) {
+      if (isSessionExpired(error)) {
+        onSessionExpired();
+      } else if (error instanceof AdminApiError && error.status === 409) {
         try {
-          setFinding(await getFinding(id));
+          setFinding(await getFinding(id, ownerId));
           onStatusChange();
           setActionError("This finding changed. Review its current status before trying again.");
-        } catch {
-          setActionError("This finding changed. Reopen its details before trying again.");
+        } catch (refreshError) {
+          if (isSessionExpired(refreshError)) onSessionExpired();
+          else setActionError("This finding changed. Reopen its details before trying again.");
         }
       } else {
         setActionError(error instanceof Error ? error.message : "Could not update finding status.");
@@ -137,6 +150,7 @@ function FindingDetails({
           <p>
             <strong>{finding.severity}</strong> · {statusLabel(finding.current_status)} · <PullLink finding={finding} />
           </p>
+          <p className="muted">Owner: <code>{finding.owner_id}</code></p>
           <p className="mono muted">
             {finding.path}{finding.line !== null ? `:${finding.line}` : ""} · {finding.stable_id}
           </p>
@@ -187,12 +201,14 @@ function FindingsPageContent() {
   const [me, setMe] = useState<AdminMe | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [sessionError, setSessionError] = useState("");
+  const expireSession = useCallback(() => setSessionExpired(true), []);
   const [revision, setRevision] = useState(0);
   const [result, setResult] = useState<({ key: string } & (
     { page: AdminFindingList } | { error: string }
   )) | null>(null);
 
   const repo = search.get("repo") ?? "";
+  const ownerId = search.get("owner_id") ?? "";
   const pr = positiveInteger(search.get("pr"));
   const severity = SEVERITIES.find((value) => value === search.get("severity")) ?? "";
   const status = STATUS_FILTERS.find((value) => value === search.get("status")) ?? "open";
@@ -201,6 +217,7 @@ function FindingsPageContent() {
   const validFindingId = FINDING_ID.test(findingId);
   const urlFilters = new URLSearchParams();
   if (repo) urlFilters.set("repo", repo);
+  if (ownerId) urlFilters.set("owner_id", ownerId);
   if (pr) urlFilters.set("pr", pr);
   if (severity) urlFilters.set("severity", severity);
   if (status !== "open") urlFilters.set("status", status);
@@ -228,11 +245,11 @@ function FindingsPageContent() {
       })
       .catch((error: unknown) => {
         if (cancelled) return;
-        if (error instanceof AdminApiError && error.status === 401) setSessionExpired(true);
+        if (isSessionExpired(error)) expireSession();
         else setSessionError(error instanceof Error ? error.message : "Could not check the session.");
       });
     return () => { cancelled = true; };
-  }, []);
+  }, [expireSession]);
 
   useEffect(() => {
     if (sessionExpired) {
@@ -250,17 +267,17 @@ function FindingsPageContent() {
       })
       .catch((error: Error) => {
         if (controller.signal.aborted) return;
-        if (error instanceof AdminApiError && error.status === 401) setSessionExpired(true);
+        if (isSessionExpired(error)) expireSession();
         else setResult({ key: loadKey, error: error.message || "Request failed." });
       });
     return () => controller.abort();
-  }, [me, loadKey, queryString, sessionExpired]);
+  }, [me, loadKey, queryString, sessionExpired, expireSession]);
 
   function applyFilters(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     const params = new URLSearchParams();
-    for (const field of ["repo", "pr", "severity", "status"]) {
+    for (const field of ["repo", "owner_id", "pr", "severity", "status"]) {
       const value = String(form.get(field) ?? "").trim();
       if (field === "pr" && value && !positiveInteger(value)) continue;
       if (value && !(field === "status" && value === "open")) params.set(field, value);
@@ -292,6 +309,10 @@ function FindingsPageContent() {
           <input type="text" name="repo" defaultValue={repo} placeholder="owner/repo" />
         </label>
         <label className="field-label">
+          Owner
+          <input type="text" name="owner_id" defaultValue={ownerId} />
+        </label>
+        <label className="field-label">
           PR number
           <input type="number" name="pr" min={1} step={1} defaultValue={pr} />
         </label>
@@ -316,11 +337,13 @@ function FindingsPageContent() {
       {findingId && !validFindingId && <p className="error" role="alert">Invalid finding link.</p>}
       {validFindingId && (
         <FindingDetails
-          key={findingId}
+          key={`${ownerId}:${findingId}`}
           id={findingId}
+          ownerId={ownerId}
           canEdit={me.role === "admin"}
           closeHref={findingsHref(pageParams)}
           onStatusChange={() => setRevision((previous) => previous + 1)}
+          onSessionExpired={expireSession}
         />
       )}
       {error && (
@@ -337,7 +360,7 @@ function FindingsPageContent() {
           {page.items.length ? (
             <div className="table-container findings-table">
               <table className="table">
-                <thead><tr><th>Severity</th><th>Finding</th><th>PR</th><th>Status</th></tr></thead>
+                <thead><tr><th>Severity</th><th>Finding</th><th>PR</th><th>Owner</th><th>Status</th></tr></thead>
                 <tbody>
                   {page.items.map((item) => {
                     const selection = new URLSearchParams(pageParams);
@@ -352,6 +375,7 @@ function FindingsPageContent() {
                           </div>
                         </td>
                         <td><PullLink finding={item} /></td>
+                        <td className="mono">{item.owner_id}</td>
                         <td>{statusLabel(item.current_status)}</td>
                       </tr>
                     );

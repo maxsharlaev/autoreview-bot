@@ -161,6 +161,49 @@ describe("Findings", () => {
     expect(nav.router.push).toHaveBeenCalledWith("/findings/?repo=acme%2Frepo&severity=P2&status=all&offset=50");
   });
 
+  it("distinguishes findings with the same title and PR by owner", async () => {
+    const otherId = "6c0551b2-4ff5-4a17-bb4a-83f3f40494c8";
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (path, init) => {
+      if (path.startsWith("/api/v1/admin/findings?")) {
+        return Response.json({
+          items: [finding, { ...finding, id: otherId, owner_id: "another-owner" }],
+          limit: 50, offset: 0, count: 2,
+        });
+      }
+      return request(path, init);
+    });
+    render(<FindingsPage />);
+
+    const row = (await screen.findByText("another-owner")).closest("tr")!;
+    expect(within(row).getByRole("link", { name: "Hidden finding" }).getAttribute("href")).toContain(otherId);
+    expect(within(screen.getByRole("region", { name: "Finding details" })).getByText("acme")).toBeTruthy();
+  });
+
+  it.each(["detail", "mutation", "conflict refresh"])("returns to sign-in if the %s request gets a 401", async (phase) => {
+    const originalQuery = nav.params.toString();
+    const fetcher = mockApi("admin", 1, phase === "conflict refresh");
+    const request = fetcher.getMockImplementation()!;
+    let detailReads = 0;
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === endpoint) detailReads += 1;
+      if ((phase === "detail" && path === endpoint)
+        || (phase === "mutation" && path === `${endpoint}/suppress`)
+        || (phase === "conflict refresh" && path === endpoint && detailReads > 1)) {
+        return Response.json({ detail: "Session required" }, { status: 401 });
+      }
+      return request(path, init);
+    });
+    render(<FindingsPage />);
+    if (phase !== "detail") fireEvent.click(await screen.findByRole("button", { name: "Accept risk" }));
+
+    const loginQuery = new URLSearchParams({ findingsQuery: originalQuery });
+    await waitFor(() => expect(nav.router.replace).toHaveBeenCalledWith(`/login/?${loginQuery}`));
+    expect(screen.queryByRole("button", { name: "Accept risk" })).toBeNull();
+    expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(phase === "detail" ? 0 : 1);
+  });
+
   it("reloads the current decision after a stale mutation without retrying it", async () => {
     const fetcher = mockApi("admin", 1, true);
     render(<FindingsPage />);

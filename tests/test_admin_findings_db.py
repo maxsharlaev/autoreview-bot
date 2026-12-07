@@ -6,7 +6,7 @@ import uuid
 from collections.abc import AsyncIterator
 
 import pytest
-from sqlalchemy import delete, inspect, select
+from sqlalchemy import delete, inspect, select, update
 from tests.test_admin_api import FakeRedis
 from tests.test_admin_guards_db import _asyncpg_url, _skip_reason, _upgrade_head
 from tests.test_finding_suppression import _view
@@ -133,9 +133,24 @@ async def test_suppress_reappear_unsuppress_flow(factory) -> None:  # noqa: ANN0
         await s.commit()
 
     app = _app(None, FakeRedis())  # type: ignore[arg-type]
+    write_after_commit = False
 
     async def real_session() -> AsyncIterator:
         async with factory() as s:
+            if write_after_commit:
+                commit = s.commit
+
+                async def commit_then_write_again():
+                    await commit()
+                    async with factory() as writer:
+                        await writer.execute(
+                            update(Finding)
+                            .where(Finding.id == fid)
+                            .values(current_status="false_positive", status_reason="later decision")
+                        )
+                        await writer.commit()
+
+                s.commit = commit_then_write_again
             yield s
 
     app.dependency_overrides[get_session] = real_session
@@ -222,6 +237,21 @@ async def test_suppress_reappear_unsuppress_flow(factory) -> None:  # noqa: ANN0
                     row = (await s.execute(select(Finding).where(Finding.id == fid))).scalar_one()
                     assert row.current_status == "open"
                     assert row.last_seen_run_id == run_ids[2]
+
+                # A separate writer can commit before the HTTP response is built only
+                # after the original row lock is released. The response stays tied to our write.
+                write_after_commit = True
+                response = await root.post(
+                    f"/api/v1/admin/findings/{fid}/suppress",
+                    json={"status": "accepted", "reason": "original decision"},
+                )
+                write_after_commit = False
+                assert response.status_code == 200
+                assert response.json()["current_status"] == "accepted"
+                assert response.json()["status_reason"] == "original decision"
+                latest = (await root.get(f"/api/v1/admin/findings/{fid}")).json()
+                assert latest["current_status"] == "false_positive"
+                assert latest["status_reason"] == "later decision"
     finally:
         clear_root_credentials()
 

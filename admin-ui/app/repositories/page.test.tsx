@@ -139,10 +139,10 @@ describe("finding deep link", () => {
     await waitFor(() => expect(calls).toHaveLength(1));
 
     await act(async () => {
-      calls[0]?.resolve(detail({ open_findings: [finding(id, "Finding to triage")] }));
+      calls[0]?.resolve(detail({ open_findings: [{ ...finding(id, "Finding to triage"), owner_id: "acme-config" }] }));
     });
     const link = await screen.findByRole("link", { name: "Finding to triage" });
-    expect(link.getAttribute("href")).toBe(`/findings/?repo=acme%2Frepo&pr=4&finding=${id}`);
+    expect(link.getAttribute("href")).toBe(`/findings/?repo=acme%2Frepo&pr=4&finding=${id}&owner_id=acme-config`);
   });
 
   it("requests repo detail once after the searching re-render", async () => {

@@ -601,6 +601,17 @@ async def get_finding(
     return _finding_detail(finding)
 
 
+async def _finish_finding_update(session: Any, finding_id: uuid.UUID) -> AdminFindingDetail:
+    # Read the response while the update still holds the row lock.
+    finding = await _load_finding(session, finding_id)
+    if finding is None:
+        await session.rollback()
+        raise HTTPException(status_code=404, detail=_FINDING_NOT_FOUND)
+    detail = _finding_detail(finding)
+    await session.commit()
+    return detail
+
+
 @router.post("/findings/{finding_id}/suppress", response_model=AdminFindingDetail)
 async def suppress_finding(
     finding_id: uuid.UUID,
@@ -629,11 +640,7 @@ async def suppress_finding(
         if await _load_finding(session, finding_id) is None:
             raise HTTPException(status_code=404, detail=_FINDING_NOT_FOUND)
         raise HTTPException(status_code=409, detail="finding changed")
-    await session.commit()
-    finding = await _load_finding(session, finding_id)
-    if finding is None:
-        raise HTTPException(status_code=404, detail=_FINDING_NOT_FOUND)
-    return _finding_detail(finding)
+    return await _finish_finding_update(session, finding_id)
 
 
 @router.post("/findings/{finding_id}/unsuppress", response_model=AdminFindingDetail)
@@ -668,11 +675,7 @@ async def unsuppress_finding(
         if body.expected_updated_at is not None and exists.updated_at != body.expected_updated_at:
             raise HTTPException(status_code=409, detail="finding changed")
         raise HTTPException(status_code=409, detail="finding is not suppressed")
-    await session.commit()
-    finding = await _load_finding(session, finding_id)
-    if finding is None:
-        raise HTTPException(status_code=404, detail=_FINDING_NOT_FOUND)
-    return _finding_detail(finding)
+    return await _finish_finding_update(session, finding_id)
 
 
 _COMMENT_PATH_RE = re.compile(r"/([^/]+)/([^/]+)/(?:pull|issues)/(\d+)")
@@ -1320,6 +1323,7 @@ async def get_repo_detail(
         open_findings.append(
             AdminRepoFindingItem(
                 id=finding.id,
+                owner_id=finding.owner_id,
                 stable_id=finding.stable_id,
                 severity=finding.severity,
                 title=finding.title,
