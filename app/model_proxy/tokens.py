@@ -139,6 +139,7 @@ class JobTokenRecord:
     request_ids: dict[str, str] = field(default_factory=dict)
     # The provider confirmed quota, but a typed SSE error exceeded the byte cap.
     quota_retry_stopped: bool = False
+    quota_stop_request_id: str = ""
     # Thread-safe signal: set on expiry so async waiters wake immediately
     # even when upstream is silent (ARB32-006).
     invalidated: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
@@ -295,6 +296,7 @@ class TokenStore:
             if req_count < 0 or bytes_in < 0 or bytes_out < 0:
                 continue
             failures = load_attempt_results(item.get("recent_failures"))
+            quota_stop_id = item.get("quota_stop_request_id")
             rec = JobTokenRecord(
                 token_hash=token_hash,
                 job_id=job_id,
@@ -311,7 +313,8 @@ class TokenStore:
                 result_attempt=_optional_int(item.get("result_attempt") or item.get("outage_attempt")),
                 recent_failures=failures,
                 request_ids=load_attempt_request_ids(item.get("request_ids"), failures),
-                quota_retry_stopped=item.get("quota_retry_stopped") is True,
+                quota_retry_stopped=valid_proxy_request_id(quota_stop_id) or item.get("quota_retry_stopped") is True,
+                quota_stop_request_id=str(quota_stop_id) if valid_proxy_request_id(quota_stop_id) else "",
             )
             self._by_hash[token_hash] = rec
             self._by_job[job_id] = token_hash
@@ -389,6 +392,7 @@ class TokenStore:
             "recent_failures": dict(rec.recent_failures),
             "request_ids": load_attempt_request_ids(rec.request_ids, rec.recent_failures),
             "quota_retry_stopped": rec.quota_retry_stopped,
+            "quota_stop_request_id": rec.quota_stop_request_id,
         }
 
     def _repair_journal(self, journal: Path) -> None:
@@ -780,28 +784,51 @@ class TokenStore:
         ``record_bytes_in`` after a successful upload. Returns an error code or
         None on success.
         """
-        inbound = max(0, int(body_len))
-        with self._checkpoint_gate, self._lock:
-            if self._uncertain_snapshot.is_set():
-                return "persist_failed"
-            live = self._by_hash.get(rec.token_hash)
-            if live is None or live.expires_at <= time.time() or live.invalidated.is_set():
-                return "expired"
-            if live.req_count >= self._settings.max_requests_per_job:
-                return "request_limit"
-            if live.active_streams >= self._settings.max_concurrent_per_job:
-                return "concurrency_limit"
-            if inbound and live.bytes_in + live.bytes_out + inbound > self._settings.max_bytes_per_job:
-                return "byte_limit"
-            live.req_count += 1
-            live.bytes_in += inbound
-            live.active_streams += 1
-            if self._commit_checkpoint_locked():
-                return None
-            live.req_count = max(0, live.req_count - 1)
-            live.bytes_in -= inbound
-            live.active_streams = max(0, live.active_streams - 1)
+        self._checkpoint_gate.acquire()
+        return self.commit_admission(rec, body_len=body_len)
+
+    def _admission_error(self, live: JobTokenRecord | None, inbound: int) -> str | None:
+        if self._uncertain_snapshot.is_set():
             return "persist_failed"
+        if live is None or live.expires_at <= time.time() or live.invalidated.is_set():
+            return "expired"
+        if live.req_count >= self._settings.max_requests_per_job:
+            return "request_limit"
+        if live.active_streams >= self._settings.max_concurrent_per_job:
+            return "concurrency_limit"
+        if inbound and live.bytes_in + live.bytes_out + inbound > self._settings.max_bytes_per_job:
+            return "byte_limit"
+        return None
+
+    def prepare_admission(self, rec: JobTokenRecord) -> tuple[bool, str | None]:
+        """Check limits in memory and claim the writer before submitting any thread work."""
+        with self._lock:
+            error = self._admission_error(self._by_hash.get(rec.token_hash), 0)
+        if error:
+            return False, error
+        return self._checkpoint_gate.acquire(blocking=False), None
+
+    def commit_admission(self, rec: JobTokenRecord, *, body_len: int = 0) -> str | None:
+        """Recheck limits and commit under the writer reservation made by the caller."""
+        inbound = max(0, int(body_len))
+        try:
+            with self._lock:
+                live = self._by_hash.get(rec.token_hash)
+                error = self._admission_error(live, inbound)
+                if error:
+                    return error
+                assert live is not None
+                live.req_count += 1
+                live.bytes_in += inbound
+                live.active_streams += 1
+                if self._commit_checkpoint_locked():
+                    return None
+                live.req_count = max(0, live.req_count - 1)
+                live.bytes_in -= inbound
+                live.active_streams = max(0, live.active_streams - 1)
+                return "persist_failed"
+        finally:
+            self._checkpoint_gate.release()
 
     def record_bytes_in(self, rec: JobTokenRecord, body_len: int) -> str | None:
         """Commit an upload charge before it can appear in another snapshot."""
@@ -932,8 +959,8 @@ class TokenStore:
             live = self._by_hash.get(rec.token_hash)
             if live is None:
                 return False
-            if stop_quota_retries and label == "upstream_quota":
-                live.quota_retry_stopped = True
+            if stop_quota_retries and label == "upstream_quota" and not live.quota_stop_request_id:
+                live.quota_stop_request_id = f"opr-quota-{secrets.token_hex(12)}"
             if attempt is None:
                 live.attempt_seq += 1
                 attempt = live.attempt_seq
@@ -1003,6 +1030,24 @@ class TokenStore:
         with self._lock:
             failures = dict(rec.recent_failures)
             return rec.last_result, failures, load_attempt_request_ids(rec.request_ids, failures)
+
+    def confirm_quota_stop(self, rec: JobTokenRecord) -> None:
+        """Enable the live retry stop after its correlation ID has committed."""
+        with self._lock:
+            rec.quota_retry_stopped = bool(rec.quota_stop_request_id)
+
+    def quota_stop_id(self, rec: JobTokenRecord) -> str | None:
+        with self._lock:
+            if not rec.quota_retry_stopped:
+                return None
+            if rec.quota_stop_request_id:
+                return rec.quota_stop_request_id
+            # Older snapshots have the stop flag and only the provider's ID.
+            outcomes, ids = rec.recent_failures, load_attempt_request_ids(rec.request_ids, rec.recent_failures)
+            for attempt, request_id in reversed(ids.items()):
+                if outcomes[attempt] == "upstream_quota" and list(ids.values()).count(request_id) == 1:
+                    return request_id
+            return ""
 
     @staticmethod
     def _remember_published(live: JobTokenRecord, attempt: int, label: str) -> None:

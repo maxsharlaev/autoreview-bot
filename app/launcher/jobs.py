@@ -30,7 +30,12 @@ from app.launcher.timeouts import (
     max_review_timeout_seconds,
     validate_checkout_orphan_ttl,
 )
-from app.model_proxy.tokens import LOCAL_FAILURE_RESULTS, load_attempt_request_ids, load_attempt_results
+from app.model_proxy.tokens import (
+    LOCAL_FAILURE_RESULTS,
+    load_attempt_request_ids,
+    load_attempt_results,
+    valid_proxy_request_id,
+)
 from app.services.codex_runner import codex_provider_diagnostic, codex_terminal_message, codex_terminal_request_id
 from app.services.constants import CODEX_AUTH, CODEX_QUOTA, CODEX_UNAVAILABLE, CODEX_UPSTREAM_UNAVAILABLE
 
@@ -97,15 +102,30 @@ def read_proxy_job_result(
     if not isinstance(payload, dict):
         return ""
     return _select_proxy_result(
-        payload.get("result"), payload.get("attempts"), payload.get("request_ids"), diagnostic, request_id
+        payload.get("result"),
+        payload.get("attempts"),
+        payload.get("request_ids"),
+        diagnostic,
+        request_id,
+        quota_stop_request_id=payload.get("quota_stop_request_id"),
     )
 
 
-def _select_proxy_result(result: object, history: object, request_ids: object, diagnostic: str, request_id: str) -> str:
+def _select_proxy_result(
+    result: object,
+    history: object,
+    request_ids: object,
+    diagnostic: str,
+    request_id: str,
+    *,
+    quota_stop_request_id: object = None,
+) -> str:
     fallback = result if isinstance(result, str) else ""
     attempts = load_attempt_results(history)
     observed_ids = load_attempt_request_ids(request_ids, attempts)
     if request_id:
+        if valid_proxy_request_id(quota_stop_request_id) and request_id == quota_stop_request_id:
+            return "upstream_quota"
         matched = [attempts[key] for key, observed_id in observed_ids.items() if request_id == observed_id]
         return matched[0] if len(matched) == 1 else ""
 
@@ -151,7 +171,12 @@ def _read_persisted_job_result(job_id: str, proxy_token: str, *, diagnostic: str
     except (TypeError, ValueError):
         return ""
     return _select_proxy_result(
-        item.get("last_result"), item.get("recent_failures"), item.get("request_ids"), diagnostic, request_id
+        item.get("last_result"),
+        item.get("recent_failures"),
+        item.get("request_ids"),
+        diagnostic,
+        request_id,
+        quota_stop_request_id=item.get("quota_stop_request_id"),
     )
 
 

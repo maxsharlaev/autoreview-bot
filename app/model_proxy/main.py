@@ -32,6 +32,7 @@ from app.model_proxy.upstream_client import close_upstream_clients, lease_app_cl
 logger = logging.getLogger(__name__)
 
 _LOCAL_CHECKPOINT_INTERVAL = 0.05
+_ADMISSION_POLL_INTERVAL = 0.01
 
 
 async def _flush_local_outcomes(store: TokenStore) -> None:
@@ -173,9 +174,12 @@ def job_outcome(
     if rec.job_id != job_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="unknown job")
     result, attempts, request_ids = _store(request).job_results(rec)
+    outcome: dict[str, str | dict[str, str]] = {"result": result}
     if include_attempts:
-        return {"result": result, "attempts": attempts, "request_ids": request_ids}
-    return {"result": result}
+        outcome.update(attempts=attempts, request_ids=request_ids)
+        if rec.quota_retry_stopped and rec.quota_stop_request_id:
+            outcome["quota_stop_request_id"] = rec.quota_stop_request_id
+    return outcome
 
 
 @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
@@ -202,6 +206,12 @@ async def catch_all(full_path: str, request: Request) -> Response:
         metrics.REQUESTS.labels(result="auth_fail").inc()
         raise
 
+    quota_stop_id = store.quota_stop_id(rec)
+    if quota_stop_id is not None:
+        # The correlation was saved with the quota decision. A retry does
+        # not spend allowance, contact the provider, or change the snapshot.
+        return Response(status_code=400, headers={"x-request-id": quota_stop_id} if quota_stop_id else None)
+
     attempt_id = store.open_attempt(rec)
     ingress_deadline = min(ingress_deadline, loop.time() + max(0.0, rec.expires_at - time.time()))
 
@@ -214,13 +224,6 @@ async def catch_all(full_path: str, request: Request) -> Response:
         metrics.REQUESTS.labels(result=result).inc()
         _local_result(result)
         return LocalProxyRejection(503 if result == "persist_failed" else 401, result)
-
-    if rec.quota_retry_stopped:
-        request_id = store.register_request_id(rec, attempt_id)
-        _local_result("upstream_quota")
-        # A non-retryable status terminates the client without spending a
-        # single byte of the exhausted allowance or calling the provider again.
-        return Response(status_code=400, headers={"x-request-id": request_id})
 
     cl_raw = request.headers.get("content-length")
     if cl_raw is not None and cl_raw.strip() != "":
@@ -236,34 +239,46 @@ async def catch_all(full_path: str, request: Request) -> Response:
         except ValueError:
             pass
 
-    # Admission may commit after the caller leaves. The independent reaper
-    # releases its slot and request charge unless the caller has claimed them.
-    keep_slot: asyncio.Future[bool] = loop.create_future()
-    admission = asyncio.create_task(asyncio.to_thread(store.begin_request, rec, body_len=0))
+    async def _admit() -> str | None:
+        while True:
+            ready, error = store.prepare_admission(rec)
+            if error:
+                return error
+            if ready:
+                break
+            await asyncio.sleep(_ADMISSION_POLL_INTERVAL)
 
-    async def _reap_unclaimed() -> None:
-        err = await admission
-        if err is None and not await keep_slot:
-            await asyncio.to_thread(store.end_request, rec, refund_request=True)
+        # Only the request that holds the writer reservation submits a worker.
+        # If its caller leaves, the reaper owns any successful late admission.
+        keep_slot: asyncio.Future[bool] = loop.create_future()
+        admission = asyncio.create_task(asyncio.to_thread(store.commit_admission, rec))
 
-    reap = asyncio.create_task(_reap_unclaimed())
-    _track_settlement(reap)
+        async def _reap_unclaimed() -> None:
+            err = await admission
+            if err is None and not await keep_slot:
+                await asyncio.to_thread(store.end_request, rec, refund_request=True)
+
+        reap = asyncio.create_task(_reap_unclaimed())
+        _track_settlement(reap)
+        try:
+            limit_err = await asyncio.shield(admission)
+        except asyncio.CancelledError:
+            keep_slot.set_result(False)
+            with suppress(asyncio.CancelledError, TimeoutError):
+                async with asyncio.timeout_at(ingress_deadline):
+                    await asyncio.shield(reap)
+            raise
+        except BaseException:
+            keep_slot.set_result(False)
+            raise
+        keep_slot.set_result(limit_err is None)
+        return limit_err
+
     try:
         async with asyncio.timeout_at(ingress_deadline):
-            limit_err = await asyncio.shield(admission)
+            limit_err = await _admit()
     except TimeoutError:
-        keep_slot.set_result(False)
         return _storage_timeout()
-    except asyncio.CancelledError:
-        keep_slot.set_result(False)
-        with suppress(asyncio.CancelledError, TimeoutError):
-            async with asyncio.timeout_at(ingress_deadline):
-                await asyncio.shield(reap)
-        raise
-    except BaseException:
-        keep_slot.set_result(False)
-        raise
-    keep_slot.set_result(limit_err is None)
     if limit_err:
         metrics.REQUESTS.labels(result=limit_err).inc()
         _local_result(limit_err)

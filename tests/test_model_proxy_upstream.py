@@ -1764,6 +1764,65 @@ async def test_preserves_confirmed_provider_outcome_on_cancel(
             client.app.state.http = old
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sse", [False, True])
+async def test_provider_401_counts_when_token_expires_during_body(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, sse: bool
+) -> None:
+    import time
+
+    metrics.reset_model_health_for_tests()
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    metrics.note_model_attempt("upstream_read_timeout", 0.01)
+    before = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth")
+    expired_before = _sample(metrics.REQUESTS, result="expired")
+    last_success = _sample(metrics.LAST_UPSTREAM_SUCCESS)
+    reading = asyncio.Event()
+
+    class _Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            reading.set()
+            await asyncio.Event().wait()
+            yield b"provider body"
+
+    with _open_proxy(monkeypatch, PROXY_JOB_STATE_PATH=str(tmp_path / "jobs.json")) as client:
+        token = _issue(client, "expires-during-401")
+        store = client.app.state.store
+        rec = store.resolve(token)
+        assert rec is not None
+
+        async def reject(_: httpx.Request) -> httpx.Response:
+            rec.expires_at = time.time() + 0.2
+            media = "text/event-stream" if sse else "application/json"
+            return httpx.Response(401, headers={"content-type": media}, stream=_Body())
+
+        outgoing = httpx.AsyncClient(transport=httpx.MockTransport(reject))
+        old = client.app.state.http
+        client.app.state.http = outgoing
+        try:
+            transport = httpx.ASGITransport(app=client.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                response = await asyncio.wait_for(
+                    ac.post("/v1/responses", headers={"Authorization": f"Bearer {token}"}, content=b"{}"), timeout=2
+                )
+            assert reading.is_set()
+            assert response.status_code == 401
+            if sse:
+                assert response.content == b""
+                assert rec.last_result == "expired"
+            else:
+                assert response.json() == {"error": "expired"}
+            assert _sample(metrics.REQUESTS, result="expired") == expired_before + 1
+            assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth") == before + 1
+            assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
+            assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+            metrics.note_model_attempt("upstream_read_timeout", 0.01)
+            assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 1
+        finally:
+            await outgoing.aclose()
+            client.app.state.http = old
+
+
 def test_cancelled_request_is_not_classified(monkeypatch: pytest.MonkeyPatch) -> None:
     with _open_proxy(monkeypatch) as client:
         old = _rebind_upstream(

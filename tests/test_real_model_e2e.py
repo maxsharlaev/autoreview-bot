@@ -840,5 +840,6 @@ def test_pinned_codex_reports_sse_errors_via_launcher(
             timeout=30,
         )
         assert outcome.status_code == 200
-        expected_attempts = 2 if quota_at_cap in {"standalone", "minimal"} else 1
-        assert list(outcome.json()["attempts"].values()) == ["upstream_quota"] * expected_attempts
+        payload = outcome.json()
+        assert list(payload["attempts"].values()) == ["upstream_quota"]
+        assert bool(payload.get("quota_stop_request_id")) == (quota_at_cap in {"standalone", "minimal"})

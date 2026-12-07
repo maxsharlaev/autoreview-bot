@@ -982,6 +982,7 @@ def test_overall_timeout_is_visible_while_outcome_checkpoint_is_blocked(
 @pytest.mark.parametrize("shape", ["typed", "standalone", "minimal"])
 def test_quota_at_byte_cap_uses_original_charge(monkeypatch: pytest.MonkeyPatch, tmp_path, shape: str) -> None:
     import anyio
+    from app.launcher.jobs import _read_persisted_job_result, _select_proxy_result
     from app.model_proxy.proxy import _COMPACT_SSE, _SHORT_QUOTA_SSE, _TRUSTED_SSE
     from app.model_proxy.tokens import TokenStore
 
@@ -1028,17 +1029,29 @@ def test_quota_at_byte_cap_uses_original_charge(monkeypatch: pytest.MonkeyPatch,
     assert restored_store.job_results(restored)[0] == "upstream_quota"
     assert restored.quota_retry_stopped is standalone
     if standalone:
+        committed = state.read_bytes()
         with _open_proxy(monkeypatch, PROXY_JOB_STATE_PATH=str(state), PROXY_MAX_BYTES_PER_JOB=str(cap)) as restarted:
             headers = {"Authorization": f"Bearer {token}"}
             stopped = restarted.post("/v1/responses", headers=headers, content=request)
             assert stopped.status_code == 400 and stopped.content == b""
+            request_id = stopped.headers["x-request-id"]
+            assert state.read_bytes() == committed
+            assert _read_persisted_job_result("compact-quota", token, request_id=request_id) == "upstream_quota"
             outcome = restarted.get(
                 "/internal/jobs/compact-quota/outcome?include_attempts=true", headers=headers
             ).json()
-            attempt = next(
-                key for key, value in outcome["request_ids"].items() if value == stopped.headers["x-request-id"]
+            assert (
+                _select_proxy_result(
+                    outcome["result"],
+                    outcome["attempts"],
+                    outcome["request_ids"],
+                    "",
+                    request_id,
+                    quota_stop_request_id=outcome["quota_stop_request_id"],
+                )
+                == "upstream_quota"
             )
-            assert outcome["attempts"][attempt] == "upstream_quota"
+            assert list(outcome["attempts"].values()) == ["upstream_quota"]
             live = restarted.app.state.store.resolve(token)
             assert live is not None and live.req_count == 1
 
@@ -2051,6 +2064,97 @@ async def test_local_rejection_flood_coalesces_checkpoints_without_waiting_on_ad
     restored = TokenStore(store._settings).resolve(rejected)
     assert restored is not None and restored.last_result == "body_too_large"
     assert restored.req_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["request_limit", "concurrency_limit"])
+async def test_exhausted_bearer_skips_admission_threads_during_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, limit: str
+) -> None:
+    from app.model_proxy.tokens import TokenStore
+
+    entered = threading.Event()
+    release = threading.Event()
+    commits = []
+    journaled = []
+    write_snapshot = TokenStore._write_snapshot
+    commit_admission = TokenStore.commit_admission
+    append = TokenStore.append_journal_line
+
+    def block_local_snapshot(self, path, payload, seq):
+        if not entered.is_set() and any(data["last_result"] == "body_too_large" for data in payload.values()):
+            assert self._checkpoint_gate.locked()
+            entered.set()
+            assert release.wait(5)
+        return write_snapshot(self, path, payload, seq)
+
+    def observe_commit(self, rec, **kwargs):
+        commits.append(rec.job_id)
+        return commit_admission(self, rec, **kwargs)
+
+    def observe_journal(self, seq, token_hash, delta):
+        journaled.append(token_hash)
+        return append(self, seq, token_hash, delta)
+
+    monkeypatch.setattr(TokenStore, "_write_snapshot", block_local_snapshot)
+    monkeypatch.setattr(TokenStore, "commit_admission", observe_commit)
+    monkeypatch.setattr(TokenStore, "append_journal_line", observe_journal)
+    outgoing = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, json={"id": "resp_good", "status": "completed", "output": []})
+        )
+    )
+    with _open_proxy(
+        monkeypatch,
+        PROXY_JOB_STATE_PATH=str(tmp_path / "jobs.json"),
+        PROXY_MAX_BODY_BYTES="64",
+        PROXY_MAX_CONCURRENT_PER_JOB="1",
+        PROXY_MAX_REQUESTS_PER_JOB="1" if limit == "request_limit" else "3",
+    ) as client:
+        old = client.app.state.http
+        client.app.state.http = outgoing
+        store = client.app.state.store
+        exhausted = _issue(client, "exhausted")
+        noisy = _issue(client, "noisy")
+        good = _issue(client, "good")
+        rec = store.resolve(exhausted)
+        good_rec = store.resolve(good)
+        assert rec is not None and good_rec is not None and store.resolve(noisy) is not None
+        assert store.begin_request(rec) is None
+        if limit == "request_limit":
+            store.end_request(rec)
+        commits.clear()
+
+        try:
+            transport = httpx.ASGITransport(app=client.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                rejected = await ac.post(
+                    "/v1/responses", headers={"Authorization": f"Bearer {noisy}"}, content=b"x" * 65
+                )
+                assert rejected.status_code == 413
+                assert await asyncio.to_thread(entered.wait, 2)
+                good_task = asyncio.create_task(
+                    ac.post("/v1/responses", headers={"Authorization": f"Bearer {good}"}, content=b"{}")
+                )
+                try:
+                    rejected_headers = {"Authorization": f"Bearer {exhausted}"}
+                    flood = [ac.post("/v1/responses", headers=rejected_headers, content=b"{}") for _ in range(64)]
+                    responses = await asyncio.wait_for(asyncio.gather(*flood), timeout=2)
+                    assert all(r.status_code == 429 and r.json()["error"] == limit for r in responses)
+                    assert not good_task.done()
+                    assert commits == [] and not release.is_set()
+                finally:
+                    release.set()
+                    good_response = await asyncio.wait_for(good_task, timeout=3)
+                assert good_response.status_code == 200
+                assert commits == ["good"]
+                assert good_rec.token_hash in journaled
+        finally:
+            release.set()
+            if limit == "concurrency_limit":
+                store.end_request(rec)
+            await outgoing.aclose()
+            client.app.state.http = old
 
 
 @pytest.mark.asyncio

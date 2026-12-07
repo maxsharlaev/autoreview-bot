@@ -965,6 +965,11 @@ async def forward_responses(
         # Make the correlated result visible before returning, even when the
         # deadline has elapsed and the snapshot must settle in the background.
         recorded = store.record_result(rec, result, attempt=attempt_id, stop_quota_retries=stop_quota_retries)
+        if stop_quota_retries:
+            if not await _checkpoint():
+                return False
+            store.confirm_quota_stop(rec)
+            return True
         return not recorded or await _checkpoint()
 
     async def _checkpoint() -> bool:
@@ -1112,11 +1117,11 @@ async def forward_responses(
     if upstream_request_id:
         request_id = store.register_request_id(rec, attempt_id, upstream_request_id)
     out_headers["x-request-id"] = request_id
+    status_rejection = classify_upstream_status(response.status_code)[0] if response.status_code >= 300 else ""
 
     def _count_known_rejection() -> bool:
-        if response.status_code >= 300:
-            provider_result, _outcome = classify_upstream_status(response.status_code)
-            metrics.note_model_attempt(provider_result, time.monotonic() - started)
+        if status_rejection:
+            metrics.note_model_attempt(status_rejection, time.monotonic() - started)
             return True
         return False
 
@@ -1138,11 +1143,10 @@ async def forward_responses(
             return
         ownership_released = True
         try:
-            if not stream_started and response.status_code >= 300:
+            if not stream_started and status_rejection:
                 # Sending downstream headers can be cancelled before the
                 # body iterator starts. The upstream status is already known.
-                result, _outcome = classify_upstream_status(response.status_code)
-                await _finish(result)
+                await _finish(status_rejection)
         finally:
             try:
                 await _close_upstream()
@@ -1200,7 +1204,7 @@ async def forward_responses(
         if 200 <= response.status_code < 300:
             result_label = "stream_disconnect"
         else:
-            result_label, _outcome = classify_upstream_status(response.status_code)
+            result_label = status_rejection
         cancelled = False
         # Inspector cap follows the job byte budget so a valid terminal inside
         # that budget is classified. Overflow only disables further inspection;
@@ -1511,8 +1515,10 @@ async def forward_responses(
                     cancelled = False
                 if cancelled and stream_open and result_label not in {"byte_limit", "persist_failed"}:
                     result_label = "cancelled"
-                if result_label == "persist_failed" or (
-                    not attempt_recorded and result_label in ("expired", "byte_limit")
+                if result_label == "expired" and not attempt_recorded:
+                    attempt_recorded = _count_known_rejection()
+                if result_label in ("expired", "persist_failed") or (
+                    not attempt_recorded and result_label == "byte_limit"
                 ):
                     metrics.REQUESTS.labels(result=result_label).inc()
                 elif not attempt_recorded:
@@ -1562,7 +1568,6 @@ async def forward_responses(
     aiter = response.aiter_bytes()
     delivered = False
     attempt_recorded = False
-    status_rejection = classify_upstream_status(response.status_code)[0] if response.status_code >= 300 else ""
 
     async def _release_buffered() -> None:
         """Return charged bytes that this response will not forward.
@@ -1581,6 +1586,12 @@ async def forward_responses(
         attempt_recorded = True
         _note_attempt(result)
 
+    def _expired_buffered_response() -> Response:
+        if status_rejection and not attempt_recorded:
+            _note_buffered_attempt(status_rejection)
+        metrics.REQUESTS.labels(result="expired").inc()
+        return Response(status_code=401, content='{"error":"expired"}', media_type="application/json")
+
     async def _keep_status_rejection(body_failure: str) -> Response | None:
         """Record a body-read failure without replacing a known HTTP rejection."""
         if not status_rejection:
@@ -1598,12 +1609,7 @@ async def forward_responses(
                 kind = str(exc) or "timeout"
                 await _release_buffered()
                 if kind == "expired":
-                    metrics.REQUESTS.labels(result="expired").inc()
-                    return Response(
-                        status_code=401,
-                        content='{"error":"expired"}',
-                        media_type="application/json",
-                    )
+                    return _expired_buffered_response()
                 kept = await _keep_status_rejection("idle_timeout" if kind == "idle" else "timeout")
                 if kept is not None:
                     return kept
@@ -1614,6 +1620,8 @@ async def forward_responses(
                 return await _generated_response(504, error_body("upstream_timeout", "overall_timeout"))
             except httpx.HTTPError as exc:
                 await _release_buffered()
+                if not store.still_valid(rec):
+                    return _expired_buffered_response()
                 error, fail_kind, status_code, metric_kind = classify_transport(exc)
                 kept = await _keep_status_rejection(metric_kind)
                 if kept is not None:
@@ -1625,8 +1633,7 @@ async def forward_responses(
                 # ARB32-007: invalidation with buffered chunks → discard, explicit 401.
                 if not store.still_valid(rec):
                     await _release_buffered()
-                    metrics.REQUESTS.labels(result="expired").inc()
-                    return await _generated_response(401, b'{"error":"expired"}')
+                    return _expired_buffered_response()
                 break
             if not chunk:
                 continue
