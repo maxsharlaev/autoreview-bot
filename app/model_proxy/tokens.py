@@ -224,6 +224,8 @@ class TokenStore:
         # Serialize snapshot capture with durable token replacement. Accounting
         # and validity checks only need _lock, even during filesystem writes.
         self._checkpoint_gate = threading.Lock()
+        self._local_checkpoint_dirty = False
+        self._local_checkpoint_running = False
         self._journal_seq = 0
         self._snapshot_seq = 0
         self._durable_snapshot_seq = 0
@@ -508,6 +510,30 @@ class TokenStore:
     def checkpoint(self) -> bool:
         with self._lock:
             return self._persist_locked()
+
+    def request_local_checkpoint(self) -> bool:
+        """Mark local outcome metadata dirty and reserve at most one background writer."""
+        if not self._state_path():
+            return False
+        with self._lock:
+            self._local_checkpoint_dirty = True
+            if self._local_checkpoint_running:
+                return False
+            self._local_checkpoint_running = True
+            return True
+
+    def try_local_checkpoint(self) -> bool:
+        """Write pending metadata if the gate is free. Return whether to try again."""
+        if not self._checkpoint_gate.acquire(blocking=False):
+            return True
+        try:
+            with self._lock:
+                self._local_checkpoint_dirty = False
+                self._commit_checkpoint_locked()
+                self._local_checkpoint_running = self._local_checkpoint_dirty
+                return self._local_checkpoint_running
+        finally:
+            self._checkpoint_gate.release()
 
     def stage_out(self, rec: JobTokenRecord, n: int, *, exact: bool = False) -> tuple[int, int]:
         """Reserve outbound bytes and return the charge with its journal sequence.

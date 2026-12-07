@@ -31,6 +31,16 @@ from app.model_proxy.upstream_client import close_upstream_clients, lease_app_cl
 
 logger = logging.getLogger(__name__)
 
+_LOCAL_CHECKPOINT_INTERVAL = 0.05
+
+
+async def _flush_local_outcomes(store: TokenStore) -> None:
+    # Batch best-effort metadata writes without queueing on the admission gate.
+    while True:
+        await asyncio.sleep(_LOCAL_CHECKPOINT_INTERVAL)
+        if not await asyncio.to_thread(store.try_local_checkpoint):
+            return
+
 
 class IssueTokenRequest(BaseModel):
     timeout_seconds: int = Field(ge=1, le=86400)
@@ -195,23 +205,19 @@ async def catch_all(full_path: str, request: Request) -> Response:
     attempt_id = store.open_attempt(rec)
     ingress_deadline = min(ingress_deadline, loop.time() + max(0.0, rec.expires_at - time.time()))
 
-    async def _local_result(result: str) -> None:
-        if store.record_result(rec, result, attempt=attempt_id) and settings.job_state_path:
-            checkpoint = asyncio.create_task(asyncio.to_thread(store.checkpoint))
-            _track_settlement(checkpoint)
-            with suppress(TimeoutError):
-                async with asyncio.timeout_at(ingress_deadline):
-                    await asyncio.shield(checkpoint)
+    def _local_result(result: str) -> None:
+        if store.record_result(rec, result, attempt=attempt_id) and store.request_local_checkpoint():
+            _track_settlement(asyncio.create_task(_flush_local_outcomes(store)))
 
-    async def _storage_timeout() -> LocalProxyRejection:
+    def _storage_timeout() -> LocalProxyRejection:
         result = "persist_failed" if store.still_valid(rec) else "expired"
         metrics.REQUESTS.labels(result=result).inc()
-        await _local_result(result)
+        _local_result(result)
         return LocalProxyRejection(503 if result == "persist_failed" else 401, result)
 
     if rec.quota_retry_stopped:
         request_id = store.register_request_id(rec, attempt_id)
-        await _local_result("upstream_quota")
+        _local_result("upstream_quota")
         # A non-retryable status terminates the client without spending a
         # single byte of the exhausted allowance or calling the provider again.
         return Response(status_code=400, headers={"x-request-id": request_id})
@@ -221,7 +227,7 @@ async def catch_all(full_path: str, request: Request) -> Response:
         try:
             if int(cl_raw) > settings.max_body_bytes:
                 metrics.REQUESTS.labels(result="body_too_large").inc()
-                await _local_result("body_too_large")
+                _local_result("body_too_large")
                 return Response(
                     status_code=413,
                     content='{"error":"body_too_large"}',
@@ -247,7 +253,7 @@ async def catch_all(full_path: str, request: Request) -> Response:
             limit_err = await asyncio.shield(admission)
     except TimeoutError:
         keep_slot.set_result(False)
-        return await _storage_timeout()
+        return _storage_timeout()
     except asyncio.CancelledError:
         keep_slot.set_result(False)
         with suppress(asyncio.CancelledError, TimeoutError):
@@ -260,7 +266,7 @@ async def catch_all(full_path: str, request: Request) -> Response:
     keep_slot.set_result(limit_err is None)
     if limit_err:
         metrics.REQUESTS.labels(result=limit_err).inc()
-        await _local_result(limit_err)
+        _local_result(limit_err)
         if limit_err == "persist_failed":
             code = 503
         elif limit_err in {"request_limit", "byte_limit", "concurrency_limit"}:
@@ -301,7 +307,7 @@ async def catch_all(full_path: str, request: Request) -> Response:
             store=store,
         )
         if err is not None:
-            await _local_result(err.result)
+            _local_result(err.result)
             return err
         assert body is not None
 
@@ -310,11 +316,11 @@ async def catch_all(full_path: str, request: Request) -> Response:
             async with asyncio.timeout_at(ingress_deadline):
                 byte_err = await asyncio.shield(upload_commit)
         except TimeoutError:
-            return await _storage_timeout()
+            return _storage_timeout()
         upload_commit = None
         if byte_err:
             metrics.REQUESTS.labels(result=byte_err).inc()
-            await _local_result(byte_err)
+            _local_result(byte_err)
             if byte_err == "persist_failed":
                 code = 503
             elif byte_err == "byte_limit":

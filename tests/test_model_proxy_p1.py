@@ -1992,6 +1992,68 @@ async def test_cancelled_json_retry_preserves_previous_outcome(monkeypatch: pyte
 
 
 @pytest.mark.asyncio
+async def test_local_rejection_flood_coalesces_checkpoints_without_waiting_on_admission(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from app.model_proxy.tokens import TokenStore
+
+    entered = threading.Event()
+    release = threading.Event()
+    original = TokenStore.try_local_checkpoint
+    flushes = []
+
+    def pause_writer(self):
+        flushes.append(self)
+        entered.set()
+        assert release.wait(5)
+        return original(self)
+
+    monkeypatch.setattr(TokenStore, "try_local_checkpoint", pause_writer)
+    state = tmp_path / "jobs.json"
+    upstream_calls = []
+
+    def reply(request):
+        upstream_calls.append(request)
+        return httpx.Response(200, json={"id": "resp_unrelated", "status": "completed", "output": []})
+
+    outgoing = httpx.AsyncClient(transport=httpx.MockTransport(reply))
+    with _open_proxy(monkeypatch, PROXY_JOB_STATE_PATH=str(state), PROXY_MAX_BODY_BYTES="64") as client:
+        old = client.app.state.http
+        client.app.state.http = outgoing
+        rejected = _issue(client, "rejection-flood")
+        unrelated = _issue(client, "unrelated-job")
+        store = client.app.state.store
+        rec = store.resolve(rejected)
+        assert rec is not None and store.resolve(unrelated) is not None
+        try:
+            transport = httpx.ASGITransport(app=client.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                rejected_headers = {"Authorization": f"Bearer {rejected}"}
+                unrelated_headers = {"Authorization": f"Bearer {unrelated}"}
+                first = await ac.post("/v1/responses", headers=rejected_headers, content=b"x" * 65)
+                assert first.status_code == 413
+                assert await asyncio.to_thread(entered.wait, 2)
+                requests = [ac.post("/v1/responses", headers=rejected_headers, content=b"x" * 65) for _ in range(96)]
+                requests.append(ac.post("/v1/responses", headers=unrelated_headers, content=b"{}"))
+                *rejections, good = await asyncio.wait_for(asyncio.gather(*requests), timeout=2)
+                assert all(response.status_code == 413 for response in rejections)
+                assert good.status_code == 200
+                assert len(upstream_calls) == 1
+                assert flushes == [store]
+                assert not release.is_set() and rec.last_result == "body_too_large"
+                release.set()
+                await _wait_settled(store, rec, 0)
+        finally:
+            release.set()
+            await outgoing.aclose()
+            client.app.state.http = old
+
+    restored = TokenStore(store._settings).resolve(rejected)
+    assert restored is not None and restored.last_result == "body_too_large"
+    assert restored.req_count == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["admission", "upload", "refund"])
 async def test_ingress_checkpoint_stall_releases_the_request_and_slot(
     monkeypatch: pytest.MonkeyPatch, tmp_path, phase: str

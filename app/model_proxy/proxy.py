@@ -1561,6 +1561,8 @@ async def forward_responses(
     chunks: list[bytes] = []
     aiter = response.aiter_bytes()
     delivered = False
+    attempt_recorded = False
+    status_rejection = classify_upstream_status(response.status_code)[0] if response.status_code >= 300 else ""
 
     async def _release_buffered() -> None:
         """Return charged bytes that this response will not forward.
@@ -1574,21 +1576,19 @@ async def forward_responses(
         if discarded:
             await _refund(discarded)
 
-    def _status_rejection() -> str:
-        """HTTP status that already classifies the attempt, before the body is read."""
-        if response.status_code < 300:
-            return ""
-        label, _outcome = classify_upstream_status(response.status_code)
-        return label
+    def _note_buffered_attempt(result: str) -> None:
+        nonlocal attempt_recorded
+        attempt_recorded = True
+        _note_attempt(result)
 
     async def _keep_status_rejection(body_failure: str) -> Response | None:
         """Record a body-read failure without replacing a known HTTP rejection."""
-        known = _status_rejection()
-        if not known:
+        if not status_rejection:
             return None
         metrics.UPSTREAM_ERRORS.labels(kind=body_failure).inc()
-        await _finish(known)
-        return await _generated_response(response.status_code, error_body(known, known))
+        _note_buffered_attempt(status_rejection)
+        await _publish(status_rejection)
+        return await _generated_response(response.status_code, error_body(status_rejection, status_rejection))
 
     try:
         while True:
@@ -1632,7 +1632,8 @@ async def forward_responses(
                 continue
             accepted, persist_failed = await _consume(len(chunk))
             if persist_failed:
-                _count_known_rejection()
+                if status_rejection:
+                    _note_buffered_attempt(status_rejection)
                 await _release_buffered()
                 metrics.REQUESTS.labels(result="persist_failed").inc()
                 await _publish("persist_failed")
@@ -1645,7 +1646,9 @@ async def forward_responses(
                 # The status is known even when the body does not fit. Account
                 # for it so a 401 between transport failures clears the streak
                 # (AR51-067). The client still receives the local cap.
-                if not _count_known_rejection():
+                if status_rejection:
+                    _note_buffered_attempt(status_rejection)
+                else:
                     metrics.REQUESTS.labels(result="byte_limit").inc()
                 await _release_buffered()
                 await _publish("byte_limit")
@@ -1655,7 +1658,7 @@ async def forward_responses(
         data = b"".join(chunks)
         result, _outcome = classify_upstream_status(response.status_code, data)
         if result != "ok":
-            _note_attempt(result)
+            _note_buffered_attempt(result)
         if not await _prepare_delivery(result):
             metrics.REQUESTS.labels(result="persist_failed").inc()
             await _publish("persist_failed")
@@ -1678,6 +1681,11 @@ async def forward_responses(
         )
         delivered = True
         return buffered
+    except asyncio.CancelledError:
+        if status_rejection and not attempt_recorded:
+            _note_buffered_attempt(status_rejection)
+            await _publish(status_rejection)
+        raise
     finally:
         if not delivered:
             await _release_buffered()

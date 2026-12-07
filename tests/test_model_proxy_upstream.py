@@ -1675,16 +1675,22 @@ async def test_stream_cancel_after_headers_is_not_success(monkeypatch: pytest.Mo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status", "cancel_at", "result"),
-    [(200, "terminal", "ok"), (401, "headers", "upstream_auth"), (401, "read", "upstream_auth")],
+    ("status", "cancel_at", "result", "sse"),
+    [
+        (200, "terminal", "ok", True),
+        (401, "headers", "upstream_auth", True),
+        (401, "read", "upstream_auth", True),
+        (401, "read", "upstream_auth", False),
+    ],
 )
-async def test_stream_preserves_confirmed_outcome_on_cancel(
-    monkeypatch: pytest.MonkeyPatch, tmp_path, status: int, cancel_at: str, result: str
+async def test_preserves_confirmed_provider_outcome_on_cancel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, status: int, cancel_at: str, result: str, sse: bool
 ) -> None:
     metrics.reset_model_health_for_tests()
     metrics.note_model_attempt("upstream_connect_timeout", 0.01)
     metrics.note_model_attempt("upstream_read_timeout", 0.01)
     before = _sample(metrics.MODEL_ATTEMPTS, outcome=result)
+    last_success = _sample(metrics.LAST_UPSTREAM_SUCCESS)
     cancelled_before = _sample(metrics.REQUESTS, result="cancelled")
     entered = asyncio.Event()
 
@@ -1701,10 +1707,11 @@ async def test_stream_preserves_confirmed_outcome_on_cancel(
             yield frame + b":unfinished keepalive"
             await asyncio.Event().wait()
 
+    content_type = "text/event-stream" if sse else "application/json"
     outgoing = httpx.AsyncClient(
         transport=httpx.MockTransport(
             lambda _: httpx.Response(
-                status, headers={"content-type": "text/event-stream", "x-request-id": "req_known"}, stream=_Body()
+                status, headers={"content-type": content_type, "x-request-id": "req_known"}, stream=_Body()
             )
         )
     )
@@ -1745,6 +1752,7 @@ async def test_stream_preserves_confirmed_outcome_on_cancel(
             assert aggregate == result
             if status == 401:
                 assert outcomes == {"1": "upstream_auth"} and ids == {"1": "req_known"}
+                assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
             assert store.active_stream_count(rec) == 0
             assert _sample(metrics.MODEL_ATTEMPTS, outcome=result) == before + 1
             assert _sample(metrics.REQUESTS, result="cancelled") == cancelled_before
