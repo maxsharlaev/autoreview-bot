@@ -20,6 +20,7 @@ vi.mock("next/navigation", () => ({
 }));
 
 import FindingsPage from "./page";
+import LoginPage from "../login/page";
 
 const id = "2c924d56-d44e-4333-9cb3-acff1f7d88f1";
 const endpoint = `/api/v1/admin/findings/${id}`;
@@ -37,12 +38,13 @@ const finding: AdminFindingDetail = {
   status_changed_by: null,
   status_changed_at: null,
   status_reason: null,
+  updated_at: "2026-01-01T00:00:00.123456Z",
   scenario: "Private scenario",
   evidence: "Private evidence",
   recommendation: "Private recommendation",
 };
 
-function mockApi(role: AdminMe["role"] = "admin", count = 1) {
+function mockApi(role: AdminMe["role"] = "admin", count = 1, stale = false) {
   let current = { ...finding };
   const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
     const url = new URL(path, "http://localhost");
@@ -59,12 +61,24 @@ function mockApi(role: AdminMe["role"] = "admin", count = 1) {
     if (url.pathname === endpoint) return Response.json(current);
     if (url.pathname === `${endpoint}/suppress`) {
       expect(init?.method).toBe("POST");
-      const { status, reason } = JSON.parse(String(init?.body));
-      current = { ...current, current_status: status, status_reason: reason, status_changed_by: "operator" };
+      const { status, reason, expected_updated_at } = JSON.parse(String(init?.body));
+      expect(expected_updated_at).toBe(current.updated_at);
+      if (stale) {
+        current = {
+          ...current, current_status: "false_positive", status_reason: "Already reviewed",
+          status_changed_by: "another-admin", updated_at: "2026-01-01T00:00:01.123456Z",
+        };
+        return Response.json({ detail: "finding changed" }, { status: 409 });
+      }
+      current = {
+        ...current, current_status: status, status_reason: reason,
+        status_changed_by: "operator", updated_at: "2026-01-01T00:00:01.123456Z",
+      };
       return Response.json(current);
     }
     if (url.pathname === `${endpoint}/unsuppress`) {
       expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body)).expected_updated_at).toBe(current.updated_at);
       current = { ...current, current_status: "open", status_reason: null, status_changed_by: "operator" };
       return Response.json(current);
     }
@@ -108,12 +122,16 @@ describe("Findings", () => {
     expect(screen.getByText("Reason: Reviewed by triage")).toBeTruthy();
     expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
     const post = fetcher.mock.calls.find(([path]) => path === `${endpoint}/suppress`);
-    expect(JSON.parse(String(post?.[1]?.body))).toEqual({ status, reason: "Reviewed by triage" });
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({
+      status, reason: "Reviewed by triage", expected_updated_at: finding.updated_at,
+    });
 
     fireEvent.click(within(details).getByRole("button", { name: "Reopen finding" }));
     expect(await screen.findByText("Status updated to Open.")).toBeTruthy();
     expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
-    expect(fetcher.mock.calls.find(([path]) => path === `${endpoint}/unsuppress`)?.[1]?.body).toBe("{}");
+    expect(JSON.parse(String(fetcher.mock.calls.find(([path]) => path === `${endpoint}/unsuppress`)?.[1]?.body))).toEqual({
+      expected_updated_at: "2026-01-01T00:00:01.123456Z",
+    });
   });
 
   it("shows details and filters findings without exposing status changes to a viewer", async () => {
@@ -141,5 +159,57 @@ describe("Findings", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Next" }));
     expect(nav.router.push).toHaveBeenCalledWith("/findings/?repo=acme%2Frepo&severity=P2&status=all&offset=50");
+  });
+
+  it("reloads the current decision after a stale mutation without retrying it", async () => {
+    const fetcher = mockApi("admin", 1, true);
+    render(<FindingsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Accept risk" }));
+
+    expect((await screen.findByRole("alert")).textContent).toContain("This finding changed.");
+    expect(screen.getByText("Reason: Already reviewed")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Accept risk" })).toBeNull();
+    expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
+  });
+
+  it("clears a previous failure when returning to the same list query succeeds", async () => {
+    nav.params = new URLSearchParams();
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    let failed = false;
+    fetcher.mockImplementation(async (path, init) => {
+      if (!failed && path.startsWith("/api/v1/admin/findings?")) {
+        failed = true;
+        return Response.json({ detail: "Temporary failure" }, { status: 500 });
+      }
+      return request(path, init);
+    });
+    const view = render(<FindingsPage />);
+    expect((await screen.findByRole("alert")).textContent).toContain("Temporary failure");
+
+    nav.params = new URLSearchParams("status=all");
+    view.rerender(<FindingsPage />);
+    await screen.findByRole("link", { name: "Hidden finding" });
+    nav.params = new URLSearchParams();
+    view.rerender(<FindingsPage />);
+    await screen.findByRole("link", { name: "Hidden finding" });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("opens the bookmarked finding after the operator signs in", async () => {
+    const originalQuery = nav.params.toString();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ detail: "Session required" }, { status: 401 })));
+    const view = render(<FindingsPage />);
+    const loginQuery = new URLSearchParams({ findingsQuery: originalQuery });
+    await waitFor(() => expect(nav.router.replace).toHaveBeenCalledWith(`/login/?${loginQuery}`));
+    view.unmount();
+
+    nav.params = loginQuery;
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ ok: true, role: "viewer", kind: "db" })));
+    render(<LoginPage />);
+    fireEvent.change(await screen.findByLabelText("Login"), { target: { value: "operator" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "test-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(nav.router.replace).toHaveBeenCalledWith(`/findings/?${originalQuery}`));
   });
 });

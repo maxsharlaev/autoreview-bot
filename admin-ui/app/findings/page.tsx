@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useRef, useState, type FormEvent } from "react";
 import { Shell } from "@/components/Shell";
 import {
+  AdminApiError,
   getFinding,
   getFindings,
   getMe,
@@ -92,19 +93,30 @@ function FindingDetails({
   }, [id]);
 
   async function updateStatus(action: FindingSuppression | "reopen") {
+    if (!finding) return;
     setBusy(true);
     setActionError("");
     setConfirmation("");
     try {
       const updated = action === "reopen"
-        ? await unsuppressFinding(id)
-        : await suppressFinding(id, action, reason.trim());
+        ? await unsuppressFinding(id, finding.updated_at)
+        : await suppressFinding(id, action, reason.trim(), finding.updated_at);
       setFinding(updated);
       setReason("");
       setConfirmation(`Status updated to ${statusLabel(updated.current_status)}.`);
       onStatusChange();
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : "Could not update finding status.");
+      if (error instanceof AdminApiError && error.status === 409) {
+        try {
+          setFinding(await getFinding(id));
+          onStatusChange();
+          setActionError("This finding changed. Review its current status before trying again.");
+        } catch {
+          setActionError("This finding changed. Reopen its details before trying again.");
+        }
+      } else {
+        setActionError(error instanceof Error ? error.message : "Could not update finding status.");
+      }
     } finally {
       setBusy(false);
     }
@@ -173,9 +185,12 @@ function FindingsPageContent() {
   const router = useRouter();
   const search = useSearchParams();
   const [me, setMe] = useState<AdminMe | null>(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
+  const [sessionError, setSessionError] = useState("");
   const [revision, setRevision] = useState(0);
-  const [result, setResult] = useState<{ key: string; page: AdminFindingList } | null>(null);
-  const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
+  const [result, setResult] = useState<({ key: string } & (
+    { page: AdminFindingList } | { error: string }
+  )) | null>(null);
 
   const repo = search.get("repo") ?? "";
   const pr = positiveInteger(search.get("pr"));
@@ -201,8 +216,9 @@ function FindingsPageContent() {
   query.set("offset", String(offset));
   const queryString = query.toString();
   const loadKey = `${revision}:${queryString}`;
-  const page = result?.key === loadKey ? result.page : null;
-  const error = failure?.key === loadKey ? failure.message : "";
+  const page = result?.key === loadKey && "page" in result ? result.page : null;
+  const error = result?.key === loadKey && "error" in result ? result.error : "";
+  const returnQuery = search.toString();
 
   useEffect(() => {
     let cancelled = false;
@@ -210,24 +226,35 @@ function FindingsPageContent() {
       .then((principal) => {
         if (!cancelled) setMe(principal);
       })
-      .catch(() => {
-        if (!cancelled) router.replace("/login/");
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        if (error instanceof AdminApiError && error.status === 401) setSessionExpired(true);
+        else setSessionError(error instanceof Error ? error.message : "Could not check the session.");
       });
     return () => { cancelled = true; };
-  }, [router]);
+  }, []);
 
   useEffect(() => {
-    if (!me) return;
+    if (sessionExpired) {
+      const target = new URLSearchParams({ findingsQuery: returnQuery });
+      router.replace(`/login/?${target}`);
+    }
+  }, [sessionExpired, returnQuery, router]);
+
+  useEffect(() => {
+    if (!me || sessionExpired) return;
     const controller = new AbortController();
     getFindings(queryString, controller.signal)
       .then((data) => {
         if (!controller.signal.aborted) setResult({ key: loadKey, page: data });
       })
       .catch((error: Error) => {
-        if (!controller.signal.aborted) setFailure({ key: loadKey, message: error.message });
+        if (controller.signal.aborted) return;
+        if (error instanceof AdminApiError && error.status === 401) setSessionExpired(true);
+        else setResult({ key: loadKey, error: error.message || "Request failed." });
       });
     return () => controller.abort();
-  }, [me, loadKey, queryString]);
+  }, [me, loadKey, queryString, sessionExpired]);
 
   function applyFilters(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -247,7 +274,15 @@ function FindingsPageContent() {
     router.push(findingsHref(params));
   }
 
-  if (!me) return <div className="login-container"><p className="muted">Checking session…</p></div>;
+  if (!me || sessionExpired) {
+    return (
+      <div className="login-container">
+        {sessionError
+          ? <p role="alert" className="error">{sessionError}</p>
+          : <p className="muted">Checking session…</p>}
+      </div>
+    );
+  }
 
   return (
     <Shell user={me} pageTitle="Findings">

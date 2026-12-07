@@ -611,22 +611,24 @@ async def suppress_finding(
 ) -> AdminFindingDetail:
     _admin_only(principal)
     # Single UPDATE; a review run already in flight may still overwrite it (documented residual risk).
+    stmt = update(Finding).where(Finding.id == finding_id)
+    if body.expected_updated_at is not None:
+        stmt = stmt.where(Finding.updated_at == body.expected_updated_at)
     changed = (
         await session.execute(
-            update(Finding)
-            .where(Finding.id == finding_id)
-            .values(
+            stmt.values(
                 current_status=body.status,
                 status_changed_by=principal.login,
                 status_changed_at=func.now(),
                 status_reason=(body.reason or "").strip() or None,
-            )
-            .returning(Finding.id)
+            ).returning(Finding.id)
         )
     ).scalar_one_or_none()
     if changed is None:
         await session.rollback()
-        raise HTTPException(status_code=404, detail=_FINDING_NOT_FOUND)
+        if await _load_finding(session, finding_id) is None:
+            raise HTTPException(status_code=404, detail=_FINDING_NOT_FOUND)
+        raise HTTPException(status_code=409, detail="finding changed")
     await session.commit()
     finding = await _load_finding(session, finding_id)
     if finding is None:
@@ -643,17 +645,19 @@ async def unsuppress_finding(
     body: AdminFindingUnsuppressRequest,
 ) -> AdminFindingDetail:
     _admin_only(principal)
+    stmt = update(Finding).where(
+        Finding.id == finding_id, Finding.current_status.in_(sorted(SUPPRESSED_FINDING_STATUSES))
+    )
+    if body.expected_updated_at is not None:
+        stmt = stmt.where(Finding.updated_at == body.expected_updated_at)
     changed = (
         await session.execute(
-            update(Finding)
-            .where(Finding.id == finding_id, Finding.current_status.in_(sorted(SUPPRESSED_FINDING_STATUSES)))
-            .values(
+            stmt.values(
                 current_status=FINDING_STATUS_OPEN,
                 status_changed_by=principal.login,
                 status_changed_at=func.now(),
                 status_reason=None,
-            )
-            .returning(Finding.id)
+            ).returning(Finding.id)
         )
     ).scalar_one_or_none()
     if changed is None:
@@ -661,6 +665,8 @@ async def unsuppress_finding(
         exists = await _load_finding(session, finding_id)
         if exists is None:
             raise HTTPException(status_code=404, detail=_FINDING_NOT_FOUND)
+        if body.expected_updated_at is not None and exists.updated_at != body.expected_updated_at:
+            raise HTTPException(status_code=409, detail="finding changed")
         raise HTTPException(status_code=409, detail="finding is not suppressed")
     await session.commit()
     finding = await _load_finding(session, finding_id)

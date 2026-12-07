@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.services.admin_passwords import MAX_ADMIN_LOGIN_LENGTH, MAX_ADMIN_PASSWORD_LENGTH
 
@@ -152,10 +152,13 @@ class AdminFindingSuppressRequest(BaseModel):
 
     status: Literal["accepted", "false_positive"]
     reason: str | None = Field(default=None, max_length=MAX_FINDING_REASON_LENGTH)
+    expected_updated_at: AwareDatetime | None = None
 
 
 class AdminFindingUnsuppressRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    expected_updated_at: AwareDatetime | None = None
 
 
 class AdminCommentCleanupRequest(BaseModel):

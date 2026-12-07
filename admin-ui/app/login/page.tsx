@@ -1,11 +1,12 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useState, type FormEvent } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { login } from "@/lib/api";
 
-export default function LoginPage() {
+function LoginForm() {
   const router = useRouter();
+  const search = useSearchParams();
   const [loginName, setLoginName] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -17,7 +18,13 @@ export default function LoginPage() {
     setError(null);
     try {
       await login(loginName.trim(), password);
-      router.replace("/");
+      const findingsQuery = search.get("findingsQuery");
+      if (findingsQuery === null) {
+        router.replace("/");
+      } else {
+        const params = new URLSearchParams(findingsQuery);
+        router.replace(params.size ? `/findings/?${params}` : "/findings/");
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "login failed");
       setBusy(false);
@@ -59,4 +66,8 @@ export default function LoginPage() {
       </div>
     </div>
   );
+}
+
+export default function LoginPage() {
+  return <Suspense fallback={<p role="status">Loading sign in…</p>}><LoginForm /></Suspense>;
 }

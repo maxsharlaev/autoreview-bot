@@ -166,19 +166,34 @@ async def test_suppress_reappear_unsuppress_flow(factory) -> None:  # noqa: ANN0
                 ).json()
                 assert listed["count"] == 1 and listed["items"][0]["id"] == str(fid)
                 assert "evidence" not in listed["items"][0]
-                assert (await viewer.get(f"/api/v1/admin/findings/{fid}")).json()["evidence"] == "evidence"
+                initial = (await viewer.get(f"/api/v1/admin/findings/{fid}")).json()
+                assert initial["evidence"] == "evidence"
                 assert (
                     await viewer.post(f"/api/v1/admin/findings/{fid}/suppress", json={"status": "accepted"})
                 ).status_code == 403
 
                 r = await root.post(
-                    f"/api/v1/admin/findings/{fid}/suppress", json={"status": "false_positive", "reason": " noise "}
+                    f"/api/v1/admin/findings/{fid}/suppress",
+                    json={
+                        "status": "false_positive",
+                        "reason": " noise ",
+                        "expected_updated_at": initial["updated_at"],
+                    },
                 )
                 assert r.status_code == 200
                 body = r.json()
                 assert body["current_status"] == "false_positive"
                 assert body["status_changed_by"] == ROOT_LOGIN and body["status_reason"] == "noise"
                 assert body["status_changed_at"]
+                stale_payload = {"expected_updated_at": initial["updated_at"]}
+                assert (
+                    await root.post(
+                        f"/api/v1/admin/findings/{fid}/suppress", json={"status": "accepted", **stale_payload}
+                    )
+                ).status_code == 409
+                assert (
+                    await root.post(f"/api/v1/admin/findings/{fid}/unsuppress", json=stale_payload)
+                ).status_code == 409
                 filtered = (
                     await viewer.get(
                         "/api/v1/admin/findings", params=[("status", "accepted"), ("status", "false_positive")]
@@ -194,7 +209,10 @@ async def test_suppress_reappear_unsuppress_flow(factory) -> None:  # noqa: ANN0
                     assert row.last_seen_run_id == run_ids[1]
                     assert row.status_reason == "noise"
 
-                r = await root.post(f"/api/v1/admin/findings/{fid}/unsuppress", json={})
+                current = (await root.get(f"/api/v1/admin/findings/{fid}")).json()
+                r = await root.post(
+                    f"/api/v1/admin/findings/{fid}/unsuppress", json={"expected_updated_at": current["updated_at"]}
+                )
                 assert r.status_code == 200
                 assert r.json()["current_status"] == "open" and r.json()["status_reason"] is None
                 assert (await root.post(f"/api/v1/admin/findings/{fid}/unsuppress", json={})).status_code == 409

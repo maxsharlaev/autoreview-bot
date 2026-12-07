@@ -69,6 +69,7 @@ export type AdminFindingItem = RepoFindingItem & {
   status_changed_by: string | null;
   status_changed_at: string | null;
   status_reason: string | null;
+  updated_at: string;
 };
 
 export type AdminFindingDetail = AdminFindingItem & {
@@ -85,6 +86,12 @@ export type AdminFindingList = {
 };
 
 export type FindingSuppression = "accepted" | "false_positive";
+
+export class AdminApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
 
 export type RepoDetailResponse = {
   full_name: string;
@@ -117,7 +124,7 @@ export async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> 
     cache: "no-store",
     signal,
   });
-  if (!res.ok) throw new Error(await parseError(res));
+  if (!res.ok) throw new AdminApiError(await parseError(res), res.status);
   return res.json() as Promise<T>;
 }
 
@@ -132,7 +139,7 @@ export async function apiPost<T>(path: string, body: unknown = {}): Promise<T> {
     body: JSON.stringify(body ?? {}),
     cache: "no-store",
   });
-  if (!res.ok) throw new Error(await parseError(res));
+  if (!res.ok) throw new AdminApiError(await parseError(res), res.status);
   if (res.status === 204) return undefined as T;
   const text = await res.text();
   return (text ? JSON.parse(text) : undefined) as T;
@@ -161,13 +168,20 @@ export function getFinding(id: string, signal?: AbortSignal): Promise<AdminFindi
 export function suppressFinding(
   id: string,
   status: FindingSuppression,
-  reason: string
+  reason: string,
+  expectedUpdatedAt: string
 ): Promise<AdminFindingDetail> {
-  return apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/suppress`, { status, reason });
+  return apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/suppress`, {
+    status,
+    reason,
+    expected_updated_at: expectedUpdatedAt,
+  });
 }
 
-export function unsuppressFinding(id: string): Promise<AdminFindingDetail> {
-  return apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/unsuppress`, {});
+export function unsuppressFinding(id: string, expectedUpdatedAt: string): Promise<AdminFindingDetail> {
+  return apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/unsuppress`, {
+    expected_updated_at: expectedUpdatedAt,
+  });
 }
 
 export function getSpaces(): Promise<SpaceListResponse> {
