@@ -54,6 +54,58 @@ def test_healthz(proxy_client: TestClient) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["before_headers", "after_headers"])
+async def test_buffered_response_is_not_sent_after_token_expiry(proxy_env: dict[str, str], phase: str) -> None:
+    from app.model_proxy.main import app
+
+    provider_body = b'{"id":"resp-test","status":"completed"}'
+    sent_bodies: list[bytes] = []
+
+    async def upstream(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=provider_body, headers={"content-type": "application/json"})
+
+    async def check_at_response_boundary(scope, receive, send):
+        async def observe(message):
+            if message["type"] == "http.response.body":
+                sent_bodies.append(message.get("body", b""))
+            await send(message)
+            if phase == "after_headers" and message["type"] == "http.response.start":
+                record.expires_at = 0
+
+        await app(scope, receive, observe)
+
+    async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as mock:
+        original_client = app.state.http
+        app.state.http = mock
+        try:
+            store = app.state.store
+            issued = store.issue(job_id="response-authorization", timeout_seconds=60)
+            record = store.resolve(issued.token)
+            assert record is not None
+            if phase == "before_headers":
+                end_request = store.end_request
+
+                def expire_after_request(*args, **kwargs):
+                    end_request(*args, **kwargs)
+                    record.expires_at = 0
+
+                store.end_request = expire_after_request
+            transport = httpx.ASGITransport(app=check_at_response_boundary)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                headers = {"Authorization": f"Bearer {issued.token}"}
+                if phase == "before_headers":
+                    response = await client.post("/v1/responses", headers=headers, json={"model": "test"})
+                    assert response.status_code == 401
+                    assert response.json() == {"error": "expired"}
+                else:
+                    with pytest.raises(ConnectionAbortedError):
+                        await client.post("/v1/responses", headers=headers, json={"model": "test"})
+            assert provider_body not in sent_bodies
+        finally:
+            app.state.http = original_client
+
+
+@pytest.mark.asyncio
 async def test_next_request_uses_a_fresh_socket_when_keepalive_would_stall(
     proxy_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

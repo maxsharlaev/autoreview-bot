@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 import httpx
 from fastapi import Request, Response
 from fastapi.responses import StreamingResponse
+from starlette.types import Message, Receive, Scope, Send
 
 from app.model_proxy import metrics
 from app.model_proxy.providers.base import Provider
@@ -37,6 +38,43 @@ _STRIP_RESPONSE_HEADERS = _HOP_BY_HOP | {
     "content-length",
     "transfer-encoding",
 }
+
+
+class _BufferedProviderResponse(Response):
+    def __init__(
+        self,
+        content: bytes,
+        status_code: int,
+        headers: dict[str, str],
+        media_type: str,
+        *,
+        store: TokenStore,
+        rec: JobTokenRecord,
+    ) -> None:
+        super().__init__(content, status_code=status_code, headers=headers, media_type=media_type)
+        self._store = store
+        self._rec = rec
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if not self._store.still_valid(self._rec):
+            metrics.REQUESTS.labels(result="expired").inc()
+            expired = Response(status_code=401, content='{"error":"expired"}', media_type="application/json")
+            await expired(scope, receive, send)
+            return
+
+        async def send_authorized(message: Message) -> None:
+            if message["type"] != "http.response.body":
+                await send(message)
+                return
+            if not self._store.still_valid(self._rec):
+                metrics.REQUESTS.labels(result="expired").inc()
+                # The headers are already sent and can advertise a nonzero body length.
+                raise ConnectionAbortedError("job authorization expired during response send")
+            await send(message)
+            metrics.REQUESTS.labels(result="ok" if self.status_code < 400 else "upstream_status").inc()
+            metrics.ACTIVE_JOBS.set(self._store.active_job_count())
+
+        await super().__call__(scope, receive, send_authorized)
 
 
 def allowlist_check(request: Request) -> str | None:
@@ -558,14 +596,13 @@ async def forward_responses(
             chunks.append(chunk)
             metrics.BYTES.labels(direction="out").inc(accepted)
 
-        data = b"".join(chunks)
-        metrics.REQUESTS.labels(result="ok" if response.status_code < 400 else "upstream_status").inc()
-        metrics.ACTIVE_JOBS.set(store.active_job_count())
-        return Response(
-            content=data,
+        return _BufferedProviderResponse(
+            content=b"".join(chunks),
             status_code=response.status_code,
             headers=out_headers,
             media_type=content_type,
+            store=store,
+            rec=rec,
         )
     finally:
         await _close_upstream()
