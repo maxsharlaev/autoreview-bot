@@ -75,7 +75,13 @@ groups:
         # pool_timeout is local saturation before a provider exchange — exclude it
         # from both the provider-failure numerator and the attempt denominator /
         # minimum-traffic gate (AR51-048).
-        expr: (sum(increase(model_proxy_model_attempts_total{outcome=~"timeout|transport|upstream_5xx|stream_failed"}[10m])) / sum(increase(model_proxy_model_attempts_total{outcome!="pool_timeout"}[10m]))) > 0.5 and sum(increase(model_proxy_model_attempts_total{outcome!="pool_timeout"}[10m])) >= 5
+        # Latest minus minimum is a lower bound on observed increments for each
+        # series, including across a reset. Extrapolation can turn four into five.
+        expr: >-
+          (sum(increase(model_proxy_model_attempts_total{outcome=~"timeout|transport|upstream_5xx|stream_failed"}[10m]))
+          / sum(increase(model_proxy_model_attempts_total{outcome!="pool_timeout"}[10m]))) > 0.5
+          and sum(last_over_time(model_proxy_model_attempts_total{outcome!="pool_timeout"}[10m])
+          - min_over_time(model_proxy_model_attempts_total{outcome!="pool_timeout"}[10m])) >= 5
         for: 2m
         labels:
           severity: page

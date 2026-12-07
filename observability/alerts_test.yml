@@ -243,6 +243,16 @@ tests:
         alertname: OpenPrReviewModelProxyFailureRatio
         exp_alerts: []
 
+  # Four observed attempts with a positive baseline must not be extrapolated to five.
+  - interval: 2m
+    input_series:
+      - series: 'model_proxy_model_attempts_total{job="open-pr-review-model-proxy",outcome="timeout"}'
+        values: '10 12 13 14 14 14'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: OpenPrReviewModelProxyFailureRatio
+        exp_alerts: []
+
   # Fresh process: zero baseline then a first-scrape burst (AR51-021).
   - interval: 1m
     input_series:

@@ -3260,6 +3260,51 @@ def test_job_state_acknowledgment_requires_durable_directory_entry(
     assert store.resolve(original.token) is rec
 
 
+def test_rejected_upload_recovers_when_snapshot_commit_and_restore_fail(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from app.model_proxy import tokens
+
+    path = tmp_path / "jobs.json"
+    settings = _budget_settings(str(path))
+    store = tokens.TokenStore(settings)
+    issued = store.issue(job_id="saved", timeout_seconds=60)
+    rec = store.resolve(issued.token)
+    assert rec is not None
+    assert store.begin_request(rec) is None
+    previous = tokens.read_job_snapshot(path)
+    replace = tokens._replace_synced
+    fsync = os.fsync
+    commit_snapshot = tokens._commit_snapshot
+
+    def fail_commit(path: Path) -> None:
+        failed = False
+
+        def reject_first_sync(fd: int) -> None:
+            nonlocal failed
+            if not failed:
+                failed = True
+                raise OSError("snapshot commit sync failed")
+            fsync(fd)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", reject_first_sync)
+            commit_snapshot(path)
+
+    def replace_without_restore(target: Path, contents: str) -> None:
+        if target == path and contents == previous:
+            raise OSError("restore write failed")
+        replace(target, contents)
+
+    monkeypatch.setattr(tokens, "_commit_snapshot", fail_commit)
+    monkeypatch.setattr(tokens, "_replace_synced", replace_without_restore)
+    assert store.record_bytes_in(rec, 99) == "persist_failed"
+    assert path.read_text(encoding="utf-8") != previous
+    assert tokens.read_job_snapshot(path) == previous
+    restored = tokens.TokenStore(settings).resolve(issued.token)
+    assert restored is not None and restored.bytes_in == 0
+
+
 def test_job_checkpoint_compacts_only_after_syncing_the_snapshot(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -3616,12 +3661,14 @@ async def test_json_body_is_not_sent_when_the_token_expires(
             assert live.bytes_in + live.bytes_out == len(request_body)
             saved = json.loads(state.read_text())
             digest = TokenStore.hash_token(token)
-            saved[digest]["expires_at"] = time.time() + 3600
-            state.write_text(json.dumps(saved))
-            restarted = TokenStore(_budget_settings(str(state), max_bytes=100000))
-            again = restarted.resolve(token)
-            assert again is not None
-            assert restarted.bytes_used(again) == len(request_body)
+            with monkeypatch.context() as patch:
+                # Inspect the recovered accounting just before expiry, leaving the
+                # on-disk snapshot and its journal untouched.
+                patch.setattr(time, "time", lambda: float(saved[digest]["expires_at"]) - 1)
+                restarted = TokenStore(_budget_settings(str(state), max_bytes=100000))
+                again = restarted.resolve(token)
+                assert again is not None
+                assert restarted.bytes_used(again) == len(request_body)
         finally:
             release.set()
             worker.join(3)

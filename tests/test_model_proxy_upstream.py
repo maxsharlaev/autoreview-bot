@@ -1895,6 +1895,80 @@ async def test_sse_read_failure_counts_before_upstream_close(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("upstream_status", "cancel"), [(200, False), (200, True), (401, False)])
+async def test_buffered_read_failure_counts_before_refund(
+    monkeypatch: pytest.MonkeyPatch, upstream_status: int, cancel: bool
+) -> None:
+    from app.model_proxy import proxy
+
+    outcome = "timeout" if upstream_status == 200 else "upstream_auth"
+    metrics.reset_model_health_for_tests()
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    metrics.note_model_attempt("upstream_read_timeout", 0.01)
+    before = _sample(metrics.MODEL_ATTEMPTS, outcome=outcome)
+    refund_started = asyncio.Event()
+    release_refund = asyncio.Event()
+    refund = proxy._durable_refund
+
+    async def blocked_refund(*args):
+        refund_started.set()
+        await release_refund.wait()
+        await refund(*args)
+
+    class _Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"discarded bytes"
+            raise httpx.ReadTimeout("provider read timed out")
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.content == b'{"recover":true}':
+            return httpx.Response(200, json={"id": "resp_ok", "status": "completed", "output": []})
+        return httpx.Response(upstream_status, headers={"content-type": "application/json"}, stream=_Body())
+
+    monkeypatch.setattr(proxy, "_durable_refund", blocked_refund)
+    with _open_proxy(monkeypatch) as client:
+        token = _issue(client, "blocked-refund")
+        recovery_token = _issue(client, "overlapping-recovery")
+        old = client.app.state.http
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as outgoing:
+            client.app.state.http = outgoing
+            try:
+                transport = httpx.ASGITransport(app=client.app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                    failed = asyncio.create_task(
+                        ac.post("/v1/responses", headers={"Authorization": f"Bearer {token}"}, content=b"{}")
+                    )
+                    try:
+                        await asyncio.wait_for(refund_started.wait(), timeout=3)
+                        assert _sample(metrics.MODEL_ATTEMPTS, outcome=outcome) == before + 1
+                        assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == (3 if upstream_status == 200 else 0)
+                        if cancel:
+                            failed.cancel()
+                            with pytest.raises(asyncio.CancelledError):
+                                await failed
+                        else:
+                            recovered = await ac.post(
+                                "/v1/responses",
+                                headers={"Authorization": f"Bearer {recovery_token}"},
+                                content=b'{"recover":true}',
+                            )
+                            assert recovered.status_code == 200
+                            release_refund.set()
+                            expected = 504 if upstream_status == 200 else upstream_status
+                            assert (await asyncio.wait_for(failed, timeout=3)).status_code == expected
+                            assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+                        assert _sample(metrics.MODEL_ATTEMPTS, outcome=outcome) == before + 1
+                    finally:
+                        release_refund.set()
+                        if not failed.done():
+                            failed.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await failed
+            finally:
+                client.app.state.http = old
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("sse", [False, True])
 async def test_provider_401_counts_when_token_expires_during_body(
     monkeypatch: pytest.MonkeyPatch, tmp_path, sse: bool

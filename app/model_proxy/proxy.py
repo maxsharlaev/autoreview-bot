@@ -1589,14 +1589,15 @@ async def forward_responses(
         metrics.REQUESTS.labels(result="expired").inc()
         return Response(status_code=401, content='{"error":"expired"}', media_type="application/json")
 
-    async def _keep_status_rejection(body_failure: str) -> Response | None:
-        """Record a body-read failure without replacing a known HTTP rejection."""
-        if not status_rejection:
-            return None
-        metrics.UPSTREAM_ERRORS.labels(kind=body_failure).inc()
-        _note_buffered_attempt(status_rejection)
-        await _publish(status_rejection)
-        return await _generated_response(response.status_code, error_body(status_rejection, status_rejection))
+    async def _buffered_read_failure(result: str, kind: str, status_code: int, metric_kind: str) -> Response:
+        if status_rejection:
+            result = kind = status_rejection
+            status_code = response.status_code
+        metrics.UPSTREAM_ERRORS.labels(kind=metric_kind).inc()
+        _note_buffered_attempt(result)
+        await _publish(result)
+        await _release_buffered()
+        return await _generated_response(status_code, error_body(result, kind))
 
     try:
         while True:
@@ -1604,28 +1605,16 @@ async def forward_responses(
                 chunk = await _next_chunk(aiter)
             except TimeoutError as exc:
                 kind = str(exc) or "timeout"
-                await _release_buffered()
                 if kind == "expired":
                     return _expired_buffered_response()
-                kept = await _keep_status_rejection("idle_timeout" if kind == "idle" else "timeout")
-                if kept is not None:
-                    return kept
                 if kind == "idle":
-                    await _finish("idle_timeout", error_kind="idle_timeout")
-                    return await _generated_response(504, error_body("idle_timeout", "idle_timeout"))
-                await _finish("upstream_timeout", error_kind="timeout")
-                return await _generated_response(504, error_body("upstream_timeout", "overall_timeout"))
+                    return await _buffered_read_failure("idle_timeout", "idle_timeout", 504, "idle_timeout")
+                return await _buffered_read_failure("upstream_timeout", "overall_timeout", 504, "timeout")
             except httpx.HTTPError as exc:
-                await _release_buffered()
                 if not store.still_valid(rec):
                     return _expired_buffered_response()
-                error, fail_kind, status_code, metric_kind = classify_transport(exc)
-                kept = await _keep_status_rejection(metric_kind)
-                if kept is not None:
-                    return kept
-                await _finish(error, error_kind=metric_kind)
                 logger.info("model_proxy upstream error kind=%s job_id=%s", type(exc).__name__, rec.job_id)
-                return await _generated_response(status_code, error_body(error, fail_kind))
+                return await _buffered_read_failure(*classify_transport(exc))
             if chunk is None:
                 # ARB32-007: invalidation with buffered chunks → discard, explicit 401.
                 if not store.still_valid(rec):

@@ -164,18 +164,56 @@ def _rollback_path(snapshot: Path) -> Path:
     return snapshot.with_name(snapshot.name + ".rollback")
 
 
+_SNAPSHOT_ROLLBACK_VERSION = "job-snapshot-v1\n"
+_SNAPSHOT_COMMITTED = "committed\n"
+
+
 def read_job_snapshot(snapshot: Path) -> str:
     """Read the last committed snapshot, including an interrupted replacement."""
-    try:
-        candidate = snapshot.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        candidate = None
-    try:
-        return _rollback_path(snapshot).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        if candidate is None:
-            raise FileNotFoundError(snapshot) from None
-        return candidate
+    rollback_path = _rollback_path(snapshot)
+    # Read rollback first so a change to it can distinguish a concurrent
+    # checkpoint from a damaged committed snapshot.
+    for _ in range(3):
+        try:
+            rollback = rollback_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            candidate = snapshot.read_text(encoding="utf-8")
+            if not rollback_path.exists():
+                return candidate
+            continue
+        if not rollback.startswith(_SNAPSHOT_ROLLBACK_VERSION):
+            return rollback  # Legacy rollback files contain only the previous snapshot.
+        prepared, _, marker = rollback.removeprefix(_SNAPSHOT_ROLLBACK_VERSION).partition("\n")
+        record = json.loads(prepared)
+        if not isinstance(record, list) or len(record) != 2 or not all(isinstance(value, str) for value in record):
+            raise ValueError("invalid job snapshot rollback record")
+        digest, previous = record
+        if marker != _SNAPSHOT_COMMITTED:
+            return previous
+        try:
+            candidate = snapshot.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            candidate = None
+        if candidate is not None and hashlib.sha256(candidate.encode()).hexdigest() == digest:
+            return candidate
+        if rollback_path.read_text(encoding="utf-8") == rollback:
+            raise ValueError("committed job snapshot does not match its rollback record")
+    raise ValueError("job snapshot changed during read")
+
+
+def _commit_snapshot(rollback: Path) -> None:
+    # The previous image remains durable in this file throughout the commit.
+    marker = ("\n" + _SNAPSHOT_COMMITTED).encode("ascii")
+    with rollback.open("ab", buffering=0) as handle:
+        offset = handle.seek(0, os.SEEK_END)
+        try:
+            if handle.write(marker) != len(marker):
+                raise OSError("short snapshot commit write")
+            os.fsync(handle.fileno())
+        except OSError:
+            handle.truncate(offset)
+            os.fsync(handle.fileno())
+            raise
 
 
 def _sync_parent(path: Path) -> None:
@@ -490,7 +528,8 @@ class TokenStore:
                     return seq <= self._durable_snapshot_seq
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 previous = self._committed_snapshot if self._committed_snapshot is not None else "{}"
-                _replace_synced(rollback, previous)
+                digest = hashlib.sha256(serialized.encode()).hexdigest()
+                _replace_synced(rollback, _SNAPSHOT_ROLLBACK_VERSION + json.dumps([digest, previous]))
                 _sync_parent(rollback)
                 _replace_synced(dest, serialized)
                 self._snapshot_seq = seq
@@ -498,15 +537,11 @@ class TokenStore:
                 # authorization if the durability of the new snapshot is unknown.
                 try:
                     _sync_parent(dest)
-                    rollback.unlink()
-                    _sync_parent(rollback)
+                    _commit_snapshot(rollback)
                 except OSError:
                     self._uncertain_snapshot.set()
                     # Keep a recoverable image even if restoring jobs.json
                     # also fails. No journal entries have been compacted.
-                    if not rollback.exists():
-                        _replace_synced(rollback, previous)
-                        _sync_parent(rollback)
                     if self._committed_snapshot is None:
                         dest.unlink()
                     else:
