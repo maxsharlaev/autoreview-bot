@@ -48,7 +48,9 @@ _PROVIDER_RESULTS = frozenset(
     }
 )
 _OUTAGE_RESULTS = _PROVIDER_RESULTS - _ACTIONABLE_RESULTS
-_GENERIC_TERMINAL_RESULTS = frozenset({"upstream_status", "response_failed", "response_incomplete"})
+_GENERIC_TERMINAL_RESULTS = frozenset(
+    {"upstream_status", "upstream_redirect", "response_failed", "response_incomplete"}
+)
 
 LOCAL_FAILURE_RESULTS = frozenset(
     {

@@ -1681,6 +1681,7 @@ async def test_stream_cancel_after_headers_is_not_success(monkeypatch: pytest.Mo
         (401, "headers", "upstream_auth", True),
         (401, "read", "upstream_auth", True),
         (401, "read", "upstream_auth", False),
+        (503, "close", "upstream_5xx", False),
     ],
 )
 async def test_preserves_confirmed_provider_outcome_on_cancel(
@@ -1706,6 +1707,11 @@ async def test_preserves_confirmed_provider_outcome_on_cancel(
                 await asyncio.Event().wait()
             yield frame + b":unfinished keepalive"
             await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            if cancel_at == "close":
+                entered.set()
+                await asyncio.Event().wait()
 
     content_type = "text/event-stream" if sse else "application/json"
     outgoing = httpx.AsyncClient(
@@ -1750,15 +1756,16 @@ async def test_preserves_confirmed_provider_outcome_on_cancel(
                         await task
             aggregate, outcomes, ids = store.job_results(rec)
             assert aggregate == result
-            if status == 401:
-                assert outcomes == {"1": "upstream_auth"} and ids == {"1": "req_known"}
+            if status != 200:
+                assert outcomes == {"1": result} and ids == {"1": "req_known"}
                 assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
             assert store.active_stream_count(rec) == 0
             assert _sample(metrics.MODEL_ATTEMPTS, outcome=result) == before + 1
             assert _sample(metrics.REQUESTS, result="cancelled") == cancelled_before
-            assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+            streak = 3 if status == 503 else 0
+            assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == streak
             metrics.note_model_attempt("upstream_read_timeout", 0.01)
-            assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 1
+            assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == streak + 1
         finally:
             await outgoing.aclose()
             client.app.state.http = old
@@ -2471,6 +2478,46 @@ def test_frames_after_a_terminal_are_refunded(monkeypatch: pytest.MonkeyPatch) -
 
             anyio.run(client.app.state.http.aclose)
             client.app.state.http = old
+
+
+@pytest.mark.parametrize(
+    ("code", "label", "outcome"),
+    [
+        ("invalid_api_key", "upstream_auth", "upstream_auth"),
+        ("rate_limit_exceeded", "upstream_rate_limit", "rate_limit"),
+    ],
+)
+def test_compact_provider_error_survives_exact_sse_byte_cap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, code: str, label: str, outcome: str
+) -> None:
+    request = b'{"model":"x","stream":true}'
+    frame = (
+        b"data:"
+        + json.dumps(
+            {"type": "response.failed", "response": {"status": "failed", "error": {"code": code}}},
+            separators=(",", ":"),
+        ).encode()
+        + b"\n\n"
+    )
+    before_out = _sample(metrics.BYTES, direction="out")
+    before_result = _sample(metrics.REQUESTS, result=label)
+    before_attempt = _sample(metrics.MODEL_ATTEMPTS, outcome=outcome)
+    status, wire = _post(
+        monkeypatch,
+        _Status(200, frame, content_type="text/event-stream"),
+        jid="compact-provider-error",
+        stream=True,
+        PROXY_JOB_STATE_PATH=str(tmp_path / "jobs.json"),
+        PROXY_MAX_BYTES_PER_JOB=str(len(request) + len(frame)),
+    )
+
+    assert status == 200
+    assert len(wire) <= len(frame)
+    assert wire.startswith(b"data:") and wire.endswith(b"\n\n")
+    assert json.loads(wire[len(b"data:") :]) == {"type": "response.failed", "response": {"error": {"code": code}}}
+    assert _sample(metrics.REQUESTS, result=label) == before_result + 1
+    assert _sample(metrics.MODEL_ATTEMPTS, outcome=outcome) == before_attempt + 1
+    assert _sample(metrics.BYTES, direction="out") == before_out + len(wire)
 
 
 def test_replacement_that_does_not_fit_is_refunded(monkeypatch: pytest.MonkeyPatch) -> None:

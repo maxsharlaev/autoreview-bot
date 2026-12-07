@@ -571,7 +571,11 @@ def test_overlapping_outage_preserves_terminal_provider_rejection(tmp_path, labe
 
 
 @pytest.mark.parametrize("client_error_last", [False, True])
-def test_generic_provider_outcome_keeps_its_request_id_after_reload(tmp_path, client_error_last: bool) -> None:
+@pytest.mark.parametrize("client_result", ["upstream_status", "upstream_redirect"])
+def test_generic_provider_outcome_keeps_its_request_id_after_reload(
+    tmp_path, client_error_last: bool, client_result: str
+) -> None:
+    from app.launcher.jobs import _select_proxy_result
     from app.model_proxy.tokens import TokenStore
 
     settings = _budget_settings(str(tmp_path / "jobs.json"))
@@ -585,15 +589,18 @@ def test_generic_provider_outcome_keeps_its_request_id_after_reload(tmp_path, cl
         str(client_error): store.register_request_id(rec, client_error, "req_client_error"),
         str(timeout): store.register_request_id(rec, timeout, "req_timeout"),
     }
-    outcomes = [(timeout, "upstream_read_timeout"), (client_error, "upstream_status")]
+    outcomes = [(timeout, "upstream_read_timeout"), (client_error, client_result)]
     for attempt, result in outcomes if client_error_last else reversed(outcomes):
         store.note_result(rec, result, attempt=attempt)
     restarted = TokenStore(settings)
     restored = restarted.resolve(issued.token)
     assert restored is not None
-    _, attempts, request_ids = restarted.job_results(restored)
-    assert attempts == {str(timeout): "upstream_read_timeout", str(client_error): "upstream_status"}
+    aggregate, attempts, request_ids = restarted.job_results(restored)
+    assert attempts == {str(timeout): "upstream_read_timeout", str(client_error): client_result}
     assert request_ids == ids
+    assert _select_proxy_result(aggregate, attempts, request_ids, "", "") == ""
+    assert _select_proxy_result(aggregate, attempts, request_ids, "disconnect", "") == ""
+    assert _select_proxy_result(aggregate, attempts, request_ids, "", "req_client_error") == client_result
 
 
 def test_job_outcome_survives_a_new_process(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:

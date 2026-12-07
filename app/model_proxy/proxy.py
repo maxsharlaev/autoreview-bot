@@ -182,13 +182,14 @@ _TRUSTED_SSE: dict[str, bytes] = {
     + b"\n\n"
     for label, code in _SSE_ERROR_CODES.items()
 }
-# Codex reads the JSON type and nested error. Quota is fatal from its code alone.
+# Codex reads the JSON type and nested error code. Omit optional error text
+# when it would make a valid terminal event exceed the remaining allowance.
 _COMPACT_SSE: dict[str, bytes] = {
     label: b"data:"
     + json.dumps(
         {
             "type": "response.failed",
-            "response": {"error": {"code": code} if label == "upstream_quota" else {"code": code, "message": label}},
+            "response": {"error": {"code": code, "message": label} if label == "upstream_5xx" else {"code": code}},
         },
         separators=(",", ":"),
     ).encode()
@@ -1541,8 +1542,10 @@ async def forward_responses(
         # original body (content-length / encoding are set for the new JSON).
         # The replacement is still outbound traffic: if it does not fit the job
         # cap, send nothing rather than an uncharged token (security).
-        await _close_upstream()
-        await _finish("upstream_5xx")
+        try:
+            await _finish("upstream_5xx")
+        finally:
+            await _close_upstream()
         return await _generated_response(
             response.status_code,
             error_body("upstream_5xx", "upstream_5xx"),
