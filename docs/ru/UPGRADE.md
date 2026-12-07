@@ -21,6 +21,8 @@
 
 В общем scrape-фрагменте остались цели API и worker. При обновлении стека с backend `container` и внешним Prometheus подключите [prometheus-scrape-model-proxy.yml](../../observability/prometheus-scrape-model-proxy.yml) и добавьте [alerts-model-proxy.yml](../../observability/alerts-model-proxy.yml) в `rule_files` за одну перезагрузку. Оставьте один scrape job `open-pr-review-model-proxy`. Проверьте, что цель прокси в состоянии **UP**, а правило `OpenPrReviewModelProxyDown` есть в **Status → Rules**. При `in_process` достаточно общих фрагментов.
 
+Перед перезагрузкой правил для деплоя `container` проверьте, что внешний Prometheus поддерживает `increase(... anchored)`. В Prometheus 3.16 эта поддержка включена по умолчанию. Общие правила для `in_process` можно перезагрузить на Prometheus 3.7.2.
+
 <!-- section: shell-scripts-lf-on-windows -->
 ## Shell-скрипты должны оставаться LF (checkout на Windows)
 

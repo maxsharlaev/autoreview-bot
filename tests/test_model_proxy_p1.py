@@ -3311,6 +3311,91 @@ def test_rejected_upload_recovers_when_snapshot_commit_and_restore_fail(
     assert restored is not None and restored.bytes_in == 0
 
 
+def test_acknowledged_bearer_replacement_survives_process_exit_without_outbound_journal(tmp_path: Path) -> None:
+    import json
+    import subprocess
+    import sys
+    from dataclasses import asdict
+
+    from app.model_proxy.tokens import TokenStore
+
+    path = tmp_path / "jobs.json"
+    settings = _budget_settings(str(path))
+    script = """
+import json, os, sys
+from app.model_proxy.settings import ProxySettings
+from app.model_proxy.tokens import TokenStore
+
+store = TokenStore(ProxySettings(**json.loads(sys.argv[1])))
+original = store.issue(job_id="existing", timeout_seconds=60)
+replacement = store.issue(job_id="existing", timeout_seconds=60)
+print(json.dumps([original.token, replacement.token]), flush=True)
+os._exit(0)
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", script, json.dumps(asdict(settings))], capture_output=True, text=True, timeout=15
+    )
+    assert child.returncode == 0, child.stderr
+    assert not path.with_suffix(".json.journal").exists()
+    original, replacement = json.loads(child.stdout)
+    restarted = TokenStore(settings)
+    assert restarted.resolve(original) is None
+    assert restarted.resolve(replacement) is not None
+
+
+@pytest.mark.parametrize("directory_stays_unavailable", [False, True])
+def test_bearer_replacement_recovers_commit_boundary_without_outbound_journal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, directory_stays_unavailable: bool
+) -> None:
+    import sqlite3
+
+    from app.model_proxy import tokens
+
+    path = tmp_path / "jobs.json"
+    settings = _budget_settings(str(path))
+    store = tokens.TokenStore(settings)
+    original = store.issue(job_id="existing", timeout_seconds=60)
+    commit_snapshot = tokens._commit_snapshot
+    sync_parent = tokens._sync_parent
+    journal = path.with_suffix(".json.journal")
+    probe = tokens._snapshot_commit_path(path)
+    sync_attempted = False
+
+    def fail_after_commit(conn: sqlite3.Connection, digest: str) -> None:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        assert conn.execute("PRAGMA synchronous").fetchone() == (3,)  # EXTRA
+        assert not journal.exists()
+        commit_snapshot(conn, digest)
+        raise sqlite3.OperationalError("directory sync failed after journal deletion")
+
+    def sync_or_fail(target: Path) -> None:
+        nonlocal sync_attempted
+        if target == probe:
+            sync_attempted = True
+            if directory_stays_unavailable:
+                raise OSError("cannot confirm directory durability")
+        sync_parent(target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tokens, "_commit_snapshot", fail_after_commit)
+        patch.setattr(tokens, "_sync_parent", sync_or_fail)
+        if directory_stays_unavailable:
+            with pytest.raises(tokens.TokenPersistError, match="job state write failed"):
+                store.issue(job_id="existing", timeout_seconds=60)
+            assert store.resolve(original.token) is None
+            assert not store.checkpoint()
+            with pytest.raises(tokens.TokenPersistError, match="cannot load"):
+                tokens.TokenStore(settings)
+        else:
+            issued = store.issue(job_id="existing", timeout_seconds=60)
+    assert sync_attempted
+    assert not journal.exists()
+    restarted = tokens.TokenStore(settings)
+    assert restarted.resolve(original.token) is None
+    if not directory_stays_unavailable:
+        assert restarted.resolve(issued.token) is not None
+
+
 def test_job_checkpoint_compacts_only_after_syncing_the_snapshot(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

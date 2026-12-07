@@ -1982,6 +1982,7 @@ async def test_oversized_buffered_auth_counts_before_close(monkeypatch: pytest.M
     metrics.note_model_attempt("upstream_connect_timeout", 0.01)
     metrics.note_model_attempt("upstream_read_timeout", 0.01)
     before = _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth")
+    cap_before = _sample(metrics.REQUESTS, result="byte_limit")
     close_started = asyncio.Event()
     release_close = asyncio.Event()
 
@@ -2025,6 +2026,7 @@ async def test_oversized_buffered_auth_counts_before_close(monkeypatch: pytest.M
                         auth_response = await asyncio.wait_for(auth, timeout=3)
                     assert auth_response.status_code == 429
                     assert _sample(metrics.MODEL_ATTEMPTS, outcome="upstream_auth") == before + 1
+                    assert _sample(metrics.REQUESTS, result="byte_limit") == cap_before + 1
                     assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 1
             finally:
                 client.app.state.http = old

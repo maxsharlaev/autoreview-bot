@@ -1642,8 +1642,7 @@ async def forward_responses(
                 # (AR51-067). The client still receives the local cap.
                 if status_rejection:
                     _note_buffered_attempt(status_rejection)
-                else:
-                    metrics.REQUESTS.labels(result="byte_limit").inc()
+                metrics.REQUESTS.labels(result="byte_limit").inc()
                 await _close_upstream()
                 await _release_buffered()
                 await _publish("byte_limit")

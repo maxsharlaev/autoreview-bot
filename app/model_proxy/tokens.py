@@ -174,11 +174,13 @@ def _snapshot_commit_path(snapshot: Path) -> Path:
 
 
 def _snapshot_committed(snapshot: Path, digest: str, *, recover: bool) -> bool:
-    uri = _snapshot_commit_path(snapshot).resolve().as_uri()
+    path = _snapshot_commit_path(snapshot).resolve()
     # Only the proxy can recover SQLite's rollback journal after a crash.
     mode = "rw" if recover else "ro"
-    with closing(sqlite3.connect(f"{uri}?mode={mode}", uri=True)) as conn:
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True)) as conn:
         row = conn.execute("SELECT digest FROM snapshot_commit WHERE id = 1").fetchone()
+    if recover:
+        _sync_parent(path)
     return row == (digest,)
 
 
@@ -228,8 +230,8 @@ def read_job_snapshot(snapshot: Path, *, recover: bool = False) -> str:
 
 
 def _commit_snapshot(conn: sqlite3.Connection, digest: str) -> None:
-    # SQLite rolls back a failed commit using its own journal. The prepared
-    # snapshot and its previous image remain untouched during this transaction.
+    # The prepared snapshot and its previous image remain untouched during
+    # the receipt transaction.
     with conn:
         conn.execute("INSERT OR REPLACE INTO snapshot_commit(id, digest) VALUES (1, ?)", (digest,))
 
@@ -521,6 +523,26 @@ class TokenStore:
         _sync_parent(journal)
         self._journal_entry_synced = True
 
+    def _confirm_snapshot_commit(self, conn: sqlite3.Connection, snapshot: Path, digest: str) -> None:
+        try:
+            _commit_snapshot(conn, digest)
+        except sqlite3.Error:
+            # DELETE + EXTRA can report a directory sync failure after deleting
+            # the rollback journal. Reopen to settle the decision, then sync the
+            # directory before treating the result as durable.
+            self._uncertain_snapshot.set()
+            try:
+                conn.close()
+                if _snapshot_committed(snapshot, digest, recover=True):
+                    return
+            except (OSError, sqlite3.Error):
+                # The result is indeterminate. Keep both images and fence writes
+                # until a new store can recover SQLite and sync the directory.
+                self._closed = True
+                logger.error("model_proxy snapshot commit could not be confirmed path=%s", snapshot)
+                raise
+            raise
+
     def _write_snapshot(self, path: str, payload: dict[str, dict[str, object]], seq: int) -> bool:
         """Replace the state file. Does not take ``_lock``.
 
@@ -548,7 +570,9 @@ class TokenStore:
                 previous = self._committed_snapshot if self._committed_snapshot is not None else "{}"
                 digest = hashlib.sha256(serialized.encode()).hexdigest()
                 with closing(sqlite3.connect(_snapshot_commit_path(dest))) as conn:
-                    conn.execute("PRAGMA synchronous = FULL")
+                    if conn.execute("PRAGMA journal_mode = DELETE").fetchone() != ("delete",):
+                        raise sqlite3.OperationalError("could not enable SQLite DELETE journaling")
+                    conn.execute("PRAGMA synchronous = EXTRA")
                     conn.execute(
                         "CREATE TABLE IF NOT EXISTS snapshot_commit(id INTEGER PRIMARY KEY, digest TEXT NOT NULL)"
                     )
@@ -558,9 +582,11 @@ class TokenStore:
                     self._snapshot_seq = seq
                     try:
                         _sync_parent(dest)
-                        _commit_snapshot(conn, digest)
+                        self._confirm_snapshot_commit(conn, dest, digest)
                     except (OSError, sqlite3.Error):
                         self._uncertain_snapshot.set()
+                        if self._closed:
+                            raise
                         # The previous image stays recoverable if restoration
                         # fails, and journal entries have not been compacted.
                         if self._committed_snapshot is None:
@@ -569,9 +595,9 @@ class TokenStore:
                             _replace_synced(dest, self._committed_snapshot)
                         _sync_parent(dest)
                         raise
-                self._committed_snapshot = serialized
-                self._durable_snapshot_seq = seq
-                committed = True
+                    self._committed_snapshot = serialized
+                    self._durable_snapshot_seq = seq
+                    committed = True
                 _replace_synced(seq_file, str(seq))
                 self._filter_journal(journal, seq)
             return True

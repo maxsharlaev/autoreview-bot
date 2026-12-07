@@ -21,6 +21,8 @@ Configuration stays compatible: new keys have defaults that keep the previous be
 
 The shared scrape fragment contains only the API and worker targets. When upgrading a `container` deployment with an external Prometheus, merge [prometheus-scrape-model-proxy.yml](../observability/prometheus-scrape-model-proxy.yml) and add [alerts-model-proxy.yml](../observability/alerts-model-proxy.yml) to `rule_files` in the same reload. Keep a single `open-pr-review-model-proxy` scrape job. Verify the proxy target is **UP** and `OpenPrReviewModelProxyDown` appears under **Status → Rules**. With `in_process`, use the shared fragments.
 
+Before reloading the rules for a `container` deployment, verify that the external Prometheus supports `increase(... anchored)`. Prometheus 3.16 supports it by default. The shared rules for `in_process` can be reloaded on Prometheus 3.7.2.
+
 <!-- section: shell-scripts-lf-on-windows -->
 ## Shell scripts must stay LF (Windows checkouts)
 
