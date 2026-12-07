@@ -540,7 +540,7 @@ async def list_findings(
     status: Annotated[list[str] | None, Query()] = None,
     severity: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=_MAX_LIMIT)] = _DEFAULT_LIMIT,
-    offset: Annotated[int, Query(ge=0)] = 0,
+    offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
 ) -> AdminFindingListResponse:
     filters: list[Any] = []
     if (owner_id or "").strip():

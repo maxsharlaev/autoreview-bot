@@ -275,6 +275,28 @@ describe("Findings", () => {
     expect(nav.router.push).toHaveBeenCalledWith("/findings/?pr=53");
   });
 
+  it("resets an out-of-range offset to the first page", async () => {
+    nav.params = new URLSearchParams("offset=2147483648");
+    const fetcher = mockApi("viewer");
+    render(<FindingsPage />);
+
+    expect(await screen.findByText("Invalid page offset. Showing the first page.")).toBeTruthy();
+    expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
+    const listRequest = fetcher.mock.calls.find(([path]) => path.startsWith("/api/v1/admin/findings?"));
+    expect(new URL(String(listRequest?.[0]), "http://localhost").searchParams.get("offset")).toBe("0");
+  });
+
+  it("retries a temporary session check without losing the selected finding", async () => {
+    const fetcher = mockApi("viewer");
+    fetcher.mockImplementationOnce(async () => Response.json({ detail: "Temporary session failure" }, { status: 503 }));
+    render(<FindingsPage />);
+
+    expect((await screen.findByRole("alert")).textContent).toContain("Temporary session failure");
+    fireEvent.click(screen.getByRole("button", { name: "Retry session check" }));
+    expect(await screen.findByText("Private evidence")).toBeTruthy();
+    expect(nav.router.replace).not.toHaveBeenCalled();
+  });
+
   it("clears a previous failure when returning to the same list query succeeds", async () => {
     nav.params = new URLSearchParams();
     const fetcher = mockApi();

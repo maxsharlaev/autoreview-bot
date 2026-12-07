@@ -19,7 +19,7 @@ import {
 } from "@/lib/api";
 
 const PAGE_SIZE = 50;
-const MAX_PR_NUMBER = 2_147_483_647;
+const MAX_FILTER_INTEGER = 2_147_483_647;
 const OPEN_STATUSES = ["open", "needs_human", "still_open"];
 const STATUSES = {
   open: "Open",
@@ -46,10 +46,10 @@ function findingsHref(params: URLSearchParams): string {
   return params.size ? `/findings/?${params}` : "/findings/";
 }
 
-function positiveInteger(value: string | null, max = Number.MAX_SAFE_INTEGER): string {
+function positiveInteger(value: string | null): string {
   if (!value || !/^\d+$/.test(value)) return "";
   const number = Number(value);
-  return Number.isSafeInteger(number) && number > 0 && number <= max ? String(number) : "";
+  return Number.isSafeInteger(number) && number > 0 && number <= MAX_FILTER_INTEGER ? String(number) : "";
 }
 
 function PullLink({ finding }: { finding: AdminFindingItem }) {
@@ -228,6 +228,7 @@ function FindingsPageContent() {
   const [me, setMe] = useState<AdminMe | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [sessionError, setSessionError] = useState("");
+  const [sessionRevision, setSessionRevision] = useState(0);
   const expireSession = useCallback(() => setSessionExpired(true), []);
   const [revision, setRevision] = useState(0);
   const [result, setResult] = useState<({ key: string } & (
@@ -237,11 +238,13 @@ function FindingsPageContent() {
   const repo = search.get("repo") ?? "";
   const ownerId = search.get("owner_id") ?? "";
   const rawPr = search.get("pr") ?? "";
-  const pr = positiveInteger(rawPr, MAX_PR_NUMBER);
+  const pr = positiveInteger(rawPr);
   const invalidPr = Boolean(rawPr && !pr);
   const severity = SEVERITIES.find((value) => value === search.get("severity")) ?? "";
   const status = STATUS_FILTERS.find((value) => value === search.get("status")) ?? "open";
-  const offset = Number(positiveInteger(search.get("offset")));
+  const rawOffset = search.get("offset") ?? "";
+  const offset = Number(positiveInteger(rawOffset));
+  const invalidOffset = Boolean(rawOffset && rawOffset !== "0" && offset === 0);
   const findingId = search.get("finding") ?? "";
   const validFindingId = FINDING_ID.test(findingId);
   const urlFilters = new URLSearchParams();
@@ -278,7 +281,7 @@ function FindingsPageContent() {
         else setSessionError(error instanceof Error ? error.message : "Could not check the session.");
       });
     return () => { cancelled = true; };
-  }, [expireSession]);
+  }, [expireSession, sessionRevision]);
 
   useEffect(() => {
     if (sessionExpired) {
@@ -311,7 +314,7 @@ function FindingsPageContent() {
       let value = rawValue;
       if (field === "pr" && rawValue) {
         const number = Number(rawValue);
-        if (!Number.isInteger(number) || number < 1 || number > MAX_PR_NUMBER) return;
+        if (!Number.isInteger(number) || number < 1 || number > MAX_FILTER_INTEGER) return;
         value = String(number);
       }
       if (value && !(field === "status" && value === "open")) params.set(field, value);
@@ -328,9 +331,17 @@ function FindingsPageContent() {
   if (!me || sessionExpired) {
     return (
       <div className="login-container">
-        {sessionError
-          ? <p role="alert" className="error">{sessionError}</p>
-          : <p className="muted">Checking session…</p>}
+        {sessionError ? (
+          <div className="card">
+            <p role="alert" className="error">{sessionError}</p>
+            <button type="button" className="secondary" onClick={() => {
+              setSessionError("");
+              setSessionRevision((previous) => previous + 1);
+            }}>
+              Retry session check
+            </button>
+          </div>
+        ) : <p className="muted">Checking session…</p>}
       </div>
     );
   }
@@ -348,7 +359,7 @@ function FindingsPageContent() {
         </label>
         <label className="field-label">
           PR number
-          <input type="number" name="pr" min={1} max={MAX_PR_NUMBER} step={1} defaultValue={rawPr} />
+          <input type="number" name="pr" min={1} max={MAX_FILTER_INTEGER} step={1} defaultValue={rawPr} />
         </label>
         <label className="field-label">
           Severity
@@ -380,7 +391,8 @@ function FindingsPageContent() {
           onSessionExpired={expireSession}
         />
       )}
-      {invalidPr && <p className="error" role="alert">PR number must be an integer from 1 to {MAX_PR_NUMBER}.</p>}
+      {invalidPr && <p className="error" role="alert">PR number must be an integer from 1 to {MAX_FILTER_INTEGER}.</p>}
+      {invalidOffset && <p className="muted" role="status">Invalid page offset. Showing the first page.</p>}
       {!invalidPr && error && (
         <div className="card">
           <p role="alert" className="error">Could not load findings: {error}</p>
@@ -429,7 +441,7 @@ function FindingsPageContent() {
               <span className="pagination-info">
                 {page.items.length ? `${offset + 1}–${offset + page.items.length} of ` : ""}{page.count} findings
               </span>
-              <button type="button" className="secondary" disabled={offset + page.limit >= page.count} onClick={() => goToPage(offset + page.limit)}>
+              <button type="button" className="secondary" disabled={offset + page.limit >= page.count || offset + page.limit > MAX_FILTER_INTEGER} onClick={() => goToPage(offset + page.limit)}>
                 Next
               </button>
             </div>

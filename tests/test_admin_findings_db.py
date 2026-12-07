@@ -180,6 +180,7 @@ async def test_suppress_reappear_unsuppress_flow(factory) -> None:  # noqa: ANN0
                     await viewer.get("/api/v1/admin/findings", params={"repo": "acme/findings-api", "pr": 7})
                 ).json()
                 assert (await viewer.get("/api/v1/admin/findings", params={"pr": 2_147_483_648})).status_code == 422
+                assert (await viewer.get("/api/v1/admin/findings", params={"offset": 2_147_483_648})).status_code == 422
                 assert listed["count"] == 1 and listed["items"][0]["id"] == str(fid)
                 assert "evidence" not in listed["items"][0]
                 initial = (await viewer.get(f"/api/v1/admin/findings/{fid}")).json()
