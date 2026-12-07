@@ -556,7 +556,8 @@ def test_proxy_5xx_keeps_retry_and_request_id_headers(monkeypatch: pytest.Monkey
             )
             assert response.status_code == 503
             assert response.headers.get("retry-after") == "7"
-            assert response.headers.get("x-request-id") == "req_abc"
+            assert response.headers["x-request-id"].startswith("opr-")
+            assert response.headers["x-upstream-request-id"] == "req_abc"
             assert response.headers.get("x-openai-request-id") == "oai_1"
             assert "x-secret-internal" not in {k.lower() for k in response.headers}
             assert response.json()["error"] == "upstream_5xx"
@@ -1475,7 +1476,8 @@ def test_tight_cap_503_keeps_status_and_retry_header(monkeypatch: pytest.MonkeyP
             assert response.status_code == 503
             assert response.content == b""
             assert response.headers.get("retry-after") == "7"
-            assert response.headers.get("x-request-id") == "req_cap"
+            assert response.headers["x-request-id"].startswith("opr-")
+            assert response.headers["x-upstream-request-id"] == "req_cap"
             outcome = client.get(
                 "/internal/jobs/" + "k" * 32 + "/outcome",
                 headers={"Authorization": f"Bearer {token}"},
@@ -1714,13 +1716,15 @@ async def test_preserves_confirmed_provider_outcome_on_cancel(
                 await asyncio.Event().wait()
 
     content_type = "text/event-stream" if sse else "application/json"
-    outgoing = httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _: httpx.Response(
-                status, headers={"content-type": content_type, "x-request-id": "req_known"}, stream=_Body()
-            )
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.content == b'{"fail":true}':
+            raise httpx.ReadTimeout("concurrent request timed out")
+        return httpx.Response(
+            status, headers={"content-type": content_type, "x-request-id": "req_known"}, stream=_Body()
         )
-    )
+
+    outgoing = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
     with _open_proxy(monkeypatch, PROXY_JOB_STATE_PATH=str(tmp_path / "jobs.json")) as client:
         old = client.app.state.http
         client.app.state.http = outgoing
@@ -1728,13 +1732,18 @@ async def test_preserves_confirmed_provider_outcome_on_cancel(
         store = client.app.state.store
         rec = store.resolve(token)
         assert rec is not None
+        concurrent = _issue(client, "concurrent-timeout") if cancel_at == "terminal" else ""
+        request_id = ""
 
         async def cancel_during_send(scope, receive, send):
             async def pause(message):
+                nonlocal request_id
+                if message["type"] == "http.response.start" and not entered.is_set():
+                    request_id = dict(message["headers"])[b"x-request-id"].decode()
                 if cancel_at == "headers" and message["type"] == "http.response.start":
                     entered.set()
                     await asyncio.Event().wait()
-                if cancel_at == "terminal" and message["type"] == "http.response.body":
+                if cancel_at == "terminal" and message["type"] == "http.response.body" and not entered.is_set():
                     assert message["body"] == frame
                     entered.set()
                     await asyncio.Event().wait()
@@ -1750,6 +1759,14 @@ async def test_preserves_confirmed_provider_outcome_on_cancel(
                 )
                 try:
                     await asyncio.wait_for(entered.wait(), timeout=3)
+                    if concurrent:
+                        assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+                        timeout = await ac.post(
+                            "/v1/responses",
+                            headers={"Authorization": f"Bearer {concurrent}"},
+                            content=b'{"fail":true}',
+                        )
+                        assert timeout.status_code == 504
                 finally:
                     task.cancel()
                     with pytest.raises(asyncio.CancelledError):
@@ -1757,12 +1774,15 @@ async def test_preserves_confirmed_provider_outcome_on_cancel(
             aggregate, outcomes, ids = store.job_results(rec)
             assert aggregate == result
             if status != 200:
-                assert outcomes == {"1": result} and ids == {"1": "req_known"}
+                assert outcomes == {"1": result}
+                assert ids["1"].startswith("opr-")
+                if request_id:
+                    assert ids == {"1": request_id}
                 assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
             assert store.active_stream_count(rec) == 0
             assert _sample(metrics.MODEL_ATTEMPTS, outcome=result) == before + 1
             assert _sample(metrics.REQUESTS, result="cancelled") == cancelled_before
-            streak = 3 if status == 503 else 0
+            streak = 3 if status == 503 else int(bool(concurrent))
             assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == streak
             metrics.note_model_attempt("upstream_read_timeout", 0.01)
             assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == streak + 1
@@ -2526,6 +2546,60 @@ def test_compact_provider_error_survives_exact_sse_byte_cap(
     assert _sample(metrics.REQUESTS, result=label) == before_result + 1
     assert _sample(metrics.MODEL_ATTEMPTS, outcome=outcome) == before_attempt + 1
     assert _sample(metrics.BYTES, direction="out") == before_out + len(wire)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_terminal_error_refunds_unfinished_suffix_before_normalizing(
+    monkeypatch: pytest.MonkeyPatch, split: bool
+) -> None:
+    frame = b'event:error\ndata:{"code":"server_error"}\n\n'
+    replacement = _TRUSTED_SSE["upstream_5xx"]
+    suffix = b":" + b"k" * (len(replacement) - len(frame) - 1)
+    chunks = [frame, suffix] if split else [frame + suffix]
+    status, body = _post(
+        monkeypatch,
+        _ChunksThenIdleTransport(chunks),
+        jid="terminal-suffix",
+        stream=True,
+        PROXY_MAX_BYTES_PER_JOB=str(len(b'{"model":"x","stream":true}') + len(replacement)),
+    )
+    assert status == 200 and body == replacement
+
+
+def test_reused_provider_id_still_identifies_the_terminal_503(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    import anyio
+    from app.launcher.jobs import _read_persisted_job_result, _select_proxy_result
+
+    replies = iter([429, 503])
+    outgoing = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(next(replies), headers={"x-request-id": "shared"}, content=b"{}")
+        )
+    )
+    with _open_proxy(monkeypatch, PROXY_JOB_STATE_PATH=str(tmp_path / "jobs.json")) as client:
+        old = client.app.state.http
+        client.app.state.http = outgoing
+        token = _issue(client, "shared-provider-id")
+        headers = {"Authorization": f"Bearer {token}"}
+        try:
+            first = client.post("/v1/responses", headers=headers, content=b"{}")
+            last = client.post("/v1/responses", headers=headers, content=b"{}")
+            assert (first.status_code, last.status_code) == (429, 503)
+            assert first.headers["x-upstream-request-id"] == last.headers["x-upstream-request-id"] == "shared"
+            first_id, last_id = first.headers["x-request-id"], last.headers["x-request-id"]
+            assert first_id != last_id
+            outcomes = client.get("/internal/jobs/shared-provider-id/outcome?include_attempts=true", headers=headers)
+            payload = outcomes.json()
+            assert (
+                _select_proxy_result(payload["result"], payload["attempts"], payload["request_ids"], "", last_id)
+                == "upstream_5xx"
+            )
+        finally:
+            anyio.run(outgoing.aclose)
+            client.app.state.http = old
+
+    assert _read_persisted_job_result("shared-provider-id", token, request_id=first_id) == "upstream_rate_limit"
+    assert _read_persisted_job_result("shared-provider-id", token, request_id=last_id) == "upstream_5xx"
 
 
 def test_replacement_that_does_not_fit_is_refunded(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -930,12 +930,14 @@ def test_sse_quota_requires_durable_outcome_before_delivery(
             assert response.status_code == 200
             assert bool(failed) == fail_checkpoint
             assert response.content == (b"" if fail_checkpoint else _TRUSTED_SSE["upstream_quota"])
+            assert response.headers["x-upstream-request-id"] == "req_quota"
+            request_id = response.headers["x-request-id"]
         finally:
             anyio.run(outgoing.aclose)
             client.app.state.http = old
 
     expected = "persist_failed" if fail_checkpoint else "upstream_quota"
-    assert _read_persisted_job_result("quota-checkpoint", token, request_id="req_quota") == expected
+    assert _read_persisted_job_result("quota-checkpoint", token, request_id=request_id) == expected
 
 
 def test_overall_timeout_is_visible_while_outcome_checkpoint_is_blocked(
@@ -3233,8 +3235,8 @@ def test_job_state_acknowledgment_requires_durable_directory_entry(
         assert store.begin_request(rec) == "persist_failed"
         assert store.record_bytes_in(rec, 1) == "persist_failed"
 
-    # A restart can see the older snapshot after the directory sync failure.
-    path.write_bytes(previous_snapshot)
+    # The original snapshot is restored before reporting the failed commit.
+    assert path.read_bytes() == previous_snapshot
     restored = tokens.TokenStore(settings).resolve(original.token)
     assert restored is not None
     assert restored.req_count == int(operation == "upload") and restored.bytes_in == 0

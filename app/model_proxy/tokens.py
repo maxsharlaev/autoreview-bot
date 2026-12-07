@@ -235,6 +235,7 @@ class TokenStore:
         self._journal_seq = 0
         self._snapshot_seq = 0
         self._durable_snapshot_seq = 0
+        self._committed_snapshot: str | None = None
         self._journal_entry_synced = False
         self._journal_repair_offset: int | None = None
         self._uncertain_snapshot = threading.Event()
@@ -323,6 +324,7 @@ class TokenStore:
             )
             self._by_hash[token_hash] = rec
             self._by_job[job_id] = token_hash
+        self._committed_snapshot = raw
 
     def _journal_paths(self) -> tuple[Path, Path] | None:
         path = self._state_path()
@@ -460,6 +462,7 @@ class TokenStore:
         committed = False
         document = dict(payload)
         document["_seq"] = seq
+        serialized = json.dumps(document)
         try:
             with self._io_lock:
                 if self._closed:
@@ -467,7 +470,7 @@ class TokenStore:
                 if seq < self._snapshot_seq:
                     return seq <= self._durable_snapshot_seq
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                _replace_synced(dest, json.dumps(document))
+                _replace_synced(dest, serialized)
                 self._snapshot_seq = seq
                 # The rename is visible before the directory commits. Fence
                 # authorization if the durability of the new snapshot is unknown.
@@ -475,7 +478,16 @@ class TokenStore:
                     _sync_parent(dest)
                 except OSError:
                     self._uncertain_snapshot.set()
+                    # A process restart can see the rejected rename even if
+                    # the directory never synced. Restore the previous image
+                    # before reporting failure. Its journal is still intact.
+                    if self._committed_snapshot is None:
+                        dest.unlink()
+                    else:
+                        _replace_synced(dest, self._committed_snapshot)
+                    _sync_parent(dest)
                     raise
+                self._committed_snapshot = serialized
                 self._durable_snapshot_seq = seq
                 committed = True
                 _replace_synced(seq_file, str(seq))

@@ -24,7 +24,7 @@ from app.model_proxy.failures import (
 )
 from app.model_proxy.providers.base import Provider
 from app.model_proxy.settings import DEFAULT_MAX_BYTES_PER_JOB, ProxySettings
-from app.model_proxy.tokens import JobTokenRecord, TokenStore
+from app.model_proxy.tokens import JobTokenRecord, TokenStore, valid_proxy_request_id
 from app.model_proxy.upstream_client import UpstreamLease
 
 logger = logging.getLogger(__name__)
@@ -903,6 +903,8 @@ def _5xx_forward_headers(response: httpx.Response) -> dict[str, str]:
     out: dict[str, str] = {}
     for key, value in response.headers.items():
         low = key.lower()
+        if low == "x-upstream-request-id":
+            continue
         if low not in _SAFE_5XX_HEADERS and not low.endswith("-request-id"):
             continue
         # Drop CR/LF so a provider header cannot inject a second header (security).
@@ -1065,6 +1067,7 @@ async def forward_responses(
         return content
 
     response: httpx.Response | None = None
+    upstream_correlation: dict[str, str] = {}
 
     async def _close_upstream() -> None:
         if response is not None:
@@ -1082,7 +1085,7 @@ async def forward_responses(
                 store=store,
                 rec=rec,
                 status_code=status_code,
-                headers={**(response_headers or {}), "x-request-id": request_id},
+                headers={**(response_headers or {}), **upstream_correlation, "x-request-id": request_id},
                 media_type="application/json",
             )
         except Exception:
@@ -1139,8 +1142,11 @@ async def forward_responses(
     is_stream = "text/event-stream" in content_type.lower()
     out_headers = _forward_response_headers(response)
     upstream_request_id = out_headers.get("x-request-id") or out_headers.get("x-oai-request-id")
-    if upstream_request_id:
-        request_id = store.register_request_id(rec, attempt_id, upstream_request_id)
+    upstream_correlation = (
+        {"x-upstream-request-id": upstream_request_id} if valid_proxy_request_id(upstream_request_id) else {}
+    )
+    out_headers.pop("x-upstream-request-id", None)
+    out_headers.update(upstream_correlation)
     out_headers["x-request-id"] = request_id
     status_rejection = classify_upstream_status(response.status_code)[0] if response.status_code >= 300 else ""
 
@@ -1359,13 +1365,14 @@ async def forward_responses(
                     metrics.note_model_attempt(result_label, time.monotonic() - started)
                     attempt_recorded = True
                 await _discard_unsent(total - len(out) - len(frame))
+                await _refund(hold.clear())
                 out.extend(await _normalize_terminal(frame))
                 return bytes(out), True
             return bytes(out), False
 
         async def _prepare_forward(emitted: bytes, terminal_done: bool) -> bytes | None:
             """Save the outcome before forwarding and refund on expiry."""
-            nonlocal terminal_forwarded, result_label, unsent
+            nonlocal terminal_forwarded, result_label, unsent, attempt_recorded
             if terminal_done and not await _publish_terminal():
                 result_label = "persist_failed"
                 return None
@@ -1379,6 +1386,8 @@ async def forward_responses(
                 terminal_forwarded = True
                 if result_label == "ok":
                     _record_delivered_success()
+                    metrics.note_model_attempt("ok", time.monotonic() - started)
+                    attempt_recorded = True
             unsent -= len(emitted)
             metrics.BYTES.labels(direction="out").inc(len(emitted))
             return emitted
