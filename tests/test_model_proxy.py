@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 
@@ -50,6 +51,44 @@ def test_healthz(proxy_client: TestClient) -> None:
     r = proxy_client.get("/healthz")
     assert r.status_code == 200
     assert r.json()["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_next_request_uses_a_fresh_socket_when_keepalive_would_stall(
+    proxy_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.model_proxy.main import app
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    closed = asyncio.Event()
+    connections = 0
+    finished = 0
+
+    async def respond(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connections, finished
+        connections += 1
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}")
+            await writer.drain()
+            # The upstream leaves the socket open but ignores requests that reuse it.
+            await reader.read()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            finished += 1
+            if finished == 2:
+                closed.set()
+
+    server = await asyncio.start_server(respond, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with server, app.router.lifespan_context(app):
+        for _ in range(2):
+            response = await app.state.http.get(f"http://127.0.0.1:{port}/v1/responses", timeout=2)
+            assert response.status_code == 200
+    assert connections == 2
+    await asyncio.wait_for(closed.wait(), timeout=2)
 
 
 def test_issue_token_returns_first_use_ttl(proxy_client: TestClient) -> None:

@@ -37,7 +37,13 @@ async def lifespan(app: FastAPI):
     settings = validate_settings()
     store = TokenStore(settings)
     provider = build_provider(settings)
-    client = httpx.AsyncClient(http2=False, follow_redirects=False)
+    # A provider connection can stop answering after the first response. Dial
+    # a fresh socket for the next request while retaining the active pool limit.
+    client = httpx.AsyncClient(
+        http2=False,
+        follow_redirects=False,
+        limits=httpx.Limits(max_connections=100, max_keepalive_connections=0),
+    )
     app.state.settings = settings
     app.state.store = store
     app.state.provider = provider
