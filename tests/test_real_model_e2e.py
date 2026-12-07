@@ -341,7 +341,9 @@ def upstream_key() -> str:
     return key
 
 
+_SYNTHETIC_BYTE_CAP = 1_000_000
 _SYNTHETIC_UPSTREAM = """
+import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 class Handler(BaseHTTPRequestHandler):
@@ -358,6 +360,15 @@ class Handler(BaseHTTPRequestHandler):
             b'data: {"type":"response.failed","response":{"id":"resp_fixture",'
             b'"status":"failed","error":{"code":"' + code + b'","message":"Synthetic provider failure"}}}\\n\\n'
         )
+        if b"Synthetic quota at byte cap" in payload:
+            event = (
+                b'event: response.failed\\n'
+                b'data: {"type":"response.failed","response":{"status":"failed",'
+                b'"error":{"code":"insufficient_quota"}}}\\n\\n'
+            )
+            padding = int(sys.argv[1]) - len(payload) - len(event) - 3
+            assert padding >= 0
+            event = b":" + b" " * padding + b"\\n\\n" + event
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(event)))
@@ -465,6 +476,7 @@ def real_model_stack(request: pytest.FixtureRequest):
                     "-u",
                     "-c",
                     _SYNTHETIC_UPSTREAM,
+                    str(_SYNTHETIC_BYTE_CAP),
                 ]
             )
             assert stub.returncode == 0, stub.stderr[-500:]
@@ -493,8 +505,10 @@ def real_model_stack(request: pytest.FixtureRequest):
             "127.0.0.1::8081",
             "--label",
             f"{E2E_LABEL}={E2E_LABEL_VALUE}",
-            proxy_image,
         ]
+        if synthetic:
+            proxy_argv.extend(["-e", f"PROXY_MAX_BYTES_PER_JOB={_SYNTHETIC_BYTE_CAP}"])
+        proxy_argv.append(proxy_image)
         assert upstream_key not in " ".join(proxy_argv)
         # ARB37-003: register deterministic name before run so cleanup works if create fails mid-flight.
         tracker.containers.append(proxy_name)
@@ -592,7 +606,7 @@ def real_model_stack(request: pytest.FixtureRequest):
             host_lock.release()
 
 
-def _stage_fixture(volume: str, job_id: str, *, retryable: bool = False) -> None:
+def _stage_fixture(volume: str, job_id: str, *, retryable: bool = False, near_byte_cap: bool = False) -> None:
     prompt = (
         f"Return ONLY JSON matching the schema. reviewed_head_sha must be {HEAD_SHA}. "
         "previous_reviewed_head_sha must be null. findings must be []. previous_findings must be []. "
@@ -602,6 +616,8 @@ def _stage_fixture(volume: str, job_id: str, *, retryable: bool = False) -> None
     )
     if retryable:
         prompt = "Synthetic retryable upstream. " + prompt
+    elif near_byte_cap:
+        prompt = "Synthetic quota at byte cap. " + prompt
     job = {
         "model": DEFAULT_MODEL,
         "timeout_seconds": E2E_JOB_TIMEOUT_SECONDS,
@@ -757,12 +773,17 @@ async def test_real_model_review_via_proxy_happy_path(real_model_stack) -> None:
 
 
 @pytest.mark.parametrize("real_model_stack", ["synthetic"], indirect=True)
-@pytest.mark.parametrize(("retryable", "expected_code"), [(False, "CODEX_QUOTA"), (True, "CODEX_UPSTREAM_UNAVAILABLE")])
-def test_pinned_codex_reports_sse_errors_via_launcher(real_model_stack, retryable: bool, expected_code: str) -> None:
+@pytest.mark.parametrize(
+    ("retryable", "near_byte_cap", "expected_code"),
+    [(False, False, "CODEX_QUOTA"), (True, False, "CODEX_UPSTREAM_UNAVAILABLE"), (False, True, "CODEX_QUOTA")],
+)
+def test_pinned_codex_reports_sse_errors_via_launcher(
+    real_model_stack, retryable: bool, near_byte_cap: bool, expected_code: str
+) -> None:
     stack = real_model_stack
     job_id = uuid.uuid4().hex
     stack["tracker"].review_job_ids.append(job_id)
-    _stage_fixture(stack["volume"], job_id, retryable=retryable)
+    _stage_fixture(stack["volume"], job_id, retryable=retryable, near_byte_cap=near_byte_cap)
     request_log = '"POST /v1/responses HTTP/1.1" 200'
     issued = httpx.post(
         f"{stack['proxy_url']}/internal/jobs/{job_id}/token",
@@ -774,15 +795,16 @@ def test_pinned_codex_reports_sse_errors_via_launcher(real_model_stack, retryabl
     token = issued.json()["token"]
     # Keep competing outcomes on the same bearer. The launcher must use
     # Codex's terminal event even if the proxy aggregate favors a rejection.
-    seed = "Synthetic throttling" if retryable else "Synthetic retryable upstream"
-    seeded = httpx.post(
-        f"{stack['proxy_url']}/v1/responses",
-        headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"},
-        json={"model": DEFAULT_MODEL, "input": seed, "stream": True},
-        timeout=30,
-    )
-    assert seeded.status_code == 200
-    assert ("upstream_rate_limit" if retryable else "upstream_5xx") in seeded.text
+    if not near_byte_cap:
+        seed = "Synthetic throttling" if retryable else "Synthetic retryable upstream"
+        seeded = httpx.post(
+            f"{stack['proxy_url']}/v1/responses",
+            headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"},
+            json={"model": DEFAULT_MODEL, "input": seed, "stream": True},
+            timeout=30,
+        )
+        assert seeded.status_code == 200
+        assert ("upstream_rate_limit" if retryable else "upstream_5xx") in seeded.text
     before = _run([docker, "logs", stack["upstream_name"]])
     assert before.returncode == 0
     response = httpx.post(
@@ -800,3 +822,11 @@ def test_pinned_codex_reports_sse_errors_via_launcher(real_model_stack, retryabl
         assert attempts > 1
     else:
         assert attempts == 1
+    if near_byte_cap:
+        outcome = httpx.get(
+            f"{stack['proxy_url']}/internal/jobs/{job_id}/outcome?include_attempts=true",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=30,
+        )
+        assert outcome.status_code == 200
+        assert list(outcome.json()["attempts"].values()) == ["upstream_quota"]

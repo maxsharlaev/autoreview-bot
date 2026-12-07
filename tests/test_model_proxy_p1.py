@@ -346,7 +346,8 @@ def test_output_cap_concurrent_same_job(monkeypatch: pytest.MonkeyPatch) -> None
                     bodies.append(r.content)
                 else:
                     assert r.status_code == 429
-                    assert r.json()["error"] == "byte_limit"
+                    # A sibling may still hold the bytes needed for the error body.
+                    assert r.content in (b"", b'{"error":"byte_limit"}')
             for b in bodies:
                 assert len(b) < 200
             rec = client.app.state.store.resolve(tok)
@@ -976,6 +977,108 @@ def test_overall_timeout_is_visible_while_outcome_checkpoint_is_blocked(
             client.app.state.http = old
 
     assert _read_persisted_job_result("overall-timeout", token, request_id=request_id) == "upstream_timeout"
+
+
+def test_quota_at_byte_cap_uses_original_charge_for_compact_sse(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    import anyio
+    from app.model_proxy.proxy import _COMPACT_SSE, _TRUSTED_SSE
+    from app.model_proxy.tokens import TokenStore
+
+    request = b'{"stream":true}'
+    frame = (
+        b"event: response.failed\n"
+        b'data: {"type":"response.failed","response":{"status":"failed",'
+        b'"error":{"code":"insufficient_quota","message":"private"}}}\n\n'
+    )
+    compact = _COMPACT_SSE["upstream_quota"]
+    assert len(compact) < len(frame) < len(_TRUSTED_SSE["upstream_quota"])
+    cap = len(request) + len(frame)
+    state = tmp_path / "jobs.json"
+    outgoing = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, headers={"content-type": "text/event-stream"}, content=frame)
+        )
+    )
+    with _open_proxy(monkeypatch, PROXY_JOB_STATE_PATH=str(state), PROXY_MAX_BYTES_PER_JOB=str(cap)) as client:
+        old = client.app.state.http
+        client.app.state.http = outgoing
+        token = _issue(client, "compact-quota")
+        try:
+            response = client.post("/v1/responses", headers={"Authorization": f"Bearer {token}"}, content=request)
+            assert response.content == compact
+        finally:
+            anyio.run(outgoing.aclose)
+            client.app.state.http = old
+
+    restored_store = TokenStore(_budget_settings(str(state), max_bytes=cap))
+    restored = restored_store.resolve(token)
+    assert restored is not None
+    assert restored_store.bytes_used(restored) == len(request) + len(compact)
+    assert restored_store.job_results(restored)[0] == "upstream_quota"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_failed_outcome_snapshot_counts_provider_failure_but_not_undelivered_success(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, stream: bool
+) -> None:
+    import anyio
+    from app.model_proxy import metrics, tokens
+    from prometheus_client import REGISTRY
+
+    state = tmp_path / "jobs.json"
+    replace_synced = tokens._replace_synced
+    result = "upstream_5xx" if stream else "ok"
+    checkpoint_failed = threading.Event()
+
+    def replace_snapshot(path, contents):
+        if path == state and f'"last_result": "{result}"' in contents:
+            checkpoint_failed.set()
+            raise OSError("simulated outcome snapshot replacement failure")
+        return replace_synced(path, contents)
+
+    monkeypatch.setattr(tokens, "_replace_synced", replace_snapshot)
+
+    sample = REGISTRY.get_sample_value
+
+    metrics.reset_model_health_for_tests()
+    metrics.note_model_attempt("upstream_read_timeout", 0.01)
+    before_success = sample("model_proxy_last_upstream_success_timestamp_seconds")
+    before_outage = sample("model_proxy_model_attempts_total", {"outcome": "upstream_5xx"})
+    before_ok = sample("model_proxy_model_attempts_total", {"outcome": "ok"})
+    before_local = sample("model_proxy_requests_total", {"result": "persist_failed"})
+    frame = b'event: error\ndata: {"code":"server_error"}\n\n'
+    outgoing = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: (
+                httpx.Response(200, headers={"content-type": "text/event-stream"}, content=frame)
+                if stream
+                else httpx.Response(200, json={"status": "completed", "id": "resp_test", "output": []})
+            )
+        )
+    )
+    with _open_proxy(monkeypatch, PROXY_JOB_STATE_PATH=str(state)) as client:
+        old = client.app.state.http
+        client.app.state.http = outgoing
+        token = _issue(client, "checkpoint-metrics")
+        try:
+            headers = {"Authorization": f"Bearer {token}"}
+            response = client.post("/v1/responses", headers=headers, content=b"{}")
+            assert checkpoint_failed.is_set()
+            assert response.status_code == (200 if stream else 503)
+            assert response.content == b""
+            assert client.get("/internal/jobs/checkpoint-metrics/outcome", headers=headers).json() == {
+                "result": "persist_failed"
+            }
+            assert sample("model_proxy_last_upstream_success_timestamp_seconds") == before_success
+            assert sample("model_proxy_model_attempts_total", {"outcome": "ok"}) == before_ok
+            assert sample("model_proxy_model_attempts_total", {"outcome": "upstream_5xx"}) == before_outage + int(
+                stream
+            )
+            assert sample("model_proxy_requests_total", {"result": "persist_failed"}) == (before_local or 0) + 1
+            assert sample("model_proxy_consecutive_upstream_failures") == 1 + int(stream)
+        finally:
+            anyio.run(outgoing.aclose)
+            client.app.state.http = old
 
 
 @pytest.mark.asyncio
@@ -2301,23 +2404,33 @@ async def test_second_cancel_during_admission_releases_the_slot(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["json_journal", "sse_journal", "5xx_checkpoint", "5xx_headers"])
+@pytest.mark.parametrize("phase", ["json_journal", "sse_journal", "sse_growth", "5xx_checkpoint", "5xx_headers"])
 async def test_cancel_during_generated_error_journal_refunds(
     monkeypatch: pytest.MonkeyPatch, tmp_path, phase: str
 ) -> None:
     """Cancelling twice while a generated error body is journaled returns those bytes."""
+    from app.model_proxy.proxy import _TRUSTED_SSE
     from app.model_proxy.tokens import TokenStore
 
     body = b'{"model":"x"}'
     started = threading.Event()
     release = threading.Event()
-    stream = phase == "sse_journal"
+    stream = phase.startswith("sse_")
+    error_frame = b'event: error\ndata: {"code":"api_error"}\n\n'
+    if phase == "sse_journal":
+        error_frame = b'event: error\ndata: {"code":"api_error","message":"' + b"x" * 256 + b'"}\n\n'
+    growth = len(_TRUSTED_SSE["upstream_5xx"]) - len(error_frame)
     real_append = TokenStore.append_journal_line
     real_checkpoint = TokenStore.checkpoint
     blocked = {"done": False}
 
     def block_first(self, seq: int, token_hash: str, delta: int) -> bool:
-        if phase.endswith("_journal") and (delta < 0 if stream else delta > 0) and not blocked["done"]:
+        target = (
+            (phase == "json_journal" and delta > 0)
+            or (phase == "sse_journal" and delta < 0)
+            or (phase == "sse_growth" and delta == growth)
+        )
+        if target and not blocked["done"]:
             blocked["done"] = True
             started.set()
             assert release.wait(3)
@@ -2335,7 +2448,7 @@ async def test_cancel_during_generated_error_journal_refunds(
     class _Down(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
             if stream:
-                frames = b'data: {"type":"response.created"}\n\nevent: error\ndata: {"code":"api_error"}\n\n'
+                frames = b'data: {"type":"response.created"}\n\n' + error_frame
                 return httpx.Response(200, content=frames, headers={"content-type": "text/event-stream"})
             if phase.startswith("5xx_"):
                 return httpx.Response(503, content=b'{"error":"unavailable"}')
@@ -2980,7 +3093,13 @@ async def test_buffered_json_discards_body_when_headers_outlive_request(tmp_path
     content = b'{"output":[]}'
     charged, seq = store.stage_out(rec, len(content))
     assert store.append_journal_line(seq, rec.token_hash, charged)
-    response = BufferedProviderResponse(content, store=store, rec=rec, media_type="application/json")
+    response = BufferedProviderResponse(
+        content,
+        store=store,
+        rec=rec,
+        media_type="application/json",
+        on_body_start=lambda: pytest.fail("discarded response started sending its body"),
+    )
     headers_started = asyncio.Event()
     release_headers = asyncio.Event()
     messages = []

@@ -39,10 +39,19 @@ class LocalProxyRejection(Response):
 class BufferedProviderResponse(Response):
     """A charged provider body awaiting the final bearer check at ASGI send."""
 
-    def __init__(self, content: bytes, *, store: TokenStore, rec: JobTokenRecord, **kwargs) -> None:
+    def __init__(
+        self,
+        content: bytes,
+        *,
+        store: TokenStore,
+        rec: JobTokenRecord,
+        on_body_start: Callable[[], None] | None = None,
+        **kwargs,
+    ) -> None:
         super().__init__(content, **kwargs)
         self._store = store
         self._record = rec
+        self._on_body_start = on_body_start
 
     async def discard(self) -> None:
         body, self.body = self.body, b""
@@ -65,7 +74,10 @@ class BufferedProviderResponse(Response):
                     metrics.REQUESTS.labels(result="expired").inc()
                     # The started response may have a nonzero Content-Length.
                     raise ConnectionAbortedError("job authorization expired during response send")
-                body_started = True
+                if not body_started:
+                    body_started = True
+                    if self._on_body_start is not None:
+                        self._on_body_start()
             await send(message)
 
         try:
@@ -150,6 +162,12 @@ _BYTE_LIMIT_SSE = b'event: error\ndata: {"error":"byte_limit"}\n\n'
 # Codex decodes the JSON type on the wire. A bare error string leaves
 # it waiting for response.completed and turns a quota rejection into a retry.
 # Use fixed error codes/messages and omit provider-controlled text.
+_SSE_ERROR_CODES = {
+    "upstream_5xx": "upstream_5xx",
+    "upstream_quota": "insufficient_quota",
+    "upstream_rate_limit": "rate_limit_exceeded",
+    "upstream_auth": "invalid_api_key",
+}
 _TRUSTED_SSE: dict[str, bytes] = {
     label: b"event: response.failed\ndata: "
     + json.dumps(
@@ -160,12 +178,20 @@ _TRUSTED_SSE: dict[str, bytes] = {
         separators=(",", ":"),
     ).encode()
     + b"\n\n"
-    for label, code in {
-        "upstream_5xx": "upstream_5xx",
-        "upstream_quota": "insufficient_quota",
-        "upstream_rate_limit": "rate_limit_exceeded",
-        "upstream_auth": "invalid_api_key",
-    }.items()
+    for label, code in _SSE_ERROR_CODES.items()
+}
+# Codex reads the JSON type and nested error. Quota is fatal from its code alone.
+_COMPACT_SSE: dict[str, bytes] = {
+    label: b"data:"
+    + json.dumps(
+        {
+            "type": "response.failed",
+            "response": {"error": {"code": code} if label == "upstream_quota" else {"code": code, "message": label}},
+        },
+        separators=(",", ":"),
+    ).encode()
+    + b"\n\n"
+    for label, code in _SSE_ERROR_CODES.items()
 }
 _COMMITTABLE_SSE_ERRORS = frozenset(_TRUSTED_SSE)
 
@@ -952,9 +978,7 @@ async def forward_responses(
             # existing append settlement task, which refunds it on completion.
             return 0, True
 
-    async def _finish(result: str, *, error_kind: str | None = None) -> None:
-        if error_kind:
-            metrics.UPSTREAM_ERRORS.labels(kind=error_kind).inc()
+    def _note_attempt(result: str) -> None:
         elapsed = time.monotonic() - started
         metrics.note_model_attempt(result, elapsed)
         logger.info(
@@ -964,23 +988,30 @@ async def forward_responses(
             int(elapsed * 1000),
             extra={"job_id": rec.job_id, "kind": result},
         )
+
+    async def _finish(result: str, *, error_kind: str | None = None) -> None:
+        if error_kind:
+            metrics.UPSTREAM_ERRORS.labels(kind=error_kind).inc()
+        _note_attempt(result)
         await _publish(result)
 
-    async def _durable_fit(content: bytes, *, count: bool = True) -> bytes:
-        """Charge a generated body via the journal, or return empty when it does not fit."""
+    async def _durable_fit(content: bytes, *, count: bool = True, reserved: int = 0) -> bytes:
+        """Journal the additional bytes a generated body needs."""
         want = len(content)
-        if want == 0 or (settings.job_state_path and _storage_budget() <= 0):
-            return b""
-        taken, seq = store.stage_out(rec, want, exact=True)
-        if taken != want:
-            return b""
-        if seq:
-            try:
-                async with asyncio.timeout(_storage_budget()):
-                    if not await _append_out(store, rec, taken, seq):
-                        return b""
-            except TimeoutError:
+        extra = want - reserved
+        if extra > 0:
+            if settings.job_state_path and _storage_budget() <= 0:
                 return b""
+            taken, seq = store.stage_out(rec, extra, exact=True)
+            if taken != extra:
+                return b""
+            if seq:
+                try:
+                    async with asyncio.timeout(_storage_budget()):
+                        if not await _append_out(store, rec, taken, seq):
+                            return b""
+                except TimeoutError:
+                    return b""
         if count:
             metrics.BYTES.labels(direction="out").inc(want)
         return content
@@ -1230,6 +1261,22 @@ async def forward_responses(
             unsent += len(marker)
             return marker
 
+        async def _normalize_terminal(frame: bytes) -> bytes:
+            nonlocal unsent
+            marker = _trusted_outcome_sse(result_label)
+            if not marker:
+                return frame
+            # Keep the terminal frame's reservation while fitting a safe replacement.
+            replacement = await _durable_fit(marker, count=False, reserved=len(frame))
+            if not replacement:
+                replacement = await _durable_fit(_COMPACT_SSE[result_label], count=False, reserved=len(frame))
+            delta = len(replacement) - len(frame)
+            if delta > 0:
+                unsent += delta
+            else:
+                await _discard_unsent(-delta)
+            return replacement
+
         async def _drain_complete_frames(*, eof: bool = False) -> tuple[bytes, bool]:
             """Transfer complete frames to the send buffer before awaiting I/O."""
             nonlocal unsent
@@ -1244,19 +1291,13 @@ async def forward_responses(
                 if not _apply_terminal():
                     out.extend(frame)
                     continue
-                marker = _trusted_outcome_sse(result_label)
-                discarded = total - len(out)
-                if not marker:
-                    discarded -= len(frame)
-                    out.extend(frame)
-                await _discard_unsent(discarded)
-                if marker:
-                    out.extend(await _reserve_marker(marker))
+                await _discard_unsent(total - len(out) - len(frame))
+                out.extend(await _normalize_terminal(frame))
                 return bytes(out), True
             if eof:
                 seen.flush_eof()
                 if _apply_terminal():
-                    out.extend(await _reserve_marker(_trusted_outcome_sse(result_label)))
+                    out.extend(await _normalize_terminal(b""))
                     return bytes(out), True
             return bytes(out), False
 
@@ -1264,7 +1305,9 @@ async def forward_responses(
             """Save the outcome before forwarding and refund on expiry."""
             nonlocal terminal_forwarded, result_label, unsent, attempt_recorded
             if terminal_done and not await _publish_terminal():
-                attempt_recorded = _count_known_rejection()
+                if result_label != "ok":
+                    _note_attempt(result_label)
+                    attempt_recorded = True
                 result_label = "persist_failed"
                 return None
             if not emitted:
@@ -1577,14 +1620,8 @@ async def forward_responses(
 
         data = b"".join(chunks)
         result, _outcome = classify_upstream_status(response.status_code, data)
-        metrics.note_model_attempt(result, time.monotonic() - started)
-        logger.info(
-            "model_proxy outcome job_id=%s kind=%s duration_ms=%s",
-            rec.job_id,
-            result,
-            int((time.monotonic() - started) * 1000),
-            extra={"job_id": rec.job_id, "kind": result},
-        )
+        if result != "ok":
+            _note_attempt(result)
         if not await _publish(result):
             metrics.REQUESTS.labels(result="persist_failed").inc()
             await _publish("persist_failed")
@@ -1598,6 +1635,7 @@ async def forward_responses(
             status_code=response.status_code,
             headers=out_headers,
             media_type=content_type,
+            on_body_start=(lambda: _note_attempt(result)) if result == "ok" else None,
         )
         delivered = True
         return buffered

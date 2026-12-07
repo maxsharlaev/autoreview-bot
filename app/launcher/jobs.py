@@ -108,16 +108,20 @@ def _select_proxy_result(result: object, history: object, request_ids: object, d
     if request_id:
         matched = [attempts[key] for key, observed_id in observed_ids.items() if request_id == observed_id]
         return matched[0] if len(matched) == 1 else ""
-    if fallback in LOCAL_FAILURE_RESULTS:
-        return fallback
 
     def family(label: str) -> str:
         return "outage" if label in _PROXY_UPSTREAM_RESULTS else label
 
     if diagnostic and diagnostic != "disconnect":
-        for observed in reversed(attempts.values()):
-            if family(observed) == diagnostic:
-                return observed
+        matched = [
+            label for label in attempts.values() if label not in LOCAL_FAILURE_RESULTS and family(label) == diagnostic
+        ]
+        # A sibling's local rejection can be displaced only by a unique
+        # provider attempt. Ordinary provider retries can repeat the same failure.
+        if matched and (len(matched) == 1 or fallback not in LOCAL_FAILURE_RESULTS):
+            return matched[-1]
+    if fallback in LOCAL_FAILURE_RESULTS:
+        return fallback
     # A disconnect without a request id is inconclusive when attempts disagree.
     if len({family(label) for label in attempts.values()}) > 1:
         return ""

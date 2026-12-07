@@ -537,6 +537,41 @@ def test_launcher_uses_proxy_outcome_when_terminal_logs_fail(staged, monkeypatch
     assert exc.value.code == "CODEX_UPSTREAM_UNAVAILABLE"
 
 
+@pytest.mark.parametrize(
+    ("terminal", "extra_attempt", "expected_code"),
+    [
+        ("quota exceeded", False, "CODEX_QUOTA"),
+        ("quota exceeded", True, "CODEX_UNAVAILABLE"),
+        ("stream disconnected before completion", False, "CODEX_UNAVAILABLE"),
+        ("quota exceeded, request id: req_limit", False, "CODEX_UNAVAILABLE"),
+    ],
+)
+def test_launcher_matches_unique_quota_diagnostic_before_sibling_limit(
+    staged, monkeypatch, terminal: str, extra_attempt: bool, expected_code: str
+) -> None:
+    from io import BytesIO
+
+    from app.launcher import jobs
+
+    _, job_id, ref = staged
+    attempts = {"1": "upstream_quota", "2": "concurrency_limit"}
+    if extra_attempt:
+        attempts["3"] = "upstream_quota"
+    outcome = {
+        "result": "concurrency_limit",
+        "attempts": attempts,
+        "request_ids": {"1": "req_quota", "2": "req_limit"},
+    }
+    monkeypatch.setattr(jobs.urllib.request, "urlopen", lambda *_a, **_k: BytesIO(json.dumps(outcome).encode()))
+    fake = FakeDocker()
+    fake.wait_code = 1
+    event = {"type": "turn.failed", "error": {"message": terminal}}
+    fake.codex_terminal_stdout = lambda _id: json.dumps(event).encode()
+    with pytest.raises(LauncherJobError) as exc:
+        run_review_job(job_id=job_id, checkout_ref=ref, proxy_token="opr_job_test_token_ok", client=fake)
+    assert exc.value.code == expected_code
+
+
 @pytest.mark.parametrize("client_error_last", [False, True])
 @pytest.mark.parametrize("recorded_id", [True, False])
 def test_terminal_client_rejection_does_not_match_a_sibling_timeout(client_error_last: bool, recorded_id: bool) -> None:
