@@ -299,6 +299,26 @@ describe("Findings", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("retries the bookmarked detail without changing its owner or navigating", async () => {
+    nav.params.set("owner_id", "acme");
+    const detailPath = `${endpoint}?owner_id=acme`;
+    const fetcher = mockApi("viewer");
+    const request = fetcher.getMockImplementation()!;
+    let detailLoads = 0;
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === detailPath && ++detailLoads === 1) {
+        return Response.json({ detail: "Temporarily unavailable" }, { status: 503 });
+      }
+      return request(path, init);
+    });
+    render(<FindingsPage />);
+    expect((await screen.findByRole("alert")).textContent).toContain("Temporarily unavailable");
+    fireEvent.click(screen.getByRole("button", { name: "Retry details" }));
+    expect(await screen.findByText("Private evidence")).toBeTruthy();
+    expect(detailLoads).toBe(2);
+    expect(nav.router.push).not.toHaveBeenCalled();
+  });
+
   it("opens the bookmarked finding after the operator signs in", async () => {
     const originalQuery = nav.params.toString();
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ detail: "Session required" }, { status: 401 })));

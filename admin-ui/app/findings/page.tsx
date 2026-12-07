@@ -82,6 +82,7 @@ function FindingDetails({
 }) {
   const [finding, setFinding] = useState<AdminFindingDetail | null>(null);
   const [loadError, setLoadError] = useState("");
+  const [loadRevision, setLoadRevision] = useState(0);
   const [actionError, setActionError] = useState("");
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -102,7 +103,7 @@ function FindingDetails({
         else setLoadError(error.message);
       });
     return () => controller.abort();
-  }, [id, ownerId, onSessionExpired]);
+  }, [id, ownerId, onSessionExpired, loadRevision]);
 
   async function reloadAfterConflict() {
     setBusy(true);
@@ -154,7 +155,17 @@ function FindingDetails({
         <h2 ref={heading} tabIndex={-1}>{finding?.title ?? "Finding details"}</h2>
         <Link href={closeHref}>Close details</Link>
       </div>
-      {loadError && <p role="alert" className="error">Could not load finding: {loadError}</p>}
+      {loadError && (
+        <div>
+          <p role="alert" className="error">Could not load finding: {loadError}</p>
+          <button type="button" className="secondary" onClick={() => {
+            setLoadError("");
+            setLoadRevision((previous) => previous + 1);
+          }}>
+            Retry details
+          </button>
+        </div>
+      )}
       {!finding && !loadError && <p role="status" className="muted">Loading finding…</p>}
       {finding && (
         <>
