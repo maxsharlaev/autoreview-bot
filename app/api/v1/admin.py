@@ -536,7 +536,7 @@ async def list_findings(
     _: AdminPrincipalDep,
     owner_id: Annotated[str | None, Query()] = None,
     repo: Annotated[str | None, Query(description="Repository full_name")] = None,
-    pr: Annotated[int | None, Query(ge=1, description="Pull request number")] = None,
+    pr: Annotated[int | None, Query(ge=1, le=2_147_483_647, description="Pull request number")] = None,
     status: Annotated[list[str] | None, Query()] = None,
     severity: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=_MAX_LIMIT)] = _DEFAULT_LIMIT,

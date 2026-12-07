@@ -19,6 +19,7 @@ import {
 } from "@/lib/api";
 
 const PAGE_SIZE = 50;
+const MAX_PR_NUMBER = 2_147_483_647;
 const OPEN_STATUSES = ["open", "needs_human", "still_open"];
 const STATUSES = {
   open: "Open",
@@ -45,10 +46,10 @@ function findingsHref(params: URLSearchParams): string {
   return params.size ? `/findings/?${params}` : "/findings/";
 }
 
-function positiveInteger(value: string | null): string {
+function positiveInteger(value: string | null, max = Number.MAX_SAFE_INTEGER): string {
   if (!value || !/^\d+$/.test(value)) return "";
   const number = Number(value);
-  return Number.isSafeInteger(number) && number > 0 ? String(number) : "";
+  return Number.isSafeInteger(number) && number > 0 && number <= max ? String(number) : "";
 }
 
 function PullLink({ finding }: { finding: AdminFindingItem }) {
@@ -84,6 +85,7 @@ function FindingDetails({
   const [actionError, setActionError] = useState("");
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
+  const [stale, setStale] = useState(false);
   const [confirmation, setConfirmation] = useState("");
   const heading = useRef<HTMLHeadingElement>(null);
 
@@ -102,8 +104,23 @@ function FindingDetails({
     return () => controller.abort();
   }, [id, ownerId, onSessionExpired]);
 
+  async function reloadAfterConflict() {
+    setBusy(true);
+    try {
+      setFinding(await getFinding(id, ownerId));
+      setStale(false);
+      onStatusChange();
+      setActionError("This finding changed. Review its current status before trying again.");
+    } catch (error) {
+      if (isSessionExpired(error)) onSessionExpired();
+      else setActionError("This finding changed. Reload its details before trying again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function updateStatus(action: FindingSuppression | "reopen") {
-    if (!finding) return;
+    if (!finding || stale) return;
     setBusy(true);
     setActionError("");
     setConfirmation("");
@@ -119,14 +136,8 @@ function FindingDetails({
       if (isSessionExpired(error)) {
         onSessionExpired();
       } else if (error instanceof AdminApiError && error.status === 409) {
-        try {
-          setFinding(await getFinding(id, ownerId));
-          onStatusChange();
-          setActionError("This finding changed. Review its current status before trying again.");
-        } catch (refreshError) {
-          if (isSessionExpired(refreshError)) onSessionExpired();
-          else setActionError("This finding changed. Reopen its details before trying again.");
-        }
+        setStale(true);
+        await reloadAfterConflict();
       } else {
         setActionError(error instanceof Error ? error.message : "Could not update finding status.");
       }
@@ -168,21 +179,26 @@ function FindingDetails({
                 <>
                   <label className="field-label">
                     Reason (optional)
-                    <textarea value={reason} onChange={(event) => setReason(event.target.value)} maxLength={1000} />
+                    <textarea value={reason} onChange={(event) => setReason(event.target.value)} maxLength={1000} disabled={busy} />
                   </label>
                   <div className="findings-buttons">
-                    <button type="button" className="secondary" disabled={busy} onClick={() => updateStatus("false_positive")}>
+                    <button type="button" className="secondary" disabled={busy || stale} onClick={() => updateStatus("false_positive")}>
                       Mark false positive
                     </button>
-                    <button type="button" className="secondary" disabled={busy} onClick={() => updateStatus("accepted")}>
+                    <button type="button" className="secondary" disabled={busy || stale} onClick={() => updateStatus("accepted")}>
                       Accept risk
                     </button>
                   </div>
                 </>
               )}
               {suppressed && (
-                <button type="button" className="secondary" disabled={busy} onClick={() => updateStatus("reopen")}>
+                <button type="button" className="secondary" disabled={busy || stale} onClick={() => updateStatus("reopen")}>
                   Reopen finding
+                </button>
+              )}
+              {stale && (
+                <button type="button" className="secondary" disabled={busy} onClick={reloadAfterConflict}>
+                  Reload details
                 </button>
               )}
             </div>
@@ -209,7 +225,9 @@ function FindingsPageContent() {
 
   const repo = search.get("repo") ?? "";
   const ownerId = search.get("owner_id") ?? "";
-  const pr = positiveInteger(search.get("pr"));
+  const rawPr = search.get("pr") ?? "";
+  const pr = positiveInteger(rawPr, MAX_PR_NUMBER);
+  const invalidPr = Boolean(rawPr && !pr);
   const severity = SEVERITIES.find((value) => value === search.get("severity")) ?? "";
   const status = STATUS_FILTERS.find((value) => value === search.get("status")) ?? "open";
   const offset = Number(positiveInteger(search.get("offset")));
@@ -259,7 +277,7 @@ function FindingsPageContent() {
   }, [sessionExpired, returnQuery, router]);
 
   useEffect(() => {
-    if (!me || sessionExpired) return;
+    if (!me || sessionExpired || invalidPr) return;
     const controller = new AbortController();
     getFindings(queryString, controller.signal)
       .then((data) => {
@@ -271,15 +289,16 @@ function FindingsPageContent() {
         else setResult({ key: loadKey, error: error.message || "Request failed." });
       });
     return () => controller.abort();
-  }, [me, loadKey, queryString, sessionExpired, expireSession]);
+  }, [me, loadKey, queryString, sessionExpired, expireSession, invalidPr]);
 
   function applyFilters(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     const params = new URLSearchParams();
     for (const field of ["repo", "owner_id", "pr", "severity", "status"]) {
-      const value = String(form.get(field) ?? "").trim();
-      if (field === "pr" && value && !positiveInteger(value)) continue;
+      const rawValue = String(form.get(field) ?? "").trim();
+      const value = field === "pr" ? positiveInteger(rawValue, MAX_PR_NUMBER) : rawValue;
+      if (field === "pr" && rawValue && !value) return;
       if (value && !(field === "status" && value === "open")) params.set(field, value);
     }
     router.push(findingsHref(params));
@@ -303,7 +322,7 @@ function FindingsPageContent() {
 
   return (
     <Shell user={me} pageTitle="Findings">
-      <form className="toolbar findings-filters" key={filterKey} onSubmit={applyFilters}>
+      <form className="toolbar findings-filters" key={`${filterKey}:${rawPr}`} onSubmit={applyFilters}>
         <label className="field-label">
           Repository
           <input type="text" name="repo" defaultValue={repo} placeholder="owner/repo" />
@@ -314,7 +333,7 @@ function FindingsPageContent() {
         </label>
         <label className="field-label">
           PR number
-          <input type="number" name="pr" min={1} step={1} defaultValue={pr} />
+          <input type="number" name="pr" min={1} max={MAX_PR_NUMBER} step={1} defaultValue={rawPr} />
         </label>
         <label className="field-label">
           Severity
@@ -346,7 +365,8 @@ function FindingsPageContent() {
           onSessionExpired={expireSession}
         />
       )}
-      {error && (
+      {invalidPr && <p className="error" role="alert">PR number must be an integer from 1 to {MAX_PR_NUMBER}.</p>}
+      {!invalidPr && error && (
         <div className="card">
           <p role="alert" className="error">Could not load findings: {error}</p>
           <button type="button" className="secondary" onClick={() => setRevision((previous) => previous + 1)}>
@@ -354,8 +374,8 @@ function FindingsPageContent() {
           </button>
         </div>
       )}
-      {!page && !error && <p role="status" className="muted">Loading findings…</p>}
-      {page && (
+      {!invalidPr && !page && !error && <p role="status" className="muted">Loading findings…</p>}
+      {!invalidPr && page && (
         <>
           {page.items.length ? (
             <div className="table-container findings-table">

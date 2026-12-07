@@ -215,6 +215,57 @@ describe("Findings", () => {
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
   });
 
+  it("blocks stale actions after a failed reload and retains the reason draft", async () => {
+    const fetcher = mockApi("admin", 1, true);
+    const request = fetcher.getMockImplementation()!;
+    let detailReads = 0;
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === endpoint && ++detailReads === 2) {
+        return Response.json({ detail: "Temporary failure" }, { status: 500 });
+      }
+      return request(path, init);
+    });
+    render(<FindingsPage />);
+    const button = await screen.findByRole<HTMLButtonElement>("button", { name: "Accept risk" });
+    const reason = screen.getByLabelText<HTMLTextAreaElement>("Reason (optional)");
+    fireEvent.change(reason, { target: { value: "Preserve this draft" } });
+    fireEvent.click(button);
+
+    expect((await screen.findByRole("alert")).textContent).toContain("Reload its details");
+    expect(button.disabled).toBe(true);
+    expect(reason.value).toBe("Preserve this draft");
+    fireEvent.click(await screen.findByRole("button", { name: "Reload details" }));
+    expect(await screen.findByText("Reason: Already reviewed")).toBeTruthy();
+    expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
+  });
+
+  it("disables editing the submitted reason while a save is in flight", async () => {
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => { release = resolve; });
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === `${endpoint}/suppress`) await wait;
+      return request(path, init);
+    });
+    render(<FindingsPage />);
+    const button = await screen.findByRole("button", { name: "Accept risk" });
+    const reason = screen.getByLabelText<HTMLTextAreaElement>("Reason (optional)");
+    fireEvent.change(reason, { target: { value: "Submitted reason" } });
+    fireEvent.click(button);
+    expect(reason.disabled).toBe(true);
+    release();
+    expect(await screen.findByText("Reason: Submitted reason")).toBeTruthy();
+  });
+
+  it("flags an out-of-range PR filter rather than loading a wider list", async () => {
+    nav.params = new URLSearchParams("repo=acme%2Frepo&pr=2147483648");
+    const fetcher = mockApi("viewer");
+    render(<FindingsPage />);
+    expect((await screen.findByRole("alert")).textContent).toContain("2147483647");
+    expect(fetcher.mock.calls.some(([path]) => path.startsWith("/api/v1/admin/findings?"))).toBe(false);
+  });
+
   it("clears a previous failure when returning to the same list query succeeds", async () => {
     nav.params = new URLSearchParams();
     const fetcher = mockApi();
