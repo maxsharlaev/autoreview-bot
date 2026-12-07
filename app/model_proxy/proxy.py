@@ -66,11 +66,16 @@ class _BufferedProviderResponse(Response):
             if message["type"] != "http.response.body":
                 await send(message)
                 return
-            if not self._store.still_valid(self._rec):
+            wait = _token_remaining(self._rec)
+            try:
+                if wait <= 0 or not self._store.still_valid(self._rec):
+                    raise TimeoutError("expired")
+                async with asyncio.timeout(wait):
+                    await _race_primary_or_invalidated(send(message), self._rec, wait)
+            except TimeoutError as exc:
                 metrics.REQUESTS.labels(result="expired").inc()
                 # The headers are already sent and can advertise a nonzero body length.
-                raise ConnectionAbortedError("job authorization expired during response send")
-            await send(message)
+                raise ConnectionAbortedError("job authorization expired during response send") from exc
             metrics.REQUESTS.labels(result="ok" if self.status_code < 400 else "upstream_status").inc()
             metrics.ACTIVE_JOBS.set(self._store.active_job_count())
 
@@ -264,6 +269,7 @@ async def _race_primary_or_invalidated[T](
     ``Task.result()``.
     """
     if rec.invalidated.is_set():
+        primary.close()
         raise TimeoutError("expired")
 
     primary_task: asyncio.Task[T] = asyncio.create_task(primary)  # type: ignore[arg-type]

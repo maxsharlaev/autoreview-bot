@@ -54,23 +54,33 @@ def test_healthz(proxy_client: TestClient) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["before_headers", "after_headers"])
+@pytest.mark.parametrize("phase", ["before_headers", "after_headers", "during_body", "during_revocation"])
 async def test_buffered_response_is_not_sent_after_token_expiry(proxy_env: dict[str, str], phase: str) -> None:
     from app.model_proxy.main import app
 
     provider_body = b'{"id":"resp-test","status":"completed"}'
     sent_bodies: list[bytes] = []
+    body_blocked = False
 
     async def upstream(_: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=provider_body, headers={"content-type": "application/json"})
 
     async def check_at_response_boundary(scope, receive, send):
         async def observe(message):
+            nonlocal body_blocked
             if message["type"] == "http.response.body":
+                if phase in {"during_body", "during_revocation"}:
+                    body_blocked = True
+                    if phase == "during_revocation":
+                        store.issue(job_id=issued.job_id, timeout_seconds=60)
+                    await asyncio.Event().wait()
                 sent_bodies.append(message.get("body", b""))
             await send(message)
-            if phase == "after_headers" and message["type"] == "http.response.start":
-                record.expires_at = 0
+            if message["type"] == "http.response.start":
+                if phase == "after_headers":
+                    record.expires_at = 0
+                elif phase == "during_body":
+                    record.expires_at = time.time() + 0.2
 
         await app(scope, receive, observe)
 
@@ -99,7 +109,11 @@ async def test_buffered_response_is_not_sent_after_token_expiry(proxy_env: dict[
                     assert response.json() == {"error": "expired"}
                 else:
                     with pytest.raises(ConnectionAbortedError):
-                        await client.post("/v1/responses", headers=headers, json={"model": "test"})
+                        await asyncio.wait_for(
+                            client.post("/v1/responses", headers=headers, json={"model": "test"}), timeout=3
+                        )
+                    assert not sent_bodies
+            assert body_blocked == (phase in {"during_body", "during_revocation"})
             assert provider_body not in sent_bodies
         finally:
             app.state.http = original_client
