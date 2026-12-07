@@ -34,6 +34,7 @@ from app.model_proxy.tokens import (
     LOCAL_FAILURE_RESULTS,
     load_attempt_request_ids,
     load_attempt_results,
+    read_job_snapshot,
     valid_proxy_request_id,
 )
 from app.services.codex_runner import codex_provider_diagnostic, codex_terminal_message, codex_terminal_request_id
@@ -155,7 +156,7 @@ def _read_persisted_job_result(job_id: str, proxy_token: str, *, diagnostic: str
     if not path or not token.startswith("opr_job_"):
         return ""
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        data = json.loads(read_job_snapshot(Path(path)))
     except (OSError, json.JSONDecodeError, UnicodeError, ValueError):
         return ""
     if not isinstance(data, dict):

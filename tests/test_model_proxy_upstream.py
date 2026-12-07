@@ -309,6 +309,39 @@ class _PoolTimeoutTransport(httpx.AsyncBaseTransport):
         raise httpx.PoolTimeout("pool")
 
 
+@pytest.mark.asyncio
+async def test_next_request_uses_a_fresh_socket_when_keepalive_would_stall() -> None:
+    from app.model_proxy.upstream_client import open_upstream_client
+
+    connections = 0
+    finished = []
+
+    async def respond(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connections
+        connections += 1
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}")
+            await writer.drain()
+            # This endpoint answers only the first request on each socket.
+            await reader.read()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            finished.append(None)
+
+    server = await asyncio.start_server(respond, "127.0.0.1", 0)
+    host, port = server.sockets[0].getsockname()[:2]
+    async with server, open_upstream_client() as client:
+        for _ in range(2):
+            response = await client.get(f"http://{host}:{port}/v1/responses", timeout=1)
+            assert response.status_code == 200
+    assert connections == 2
+    async with asyncio.timeout(2):
+        while len(finished) != 2:
+            await asyncio.sleep(0.01)
+
+
 def test_pool_timeout_keeps_the_upstream_client(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ordinary pool saturation is backpressure, not a reason to open another pool."""
     metrics.reset_model_health_for_tests()
@@ -1786,6 +1819,76 @@ async def test_preserves_confirmed_provider_outcome_on_cancel(
             assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == streak
             metrics.note_model_attempt("upstream_read_timeout", 0.01)
             assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == streak + 1
+        finally:
+            await outgoing.aclose()
+            client.app.state.http = old
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("idle_timeout", "cancel_cleanup"), [(False, False), (True, True)])
+async def test_sse_read_failure_counts_before_upstream_close(
+    monkeypatch: pytest.MonkeyPatch, idle_timeout: bool, cancel_cleanup: bool
+) -> None:
+    metrics.reset_model_health_for_tests()
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    metrics.note_model_attempt("upstream_read_timeout", 0.01)
+    before = _sample(metrics.MODEL_ATTEMPTS, outcome="timeout")
+    close_started = asyncio.Event()
+    release_close = asyncio.Event()
+
+    class _Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if not idle_timeout:
+                raise httpx.ReadTimeout("provider read timed out")
+            await asyncio.Event().wait()
+            yield b""
+
+        async def aclose(self) -> None:
+            close_started.set()
+            await release_close.wait()
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.content == b'{"recover":true}':
+            return httpx.Response(200, json={"id": "resp_ok", "status": "completed", "output": []})
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_Body())
+
+    outgoing = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    with _open_proxy(monkeypatch, PROXY_STREAM_IDLE_TIMEOUT_SECONDS="0.2") as client:
+        old = client.app.state.http
+        client.app.state.http = outgoing
+        token = _issue(client, "blocked-close")
+        recovery_token = _issue(client, "overlapping-recovery")
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://test") as ac:
+                headers = {"Authorization": f"Bearer {token}"}
+                failed = asyncio.create_task(ac.post("/v1/responses", headers=headers, content=b"{}"))
+                try:
+                    await asyncio.wait_for(close_started.wait(), timeout=3)
+                    assert _sample(metrics.MODEL_ATTEMPTS, outcome="timeout") == before + 1
+                    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 3
+                    if cancel_cleanup:
+                        failed.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await failed
+                    else:
+                        recovered = await ac.post(
+                            "/v1/responses",
+                            headers={"Authorization": f"Bearer {recovery_token}"},
+                            content=b'{"recover":true}',
+                        )
+                        assert recovered.status_code == 200
+                        release_close.set()
+                        assert (await asyncio.wait_for(failed, timeout=3)).content == b""
+                    assert _sample(metrics.MODEL_ATTEMPTS, outcome="timeout") == before + 1
+                    assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == (3 if cancel_cleanup else 0)
+                    outcome = await ac.get("/internal/jobs/blocked-close/outcome", headers=headers)
+                    assert outcome.json() == {"result": "idle_timeout" if idle_timeout else "upstream_read_timeout"}
+                finally:
+                    release_close.set()
+                    if not failed.done():
+                        failed.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await failed
         finally:
             await outgoing.aclose()
             client.app.state.http = old

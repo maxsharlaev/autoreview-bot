@@ -160,6 +160,24 @@ class TokenPersistError(RuntimeError):
     """The job-state file was not replaced. Do not hand out the new bearer."""
 
 
+def _rollback_path(snapshot: Path) -> Path:
+    return snapshot.with_name(snapshot.name + ".rollback")
+
+
+def read_job_snapshot(snapshot: Path) -> str:
+    """Read the last committed snapshot, including an interrupted replacement."""
+    try:
+        candidate = snapshot.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        candidate = None
+    try:
+        return _rollback_path(snapshot).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if candidate is None:
+            raise FileNotFoundError(snapshot) from None
+        return candidate
+
+
 def _sync_parent(path: Path) -> None:
     """Commit directory entry changes on POSIX filesystems."""
     if os.name != "nt":
@@ -262,7 +280,7 @@ class TokenStore:
         if not path:
             return
         try:
-            raw = Path(path).read_text(encoding="utf-8")
+            raw = read_job_snapshot(Path(path))
             data = json.loads(raw)
         except FileNotFoundError:
             return
@@ -455,6 +473,7 @@ class TokenStore:
         snapshot already includes (security / resource-limits).
         """
         dest = Path(path)
+        rollback = _rollback_path(dest)
         paths = self._journal_paths()
         if paths is None:
             return True
@@ -470,17 +489,24 @@ class TokenStore:
                 if seq < self._snapshot_seq:
                     return seq <= self._durable_snapshot_seq
                 dest.parent.mkdir(parents=True, exist_ok=True)
+                previous = self._committed_snapshot if self._committed_snapshot is not None else "{}"
+                _replace_synced(rollback, previous)
+                _sync_parent(rollback)
                 _replace_synced(dest, serialized)
                 self._snapshot_seq = seq
                 # The rename is visible before the directory commits. Fence
                 # authorization if the durability of the new snapshot is unknown.
                 try:
                     _sync_parent(dest)
+                    rollback.unlink()
+                    _sync_parent(rollback)
                 except OSError:
                     self._uncertain_snapshot.set()
-                    # A process restart can see the rejected rename even if
-                    # the directory never synced. Restore the previous image
-                    # before reporting failure. Its journal is still intact.
+                    # Keep a recoverable image even if restoring jobs.json
+                    # also fails. No journal entries have been compacted.
+                    if not rollback.exists():
+                        _replace_synced(rollback, previous)
+                        _sync_parent(rollback)
                     if self._committed_snapshot is None:
                         dest.unlink()
                     else:

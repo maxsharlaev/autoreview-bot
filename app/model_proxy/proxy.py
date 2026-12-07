@@ -1189,23 +1189,17 @@ async def forward_responses(
     async def _next_chunk(aiter: AsyncIterator[bytes]) -> bytes | None:
         """Wait for next upstream chunk; revoke interrupts even when upstream is silent."""
         if not store.still_valid(rec):
-            await _close_upstream()
             return None
         remaining = _remaining(overall_deadline)
         token_left = _token_remaining(rec)
         if remaining <= 0:
-            await _close_upstream()
-            # Close can outlast the token. Do not report a plain overall timeout
-            # after the job has already expired (security / authorization).
             if rec.invalidated.is_set() or not store.still_valid(rec) or _token_remaining(rec) <= 0:
                 raise TimeoutError("expired")
             raise TimeoutError("overall")
         if token_left <= 0 or rec.invalidated.is_set():
-            await _close_upstream()
             raise TimeoutError("expired")
         wait = min(idle, remaining, token_left)
         if wait <= 0:
-            await _close_upstream()
             if rec.invalidated.is_set() or not store.still_valid(rec) or _token_remaining(rec) <= 0:
                 raise TimeoutError("expired")
             raise TimeoutError("overall")
@@ -1214,14 +1208,12 @@ async def forward_responses(
         except StopAsyncIteration:
             return None
         except TimeoutError as exc:
-            await _close_upstream()
             if rec.invalidated.is_set() or not store.still_valid(rec) or _token_remaining(rec) <= 0:
                 raise TimeoutError("expired") from exc
             if _remaining(overall_deadline) <= 0 or wait < idle:
                 raise TimeoutError("overall") from exc
             raise TimeoutError("idle") from exc
         if not store.still_valid(rec):
-            await _close_upstream()
             return None
         return chunk
 
@@ -1263,6 +1255,13 @@ async def forward_responses(
         # A known non-2xx status was already counted when the body did not fit.
         attempt_recorded = False
         confirmed_failure = False
+
+        def _confirm_failure() -> None:
+            nonlocal confirmed_failure, attempt_recorded
+            confirmed_failure = True
+            if not attempt_recorded:
+                metrics.note_model_attempt(result_label, time.monotonic() - started)
+                attempt_recorded = True
 
         def _apply_terminal() -> bool:
             """Commit a finished terminal frame into ``result_label``.
@@ -1348,7 +1347,7 @@ async def forward_responses(
 
         async def _drain_complete_frames(*, eof: bool = False) -> tuple[bytes, bool]:
             """Transfer complete frames to the send buffer before awaiting I/O."""
-            nonlocal unsent, confirmed_failure, attempt_recorded
+            nonlocal unsent
             out = bytearray()
             frames = hold.take_frames(eof=eof)
             total = sum(map(len, frames))
@@ -1361,9 +1360,7 @@ async def forward_responses(
                     out.extend(frame)
                     continue
                 if result_label != "ok":
-                    confirmed_failure = True
-                    metrics.note_model_attempt(result_label, time.monotonic() - started)
-                    attempt_recorded = True
+                    _confirm_failure()
                 await _discard_unsent(total - len(out) - len(frame))
                 await _refund(hold.clear())
                 out.extend(await _normalize_terminal(frame))
@@ -1396,94 +1393,51 @@ async def forward_responses(
             while True:
                 try:
                     chunk = await _next_chunk(aiter)
-                except TimeoutError as exc:
-                    kind = str(exc) or "timeout"
-                    # An expired job token must not release bytes still in the
-                    # hold, including a frame that eof would otherwise finish
-                    # (security / authorization). Idle and overall timeouts
-                    # still flush a completed frame.
-                    # Revalidate before every timeout flush. An overall timeout
-                    # can be raised after close, once the token has expired.
+                except (TimeoutError, httpx.HTTPError) as exc:
+                    # Check the authorization and any final complete frame
+                    # before selecting a failure for an interrupted read.
+                    kind = str(exc) if isinstance(exc, TimeoutError) else ""
                     if kind == "expired" or not store.still_valid(rec):
                         result_label = "expired"
                         return
                     emitted, terminal_done = await _drain_complete_frames(eof=True)
+                    if not terminal_done:
+                        if isinstance(exc, httpx.HTTPError):
+                            error, _kind, _status_code, metric_kind = classify_transport(exc)
+                        elif kind == "idle":
+                            error, metric_kind = "idle_timeout", "idle_timeout"
+                        else:
+                            error, metric_kind = "upstream_timeout", "timeout"
+                        metrics.UPSTREAM_ERRORS.labels(kind=metric_kind).inc()
+                        if stream_open:
+                            result_label = error
+                        _confirm_failure()
+                    if isinstance(exc, TimeoutError):
+                        # Closing may outlast the bearer. Keep buffered bytes
+                        # private and retain the failure already observed.
+                        await _close_upstream()
+                        if not store.still_valid(rec):
+                            result_label = "expired"
+                            return
                     forwarded = await _prepare_forward(emitted, terminal_done)
-                    if forwarded is None:
-                        return
                     if forwarded:
                         yield forwarded
-                    if terminal_done:
-                        return
-                    if _apply_terminal():
-                        return
-                    # The HTTP status already classified a rejection. A stall is
-                    # recorded on its own counter and must not replace that
-                    # outcome with a connectivity failure.
-                    if kind == "idle":
-                        metrics.UPSTREAM_ERRORS.labels(kind="idle_timeout").inc()
-                        if stream_open:
-                            result_label = "idle_timeout"
-                    elif kind == "expired":
-                        result_label = "expired"
-                    else:
-                        metrics.UPSTREAM_ERRORS.labels(kind="timeout").inc()
-                        if stream_open:
-                            result_label = "upstream_timeout"
-                    return
-                except httpx.HTTPError as exc:
-                    # A reset can win the read race after the token's wall-clock
-                    # deadline. Do not eof-flush the hold in that case.
-                    if not store.still_valid(rec):
-                        result_label = "expired"
-                        return
-                    emitted, terminal_done = await _drain_complete_frames(eof=True)
-                    forwarded = await _prepare_forward(emitted, terminal_done)
-                    if forwarded is None:
-                        return
-                    if forwarded:
-                        yield forwarded
-                    if terminal_done:
-                        return
-                    if _apply_terminal():
-                        return
-                    # Headers were already sent, so the HTTP status cannot change.
-                    # The metric still keeps the transport cause (read timeout versus reset).
-                    # A known non-2xx rejection stays that outcome (auth stall).
-                    error, _kind, _status_code, metric_kind = classify_transport(exc)
-                    metrics.UPSTREAM_ERRORS.labels(kind=metric_kind).inc()
-                    if stream_open:
-                        result_label = error
-                    logger.info(
-                        "model_proxy upstream error kind=%s job_id=%s",
-                        type(exc).__name__,
-                        rec.job_id,
-                    )
                     return
                 if chunk is None:
-                    # ``_next_chunk`` returns None when the token is already
-                    # dead. That is not a clean upstream EOF: drop the hold
-                    # instead of flushing it (security / authorization).
                     if not store.still_valid(rec):
                         result_label = "expired"
                         return
                     emitted, terminal_done = await _drain_complete_frames(eof=True)
+                    if not terminal_done:
+                        if result_label == "stream_disconnect":
+                            if seen.client_error:
+                                result_label = "upstream_status"
+                            else:
+                                metrics.UPSTREAM_ERRORS.labels(kind="stream_disconnect").inc()
+                        _confirm_failure()
                     forwarded = await _prepare_forward(emitted, terminal_done)
-                    if forwarded is None:
-                        return
                     if forwarded:
                         yield forwarded
-                    if terminal_done:
-                        return
-                    if not store.still_valid(rec):
-                        result_label = "expired"
-                    elif not _apply_terminal():
-                        if seen.client_error and result_label == "stream_disconnect":
-                            # A finished generic SSE error is a client rejection,
-                            # not a broken provider stream (AR51-062).
-                            result_label = "upstream_status"
-                        elif result_label == "stream_disconnect":
-                            metrics.UPSTREAM_ERRORS.labels(kind="stream_disconnect").inc()
                     return
                 if not chunk:
                     continue

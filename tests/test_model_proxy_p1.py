@@ -3190,8 +3190,8 @@ def test_job_checkpoint_keeps_journal_if_snapshot_directory_sync_fails(
     before = journal.read_bytes()
 
     def refuse_snapshot_sync(target: Path) -> None:
-        assert target == path
-        raise OSError("directory sync failed")
+        if target == path:
+            raise OSError("directory sync failed")
 
     with monkeypatch.context() as patch:
         patch.setattr(tokens, "_sync_parent", refuse_snapshot_sync)
@@ -3203,8 +3203,9 @@ def test_job_checkpoint_keeps_journal_if_snapshot_directory_sync_fails(
 
 
 @pytest.mark.parametrize("operation", ["replacement", "admission", "upload"])
+@pytest.mark.parametrize("restore_fails", [False, True])
 def test_job_state_acknowledgment_requires_durable_directory_entry(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, operation: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, operation: str, restore_fails: bool
 ) -> None:
     from app.model_proxy import tokens
 
@@ -3217,29 +3218,44 @@ def test_job_state_acknowledgment_requires_durable_directory_entry(
     if operation == "upload":
         assert store.begin_request(rec) is None
     previous_snapshot = path.read_bytes()
+    replace_synced = tokens._replace_synced
+    restore_attempted = False
 
-    def fail_sync(_path: Path) -> None:
-        raise OSError("directory write failed")
+    def fail_sync(target: Path) -> None:
+        if target == path:
+            raise OSError("directory write failed")
+
+    def restore_or_fail(target: Path, contents: str) -> None:
+        nonlocal restore_attempted
+        if target == path and contents.encode() == previous_snapshot:
+            restore_attempted = True
+            if restore_fails:
+                raise OSError("restore write failed")
+        replace_synced(target, contents)
 
     with monkeypatch.context() as patch:
         patch.setattr(tokens, "_sync_parent", fail_sync)
+        patch.setattr(tokens, "_replace_synced", restore_or_fail)
         if operation == "replacement":
             with pytest.raises(tokens.TokenPersistError):
                 store.issue(job_id="existing", timeout_seconds=60)
         elif operation == "admission":
             assert store.begin_request(rec) == "persist_failed"
         else:
-            assert store.record_bytes_in(rec, 1) == "persist_failed"
+            assert store.record_bytes_in(rec, 99) == "persist_failed"
         assert store.resolve(original.token) is None
         assert not store.still_valid(rec)
         assert store.begin_request(rec) == "persist_failed"
         assert store.record_bytes_in(rec, 1) == "persist_failed"
 
-    # The original snapshot is restored before reporting the failed commit.
-    assert path.read_bytes() == previous_snapshot
-    restored = tokens.TokenStore(settings).resolve(original.token)
+    assert restore_attempted
+    assert (path.read_bytes() != previous_snapshot) is restore_fails
+    restarted = tokens.TokenStore(settings)
+    restored = restarted.resolve(original.token)
     assert restored is not None
     assert restored.req_count == int(operation == "upload") and restored.bytes_in == 0
+    # The rollback is recoverable before any successful corrective write.
+    assert tokens.read_job_snapshot(path).encode() == previous_snapshot
     assert store.checkpoint()
     assert store.resolve(original.token) is rec
 
