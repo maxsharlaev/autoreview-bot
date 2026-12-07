@@ -1673,6 +1673,89 @@ async def test_stream_cancel_after_headers_is_not_success(monkeypatch: pytest.Mo
     assert _sample(metrics.LAST_UPSTREAM_SUCCESS) == last_success
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "cancel_at", "result"),
+    [(200, "terminal", "ok"), (401, "headers", "upstream_auth"), (401, "read", "upstream_auth")],
+)
+async def test_stream_preserves_confirmed_outcome_on_cancel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, status: int, cancel_at: str, result: str
+) -> None:
+    metrics.reset_model_health_for_tests()
+    metrics.note_model_attempt("upstream_connect_timeout", 0.01)
+    metrics.note_model_attempt("upstream_read_timeout", 0.01)
+    before = _sample(metrics.MODEL_ATTEMPTS, outcome=result)
+    cancelled_before = _sample(metrics.REQUESTS, result="cancelled")
+    entered = asyncio.Event()
+
+    frame = (
+        b'event: response.completed\rdata: {"type":"response.completed",'
+        b'"response":{"id":"resp_cr","status":"completed","output":[]}}\r\r'
+    )
+
+    class _Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if cancel_at == "read":
+                entered.set()
+                await asyncio.Event().wait()
+            yield frame + b":unfinished keepalive"
+            await asyncio.Event().wait()
+
+    outgoing = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                status, headers={"content-type": "text/event-stream", "x-request-id": "req_known"}, stream=_Body()
+            )
+        )
+    )
+    with _open_proxy(monkeypatch, PROXY_JOB_STATE_PATH=str(tmp_path / "jobs.json")) as client:
+        old = client.app.state.http
+        client.app.state.http = outgoing
+        token = _issue(client, "confirmed-stream")
+        store = client.app.state.store
+        rec = store.resolve(token)
+        assert rec is not None
+
+        async def cancel_during_send(scope, receive, send):
+            async def pause(message):
+                if cancel_at == "headers" and message["type"] == "http.response.start":
+                    entered.set()
+                    await asyncio.Event().wait()
+                if cancel_at == "terminal" and message["type"] == "http.response.body":
+                    assert message["body"] == frame
+                    entered.set()
+                    await asyncio.Event().wait()
+                await send(message)
+
+            await client.app({**scope, "asgi": {"version": "3.0", "spec_version": "2.4"}}, receive, pause)
+
+        try:
+            transport = httpx.ASGITransport(app=cancel_during_send)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                task = asyncio.create_task(
+                    ac.post("/v1/responses", headers={"Authorization": f"Bearer {token}"}, content=b"{}")
+                )
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=3)
+                finally:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+            aggregate, outcomes, ids = store.job_results(rec)
+            assert aggregate == result
+            if status == 401:
+                assert outcomes == {"1": "upstream_auth"} and ids == {"1": "req_known"}
+            assert store.active_stream_count(rec) == 0
+            assert _sample(metrics.MODEL_ATTEMPTS, outcome=result) == before + 1
+            assert _sample(metrics.REQUESTS, result="cancelled") == cancelled_before
+            assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 0
+            metrics.note_model_attempt("upstream_read_timeout", 0.01)
+            assert _sample(metrics.CONSECUTIVE_UPSTREAM_FAILURES) == 1
+        finally:
+            await outgoing.aclose()
+            client.app.state.http = old
+
+
 def test_cancelled_request_is_not_classified(monkeypatch: pytest.MonkeyPatch) -> None:
     with _open_proxy(monkeypatch) as client:
         old = _rebind_upstream(

@@ -363,6 +363,8 @@ class Handler(BaseHTTPRequestHandler):
         if b"Synthetic quota at byte cap" in payload:
             if b"Synthetic quota at byte cap (standalone)" in payload:
                 event = b'event: error\\ndata: {"code":"insufficient_quota"}\\n\\n'
+            elif b"Synthetic quota at byte cap (minimal)" in payload:
+                event = b'event:error\\ndata:{"error":"upstream_quota"}\\n\\n'
             else:
                 event = (
                     b'event: response.failed\\n'
@@ -783,6 +785,7 @@ async def test_real_model_review_via_proxy_happy_path(real_model_stack) -> None:
         (True, "", "CODEX_UPSTREAM_UNAVAILABLE"),
         (False, "typed", "CODEX_QUOTA"),
         (False, "standalone", "CODEX_QUOTA"),
+        (False, "minimal", "CODEX_QUOTA"),
     ],
 )
 def test_pinned_codex_reports_sse_errors_via_launcher(
@@ -837,5 +840,5 @@ def test_pinned_codex_reports_sse_errors_via_launcher(
             timeout=30,
         )
         assert outcome.status_code == 200
-        expected_attempts = 2 if quota_at_cap == "standalone" else 1
+        expected_attempts = 2 if quota_at_cap in {"standalone", "minimal"} else 1
         assert list(outcome.json()["attempts"].values()) == ["upstream_quota"] * expected_attempts

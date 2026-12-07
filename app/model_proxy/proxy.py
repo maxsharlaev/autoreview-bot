@@ -113,10 +113,12 @@ class _OwnedStreamingResponse(StreamingResponse):
             # terminal outcomes and ownership release still happen.
             iterator = getattr(self, "body_iterator", None)
             aclose = getattr(iterator, "aclose", None)
-            if aclose is not None:
-                with contextlib.suppress(Exception):
-                    await aclose()
-            await self._release()
+            try:
+                if aclose is not None:
+                    with contextlib.suppress(Exception):
+                        await aclose()
+            finally:
+                await self._release()
 
 
 _HOP_BY_HOP = {
@@ -195,6 +197,7 @@ _COMPACT_SSE: dict[str, bytes] = {
 }
 _COMMITTABLE_SSE_ERRORS = frozenset(_TRUSTED_SSE)
 _SHORT_QUOTA_SSE = b'event:error\ndata:{"code":"insufficient_quota"}\n\n'
+_MIN_QUOTA_SSE = b'event:error\ndata:{"error":"upstream_quota"}\n\n'
 
 
 def _trusted_outcome_sse(label: str) -> bytes:
@@ -476,7 +479,7 @@ class _SseTerminals:
         self._line_start = end
         self._cursor = end
 
-    def feed(self, piece: bytes) -> None:
+    def feed(self, piece: bytes, *, complete_frame: bool = False) -> None:
         if self.overflow or not piece:
             return
         self._buf.extend(piece)
@@ -491,7 +494,7 @@ class _SseTerminals:
                 return
             if self._cursor >= len(self._buf):
                 return
-            end = _sse_line_end(self._buf, self._cursor)
+            end = _sse_line_end(self._buf, self._cursor, eof=complete_frame)
             if end is None:
                 if self._buf[self._cursor] in (0x0A, 0x0D):
                     return  # trailing CR may still become CRLF
@@ -1118,6 +1121,7 @@ async def forward_responses(
         return False
 
     ownership_released = False
+    stream_started = False
 
     async def _release_stream_ownership() -> None:
         """Release the job slot and upstream lease once.
@@ -1134,11 +1138,18 @@ async def forward_responses(
             return
         ownership_released = True
         try:
-            await _close_upstream()
+            if not stream_started and response.status_code >= 300:
+                # Sending downstream headers can be cancelled before the
+                # body iterator starts. The upstream status is already known.
+                result, _outcome = classify_upstream_status(response.status_code)
+                await _finish(result)
         finally:
-            store.end_request(rec)
-            if lease is not None:
-                await lease.release()
+            try:
+                await _close_upstream()
+            finally:
+                store.end_request(rec)
+                if lease is not None:
+                    await lease.release()
 
     async def _next_chunk(aiter: AsyncIterator[bytes]) -> bytes | None:
         """Wait for next upstream chunk; revoke interrupts even when upstream is silent."""
@@ -1180,6 +1191,8 @@ async def forward_responses(
         return chunk
 
     async def stream_body() -> AsyncIterator[bytes]:
+        nonlocal stream_started
+        stream_started = True
         aiter = response.aiter_bytes()
         # HTTP 200 only means the stream opened. Success requires a committed
         # terminal completion frame — never the default for a 2xx stream
@@ -1214,9 +1227,6 @@ async def forward_responses(
 
         # A known non-2xx status was already counted when the body did not fit.
         attempt_recorded = False
-
-        def _see(piece: bytes) -> None:
-            seen.feed(piece)
 
         def _apply_terminal() -> bool:
             """Commit a finished terminal frame into ``result_label``.
@@ -1292,6 +1302,10 @@ async def forward_responses(
                 # the proxy with a non-retryable HTTP status.
                 quota_needs_http_stop = True
                 replacement = await _durable_fit(_SHORT_QUOTA_SSE, count=False, reserved=len(frame))
+                if not replacement and len(_MIN_QUOTA_SSE) <= len(frame):
+                    # Keep the metered bytes of an already safe, minimal quota
+                    # event. Emit a fixed frame with no provider-controlled text.
+                    replacement = _MIN_QUOTA_SSE
             delta = len(replacement) - len(frame)
             if delta > 0:
                 unsent += delta
@@ -1307,20 +1321,15 @@ async def forward_responses(
             total = sum(map(len, frames))
             unsent += total
             for frame in frames:
-                _see(frame)
-                if eof:
-                    seen.flush_eof()
+                # The forwarding parser already resolved the delimiter, even
+                # when it needed lookahead just past a trailing bare CR.
+                seen.feed(frame, complete_frame=True)
                 if not _apply_terminal():
                     out.extend(frame)
                     continue
                 await _discard_unsent(total - len(out) - len(frame))
                 out.extend(await _normalize_terminal(frame))
                 return bytes(out), True
-            if eof:
-                seen.flush_eof()
-                if _apply_terminal():
-                    out.extend(await _normalize_terminal(b""))
-                    return bytes(out), True
             return bytes(out), False
 
         async def _prepare_forward(emitted: bytes, terminal_done: bool) -> bytes | None:
@@ -1500,7 +1509,7 @@ async def forward_responses(
                 # Record even when cleanup is cancelled (AR51-059).
                 if terminal_forwarded:
                     cancelled = False
-                if cancelled and result_label not in {"byte_limit", "persist_failed"}:
+                if cancelled and stream_open and result_label not in {"byte_limit", "persist_failed"}:
                     result_label = "cancelled"
                 if result_label == "persist_failed" or (
                     not attempt_recorded and result_label in ("expired", "byte_limit")

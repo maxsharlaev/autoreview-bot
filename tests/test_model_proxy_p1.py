@@ -979,8 +979,8 @@ def test_overall_timeout_is_visible_while_outcome_checkpoint_is_blocked(
     assert _read_persisted_job_result("overall-timeout", token, request_id=request_id) == "upstream_timeout"
 
 
-@pytest.mark.parametrize("standalone", [False, True])
-def test_quota_at_byte_cap_uses_original_charge(monkeypatch: pytest.MonkeyPatch, tmp_path, standalone: bool) -> None:
+@pytest.mark.parametrize("shape", ["typed", "standalone", "minimal"])
+def test_quota_at_byte_cap_uses_original_charge(monkeypatch: pytest.MonkeyPatch, tmp_path, shape: str) -> None:
     import anyio
     from app.model_proxy.proxy import _COMPACT_SSE, _SHORT_QUOTA_SSE, _TRUSTED_SSE
     from app.model_proxy.tokens import TokenStore
@@ -993,10 +993,16 @@ def test_quota_at_byte_cap_uses_original_charge(monkeypatch: pytest.MonkeyPatch,
     )
     compact = _COMPACT_SSE["upstream_quota"]
     assert len(compact) < len(frame) < len(_TRUSTED_SSE["upstream_quota"])
-    if standalone:
+    expected = compact
+    standalone = shape != "typed"
+    if shape == "standalone":
         frame = b'event: error\ndata: {"code":"insufficient_quota"}\n\n'
         assert len(_SHORT_QUOTA_SSE) <= len(frame) < len(compact)
-    expected = _SHORT_QUOTA_SSE if standalone else compact
+        expected = _SHORT_QUOTA_SSE
+    elif shape == "minimal":
+        frame = b'event:error\ndata:{"error":"upstream_quota"}\n\n'
+        assert len(frame) < len(_SHORT_QUOTA_SSE)
+        expected = frame
     cap = len(request) + len(frame)
     state = tmp_path / "jobs.json"
     outgoing = httpx.AsyncClient(
@@ -1986,16 +1992,25 @@ async def test_cancelled_json_retry_preserves_previous_outcome(monkeypatch: pyte
 
 
 @pytest.mark.asyncio
-async def test_stalled_admission_times_out_and_reaps_its_slot(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+@pytest.mark.parametrize("phase", ["admission", "upload", "refund"])
+async def test_ingress_checkpoint_stall_releases_the_request_and_slot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, phase: str
+) -> None:
     from app.model_proxy import tokens
 
     state = tmp_path / "jobs.json"
     entered = threading.Event()
     release = threading.Event()
     replace_synced = tokens._replace_synced
+    armed = False
 
     def block_once(path, contents):
-        if path == state and '"req_count": 1' in contents and not entered.is_set():
+        if phase == "refund":
+            target = '"req_count": 0' in contents
+        else:
+            byte_count = 2 if phase == "upload" else 0
+            target = '"req_count": 1' in contents and f'"bytes_in": {byte_count}' in contents
+        if armed and path == state and target and not entered.is_set():
             entered.set()
             assert release.wait(5)
         return replace_synced(path, contents)
@@ -2014,6 +2029,7 @@ async def test_stalled_admission_times_out_and_reaps_its_slot(monkeypatch: pytes
         PROXY_UPSTREAM_TIMEOUT_SECONDS="0.5",
         PROXY_MAX_CONCURRENT_PER_JOB="1",
         PROXY_MAX_REQUESTS_PER_JOB="1",
+        PROXY_MAX_BODY_BYTES="64",
     ) as client:
         old = client.app.state.http
         client.app.state.http = outgoing
@@ -2021,19 +2037,30 @@ async def test_stalled_admission_times_out_and_reaps_its_slot(monkeypatch: pytes
         store = client.app.state.store
         live = store.resolve(token)
         assert live is not None
+        armed = True
+
+        async def large_chunk():
+            yield b"x" * 65
+
         try:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://test") as ac:
                 headers = {"Authorization": f"Bearer {token}"}
-                failed = await asyncio.wait_for(ac.post("/v1/responses", headers=headers, content=b"{}"), timeout=2)
+                body = large_chunk() if phase == "refund" else b"{}"
+                failed = await asyncio.wait_for(ac.post("/v1/responses", headers=headers, content=body), timeout=2)
                 assert entered.is_set() and not release.is_set()
-                assert failed.status_code == 503 and failed.json() == {"error": "persist_failed"}
+                if phase == "refund":
+                    assert failed.status_code == 413 and failed.json() == {"error": "body_too_large"}
+                else:
+                    assert failed.status_code == 503 and failed.json() == {"error": "persist_failed"}
                 assert not calls
 
                 release.set()
-                await _wait_settled(store, live, 0)
+                received = 2 if phase == "upload" else 0
+                await _wait_settled(store, live, received)
                 assert store.active_stream_count(live) == 0
                 restored = tokens.TokenStore(store._settings).resolve(token)
                 assert restored is not None and restored.req_count == 0
+                assert restored.bytes_in == received
                 retry = await ac.post("/v1/responses", headers=headers, content=b"{}")
                 assert retry.status_code == 200
                 assert len(calls) == 1

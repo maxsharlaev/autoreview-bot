@@ -180,9 +180,9 @@ async def catch_all(full_path: str, request: Request) -> Response:
     settings = _settings(request)
     store = _store(request)
     loop = asyncio.get_running_loop()
-    admission_deadline = loop.time() + settings.upstream_timeout_seconds
+    ingress_deadline = loop.time() + settings.upstream_timeout_seconds
     try:
-        async with asyncio.timeout_at(admission_deadline):
+        async with asyncio.timeout_at(ingress_deadline):
             rec = await asyncio.to_thread(resolve_job_bearer, store, request.headers.get("authorization"))
     except TimeoutError:
         metrics.REQUESTS.labels(result="persist_failed").inc()
@@ -193,15 +193,21 @@ async def catch_all(full_path: str, request: Request) -> Response:
         raise
 
     attempt_id = store.open_attempt(rec)
-    admission_deadline = min(admission_deadline, loop.time() + max(0.0, rec.expires_at - time.time()))
+    ingress_deadline = min(ingress_deadline, loop.time() + max(0.0, rec.expires_at - time.time()))
 
     async def _local_result(result: str) -> None:
         if store.record_result(rec, result, attempt=attempt_id) and settings.job_state_path:
             checkpoint = asyncio.create_task(asyncio.to_thread(store.checkpoint))
             _track_settlement(checkpoint)
             with suppress(TimeoutError):
-                async with asyncio.timeout_at(admission_deadline):
+                async with asyncio.timeout_at(ingress_deadline):
                     await asyncio.shield(checkpoint)
+
+    async def _storage_timeout() -> LocalProxyRejection:
+        result = "persist_failed" if store.still_valid(rec) else "expired"
+        metrics.REQUESTS.labels(result=result).inc()
+        await _local_result(result)
+        return LocalProxyRejection(503 if result == "persist_failed" else 401, result)
 
     if rec.quota_retry_stopped:
         request_id = store.register_request_id(rec, attempt_id)
@@ -237,18 +243,15 @@ async def catch_all(full_path: str, request: Request) -> Response:
     reap = asyncio.create_task(_reap_unclaimed())
     _track_settlement(reap)
     try:
-        async with asyncio.timeout_at(admission_deadline):
+        async with asyncio.timeout_at(ingress_deadline):
             limit_err = await asyncio.shield(admission)
     except TimeoutError:
         keep_slot.set_result(False)
-        result = "persist_failed" if store.still_valid(rec) else "expired"
-        metrics.REQUESTS.labels(result=result).inc()
-        await _local_result(result)
-        return LocalProxyRejection(503 if result == "persist_failed" else 401, result)
+        return await _storage_timeout()
     except asyncio.CancelledError:
         keep_slot.set_result(False)
         with suppress(asyncio.CancelledError, TimeoutError):
-            async with asyncio.timeout_at(admission_deadline):
+            async with asyncio.timeout_at(ingress_deadline):
                 await asyncio.shield(reap)
         raise
     except BaseException:
@@ -277,12 +280,23 @@ async def catch_all(full_path: str, request: Request) -> Response:
     slot_held = True
     refund_request = True
     buffered: BufferedProviderResponse | None = None
+    upload_commit: asyncio.Task[str | None] | None = None
+
+    async def _refund_unforwarded_request() -> None:
+        try:
+            if upload_commit is not None:
+                await upload_commit
+        finally:
+            # The uploaded bytes were received, even when the caller timed
+            # out. Keep any committed byte charge and refund only the request.
+            await asyncio.to_thread(store.end_request, rec, refund_request=True)
+
     try:
         body, err = await read_bounded_body(
             request,
             settings.max_body_bytes,
             idle_timeout=settings.stream_idle_timeout_seconds,
-            overall_timeout=settings.upstream_timeout_seconds,
+            overall_timeout=max(0.0, ingress_deadline - loop.time()),
             rec=rec,
             store=store,
         )
@@ -291,7 +305,13 @@ async def catch_all(full_path: str, request: Request) -> Response:
             return err
         assert body is not None
 
-        byte_err = await asyncio.to_thread(store.record_bytes_in, rec, len(body))
+        upload_commit = asyncio.create_task(asyncio.to_thread(store.record_bytes_in, rec, len(body)))
+        try:
+            async with asyncio.timeout_at(ingress_deadline):
+                byte_err = await asyncio.shield(upload_commit)
+        except TimeoutError:
+            return await _storage_timeout()
+        upload_commit = None
         if byte_err:
             metrics.REQUESTS.labels(result=byte_err).inc()
             await _local_result(byte_err)
@@ -357,7 +377,11 @@ async def catch_all(full_path: str, request: Request) -> Response:
         if slot_held:
             try:
                 if refund_request:
-                    await asyncio.to_thread(store.end_request, rec, refund_request=True)
+                    refund = asyncio.create_task(_refund_unforwarded_request())
+                    _track_settlement(refund)
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout_at(ingress_deadline):
+                            await asyncio.shield(refund)
                 else:
                     store.end_request(rec)
             except BaseException:
