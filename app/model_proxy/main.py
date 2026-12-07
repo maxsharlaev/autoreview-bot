@@ -248,7 +248,7 @@ async def catch_all(full_path: str, request: Request) -> Response:
                 break
             await asyncio.sleep(_ADMISSION_POLL_INTERVAL)
 
-        # Only the request that holds the writer reservation submits a worker.
+        # The reservation bounds executor work. The worker takes the storage lock.
         # If its caller leaves, the reaper owns any successful late admission.
         keep_slot: asyncio.Future[bool] = loop.create_future()
         admission = asyncio.create_task(asyncio.to_thread(store.commit_admission, rec))

@@ -225,6 +225,9 @@ class TokenStore:
         # Serialize snapshot capture with durable token replacement. Accounting
         # and validity checks only need _lock, even during filesystem writes.
         self._checkpoint_gate = threading.Lock()
+        # Bound submitted admissions without holding the filesystem gate
+        # while their worker is waiting in the shared executor.
+        self._admission_slot = threading.Lock()
         self._local_checkpoint_dirty = False
         self._local_checkpoint_running = False
         self._journal_seq = 0
@@ -784,8 +787,22 @@ class TokenStore:
         ``record_bytes_in`` after a successful upload. Returns an error code or
         None on success.
         """
-        self._checkpoint_gate.acquire()
-        return self.commit_admission(rec, body_len=body_len)
+        inbound = max(0, int(body_len))
+        with self._checkpoint_gate, self._lock:
+            live = self._by_hash.get(rec.token_hash)
+            error = self._admission_error(live, inbound)
+            if error:
+                return error
+            assert live is not None
+            live.req_count += 1
+            live.bytes_in += inbound
+            live.active_streams += 1
+            if self._commit_checkpoint_locked():
+                return None
+            live.req_count = max(0, live.req_count - 1)
+            live.bytes_in -= inbound
+            live.active_streams = max(0, live.active_streams - 1)
+            return "persist_failed"
 
     def _admission_error(self, live: JobTokenRecord | None, inbound: int) -> str | None:
         if self._uncertain_snapshot.is_set():
@@ -801,34 +818,21 @@ class TokenStore:
         return None
 
     def prepare_admission(self, rec: JobTokenRecord) -> tuple[bool, str | None]:
-        """Check limits in memory and claim the writer before submitting any thread work."""
+        """Check limits in memory and reserve the single pending admission slot."""
         with self._lock:
             error = self._admission_error(self._by_hash.get(rec.token_hash), 0)
         if error:
             return False, error
-        return self._checkpoint_gate.acquire(blocking=False), None
+        if self._checkpoint_gate.locked():
+            return False, None
+        return self._admission_slot.acquire(blocking=False), None
 
     def commit_admission(self, rec: JobTokenRecord, *, body_len: int = 0) -> str | None:
-        """Recheck limits and commit under the writer reservation made by the caller."""
-        inbound = max(0, int(body_len))
+        """Acquire the filesystem gate from a running worker and finish admission."""
         try:
-            with self._lock:
-                live = self._by_hash.get(rec.token_hash)
-                error = self._admission_error(live, inbound)
-                if error:
-                    return error
-                assert live is not None
-                live.req_count += 1
-                live.bytes_in += inbound
-                live.active_streams += 1
-                if self._commit_checkpoint_locked():
-                    return None
-                live.req_count = max(0, live.req_count - 1)
-                live.bytes_in -= inbound
-                live.active_streams = max(0, live.active_streams - 1)
-                return "persist_failed"
+            return self.begin_request(rec, body_len=body_len)
         finally:
-            self._checkpoint_gate.release()
+            self._admission_slot.release()
 
     def record_bytes_in(self, rec: JobTokenRecord, body_len: int) -> str | None:
         """Commit an upload charge before it can appear in another snapshot."""

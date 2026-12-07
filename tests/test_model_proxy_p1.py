@@ -2157,6 +2157,48 @@ async def test_exhausted_bearer_skips_admission_threads_during_snapshot(
             client.app.state.http = old
 
 
+def test_queued_admission_leaves_the_checkpoint_gate_free_for_running_workers(tmp_path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.model_proxy.tokens import TokenStore
+
+    state = tmp_path / "jobs.json"
+    store = TokenStore(_budget_settings(str(state)))
+    uploads = [store.resolve(store.issue(job_id=f"upload-{i}", timeout_seconds=60).token) for i in range(2)]
+    independent = store.resolve(store.issue(job_id="independent", timeout_seconds=60).token)
+    assert independent is not None
+
+    journal_entries = []
+    for rec in uploads:
+        assert rec is not None and store.begin_request(rec) is None
+        charged, seq = store.stage_out(rec, 7)
+        assert charged == 7
+        journal_entries.append((seq, rec.token_hash, charged))
+
+    def upload(rec):
+        # Bound the probe so a regression fails without hanging executor teardown.
+        assert store._checkpoint_gate.acquire(timeout=2), "queued admission blocked the workers that precede it"
+        store._checkpoint_gate.release()
+        return store.record_bytes_in(rec, 3)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with store._io_lock:
+            journals = [pool.submit(store.append_journal_line, *entry) for entry in journal_entries]
+            queued_uploads = [pool.submit(upload, rec) for rec in uploads]
+            assert store.prepare_admission(independent) == (True, None)
+            admission = pool.submit(store.commit_admission, independent)
+            assert store.prepare_admission(independent) == (False, None)
+        assert all(journal.result(timeout=3) for journal in journals)
+        assert [queued.result(timeout=3) for queued in queued_uploads] == [None, None]
+        assert admission.result(timeout=3) is None
+
+    assert store.active_stream_count(independent) == 1
+    for rec in uploads:
+        assert rec is not None and store.bytes_used(rec) == 10
+        store.end_request(rec)
+    store.end_request(independent)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["admission", "upload", "refund"])
 async def test_ingress_checkpoint_stall_releases_the_request_and_slot(
