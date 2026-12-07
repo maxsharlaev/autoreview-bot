@@ -297,8 +297,12 @@ function FindingsPageContent() {
     const params = new URLSearchParams();
     for (const field of ["repo", "owner_id", "pr", "severity", "status"]) {
       const rawValue = String(form.get(field) ?? "").trim();
-      const value = field === "pr" ? positiveInteger(rawValue, MAX_PR_NUMBER) : rawValue;
-      if (field === "pr" && rawValue && !value) return;
+      let value = rawValue;
+      if (field === "pr" && rawValue) {
+        const number = Number(rawValue);
+        if (!Number.isInteger(number) || number < 1 || number > MAX_PR_NUMBER) return;
+        value = String(number);
+      }
       if (value && !(field === "status" && value === "open")) params.set(field, value);
     }
     router.push(findingsHref(params));

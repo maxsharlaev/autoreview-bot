@@ -266,6 +266,15 @@ describe("Findings", () => {
     expect(fetcher.mock.calls.some(([path]) => path.startsWith("/api/v1/admin/findings?"))).toBe(false);
   });
 
+  it("normalizes a whole number entered as a decimal in the PR filter", async () => {
+    nav.params = new URLSearchParams();
+    mockApi("viewer");
+    render(<FindingsPage />);
+    fireEvent.change(await screen.findByLabelText("PR number"), { target: { value: "53.0" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+    expect(nav.router.push).toHaveBeenCalledWith("/findings/?pr=53");
+  });
+
   it("clears a previous failure when returning to the same list query succeeds", async () => {
     nav.params = new URLSearchParams();
     const fetcher = mockApi();
