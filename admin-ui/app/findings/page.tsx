@@ -1,13 +1,208 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
-import { getMe, type AdminMe } from "@/lib/api";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useRef, useState, type FormEvent } from "react";
 import { Shell } from "@/components/Shell";
+import {
+  getFinding,
+  getFindings,
+  getMe,
+  suppressFinding,
+  unsuppressFinding,
+  type AdminFindingDetail,
+  type AdminFindingList,
+  type AdminFindingItem,
+  type AdminMe,
+  type FindingSuppression,
+} from "@/lib/api";
 
-export default function FindingsPage() {
+const PAGE_SIZE = 50;
+const OPEN_STATUSES = ["open", "needs_human", "still_open"];
+const STATUSES = {
+  open: "Open",
+  needs_human: "Needs human review",
+  still_open: "Still open",
+  accepted: "Accepted risk",
+  false_positive: "False positive",
+  resolved: "Resolved",
+  obsolete: "Obsolete",
+};
+const STATUS_FILTERS = ["open", "all", "accepted", "false_positive", "resolved", "obsolete"] as const;
+const SEVERITIES = ["P0", "P1", "P2", "P3"];
+const FINDING_ID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
+
+function statusLabel(status: string): string {
+  return Object.hasOwn(STATUSES, status) ? STATUSES[status as keyof typeof STATUSES] : status;
+}
+
+function findingsHref(params: URLSearchParams): string {
+  return params.size ? `/findings/?${params}` : "/findings/";
+}
+
+function positiveInteger(value: string | null): string {
+  if (!value || !/^\d+$/.test(value)) return "";
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number > 0 ? String(number) : "";
+}
+
+function PullLink({ finding }: { finding: AdminFindingItem }) {
+  const repository = finding.repository.split("/").map(encodeURIComponent).join("/");
+  return (
+    <a
+      href={`https://github.com/${repository}/pull/${finding.pull_request_number}`}
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      {finding.repository} #{finding.pull_request_number}
+    </a>
+  );
+}
+
+function FindingDetails({
+  id,
+  canEdit,
+  closeHref,
+  onStatusChange,
+}: {
+  id: string;
+  canEdit: boolean;
+  closeHref: string;
+  onStatusChange: () => void;
+}) {
+  const [finding, setFinding] = useState<AdminFindingDetail | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [confirmation, setConfirmation] = useState("");
+  const heading = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    heading.current?.focus();
+    const controller = new AbortController();
+    getFinding(id, controller.signal)
+      .then((detail) => {
+        if (!controller.signal.aborted) setFinding(detail);
+      })
+      .catch((error: Error) => {
+        if (!controller.signal.aborted) setLoadError(error.message);
+      });
+    return () => controller.abort();
+  }, [id]);
+
+  async function updateStatus(action: FindingSuppression | "reopen") {
+    setBusy(true);
+    setActionError("");
+    setConfirmation("");
+    try {
+      const updated = action === "reopen"
+        ? await unsuppressFinding(id)
+        : await suppressFinding(id, action, reason.trim());
+      setFinding(updated);
+      setReason("");
+      setConfirmation(`Status updated to ${statusLabel(updated.current_status)}.`);
+      onStatusChange();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Could not update finding status.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const suppressed = finding?.current_status === "accepted" || finding?.current_status === "false_positive";
+
+  return (
+    <section className="card finding-detail" aria-label="Finding details">
+      <div className="finding-detail-heading">
+        <h2 ref={heading} tabIndex={-1}>{finding?.title ?? "Finding details"}</h2>
+        <Link href={closeHref}>Close details</Link>
+      </div>
+      {loadError && <p role="alert" className="error">Could not load finding: {loadError}</p>}
+      {!finding && !loadError && <p role="status" className="muted">Loading finding…</p>}
+      {finding && (
+        <>
+          <p>
+            <strong>{finding.severity}</strong> · {statusLabel(finding.current_status)} · <PullLink finding={finding} />
+          </p>
+          <p className="mono muted">
+            {finding.path}{finding.line !== null ? `:${finding.line}` : ""} · {finding.stable_id}
+          </p>
+          <h3>Scenario</h3>
+          <p className="finding-text">{finding.scenario || "—"}</p>
+          <h3>Evidence</h3>
+          <p className="finding-text">{finding.evidence || "—"}</p>
+          <h3>Recommendation</h3>
+          <p className="finding-text">{finding.recommendation || "—"}</p>
+          {finding.status_changed_by && <p className="muted">Status changed by {finding.status_changed_by}</p>}
+          {finding.status_reason && <p className="finding-text">Reason: {finding.status_reason}</p>}
+          {canEdit && (
+            <div className="finding-actions">
+              {OPEN_STATUSES.includes(finding.current_status) && (
+                <>
+                  <label className="field-label">
+                    Reason (optional)
+                    <textarea value={reason} onChange={(event) => setReason(event.target.value)} maxLength={1000} />
+                  </label>
+                  <div className="findings-buttons">
+                    <button type="button" className="secondary" disabled={busy} onClick={() => updateStatus("false_positive")}>
+                      Mark false positive
+                    </button>
+                    <button type="button" className="secondary" disabled={busy} onClick={() => updateStatus("accepted")}>
+                      Accept risk
+                    </button>
+                  </div>
+                </>
+              )}
+              {suppressed && (
+                <button type="button" className="secondary" disabled={busy} onClick={() => updateStatus("reopen")}>
+                  Reopen finding
+                </button>
+              )}
+            </div>
+          )}
+          {confirmation && <p role="status">{confirmation}</p>}
+          {actionError && <p className="error" role="alert">{actionError}</p>}
+        </>
+      )}
+    </section>
+  );
+}
+
+function FindingsPageContent() {
   const router = useRouter();
+  const search = useSearchParams();
   const [me, setMe] = useState<AdminMe | null>(null);
+  const [revision, setRevision] = useState(0);
+  const [result, setResult] = useState<{ key: string; page: AdminFindingList } | null>(null);
+  const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
+
+  const repo = search.get("repo") ?? "";
+  const pr = positiveInteger(search.get("pr"));
+  const severity = SEVERITIES.find((value) => value === search.get("severity")) ?? "";
+  const status = STATUS_FILTERS.find((value) => value === search.get("status")) ?? "open";
+  const offset = Number(positiveInteger(search.get("offset")));
+  const findingId = search.get("finding") ?? "";
+  const validFindingId = FINDING_ID.test(findingId);
+  const urlFilters = new URLSearchParams();
+  if (repo) urlFilters.set("repo", repo);
+  if (pr) urlFilters.set("pr", pr);
+  if (severity) urlFilters.set("severity", severity);
+  if (status !== "open") urlFilters.set("status", status);
+  const filterKey = urlFilters.toString();
+  const pageParams = new URLSearchParams(filterKey);
+  if (offset) pageParams.set("offset", String(offset));
+  const query = new URLSearchParams(pageParams);
+  query.delete("status");
+  if (status !== "all") {
+    for (const value of status === "open" ? OPEN_STATUSES : [status]) query.append("status", value);
+  }
+  query.set("limit", String(PAGE_SIZE));
+  query.set("offset", String(offset));
+  const queryString = query.toString();
+  const loadKey = `${revision}:${queryString}`;
+  const page = result?.key === loadKey ? result.page : null;
+  const error = failure?.key === loadKey ? failure.message : "";
 
   useEffect(() => {
     let cancelled = false;
@@ -18,28 +213,139 @@ export default function FindingsPage() {
       .catch(() => {
         if (!cancelled) router.replace("/login/");
       });
-    return () => {
-      cancelled = true;
-    };
+    return () => { cancelled = true; };
   }, [router]);
 
-  if (!me) {
-    return (
-      <div className="login-container">
-        <p className="muted">Checking session…</p>
-      </div>
-    );
+  useEffect(() => {
+    if (!me) return;
+    const controller = new AbortController();
+    getFindings(queryString, controller.signal)
+      .then((data) => {
+        if (!controller.signal.aborted) setResult({ key: loadKey, page: data });
+      })
+      .catch((error: Error) => {
+        if (!controller.signal.aborted) setFailure({ key: loadKey, message: error.message });
+      });
+    return () => controller.abort();
+  }, [me, loadKey, queryString]);
+
+  function applyFilters(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const params = new URLSearchParams();
+    for (const field of ["repo", "pr", "severity", "status"]) {
+      const value = String(form.get(field) ?? "").trim();
+      if (field === "pr" && value && !positiveInteger(value)) continue;
+      if (value && !(field === "status" && value === "open")) params.set(field, value);
+    }
+    router.push(findingsHref(params));
   }
+
+  function goToPage(nextOffset: number) {
+    const params = new URLSearchParams(filterKey);
+    if (nextOffset) params.set("offset", String(nextOffset));
+    router.push(findingsHref(params));
+  }
+
+  if (!me) return <div className="login-container"><p className="muted">Checking session…</p></div>;
 
   return (
     <Shell user={me} pageTitle="Findings">
-      <div className="card">
-        <h2>Findings</h2>
-        <p className="muted">
-          Coming in a later release. Use the admin JSON API at <code>/api/v1/admin/findings</code>{" "}
-          for now.
-        </p>
-      </div>
+      <form className="toolbar findings-filters" key={filterKey} onSubmit={applyFilters}>
+        <label className="field-label">
+          Repository
+          <input type="text" name="repo" defaultValue={repo} placeholder="owner/repo" />
+        </label>
+        <label className="field-label">
+          PR number
+          <input type="number" name="pr" min={1} step={1} defaultValue={pr} />
+        </label>
+        <label className="field-label">
+          Severity
+          <select className="select" name="severity" defaultValue={severity}>
+            <option value="">All severities</option>
+            {SEVERITIES.map((value) => <option key={value}>{value}</option>)}
+          </select>
+        </label>
+        <label className="field-label">
+          Status
+          <select className="select" name="status" defaultValue={status}>
+            {STATUS_FILTERS.map((value) => (
+              <option key={value} value={value}>{value === "all" ? "All statuses" : statusLabel(value)}</option>
+            ))}
+          </select>
+        </label>
+        <button className="primary" type="submit">Apply filters</button>
+      </form>
+
+      {findingId && !validFindingId && <p className="error" role="alert">Invalid finding link.</p>}
+      {validFindingId && (
+        <FindingDetails
+          key={findingId}
+          id={findingId}
+          canEdit={me.role === "admin"}
+          closeHref={findingsHref(pageParams)}
+          onStatusChange={() => setRevision((previous) => previous + 1)}
+        />
+      )}
+      {error && (
+        <div className="card">
+          <p role="alert" className="error">Could not load findings: {error}</p>
+          <button type="button" className="secondary" onClick={() => setRevision((previous) => previous + 1)}>
+            Retry
+          </button>
+        </div>
+      )}
+      {!page && !error && <p role="status" className="muted">Loading findings…</p>}
+      {page && (
+        <>
+          {page.items.length ? (
+            <div className="table-container findings-table">
+              <table className="table">
+                <thead><tr><th>Severity</th><th>Finding</th><th>PR</th><th>Status</th></tr></thead>
+                <tbody>
+                  {page.items.map((item) => {
+                    const selection = new URLSearchParams(pageParams);
+                    selection.set("finding", item.id);
+                    return (
+                      <tr key={item.id} className={item.id === findingId ? "row-highlight" : undefined}>
+                        <td><span className={`severity-badge sev-${item.severity.toLowerCase()}`}>{item.severity}</span></td>
+                        <td>
+                          <Link href={findingsHref(selection)}>{item.title}</Link>
+                          <div className="muted mono text-small">
+                            {item.path}{item.line !== null ? `:${item.line}` : ""}
+                          </div>
+                        </td>
+                        <td><PullLink finding={item} /></td>
+                        <td>{statusLabel(item.current_status)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p className="muted" role="status">{page.count ? "No findings on this page." : "No findings match the filters."}</p>
+          )}
+          {(offset > 0 || page.count > page.limit) && (
+            <div className="pagination">
+              <button type="button" className="secondary" disabled={offset === 0} onClick={() => goToPage(Math.max(0, offset - page.limit))}>
+                Previous
+              </button>
+              <span className="pagination-info">
+                {page.items.length ? `${offset + 1}–${offset + page.items.length} of ` : ""}{page.count} findings
+              </span>
+              <button type="button" className="secondary" disabled={offset + page.limit >= page.count} onClick={() => goToPage(offset + page.limit)}>
+                Next
+              </button>
+            </div>
+          )}
+        </>
+      )}
     </Shell>
   );
+}
+
+export default function FindingsPage() {
+  return <Suspense fallback={<p role="status">Loading findings…</p>}><FindingsPageContent /></Suspense>;
 }

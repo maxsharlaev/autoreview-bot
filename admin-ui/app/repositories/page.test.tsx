@@ -132,6 +132,19 @@ async function renderPage() {
 }
 
 describe("finding deep link", () => {
+  it("links repository findings to the standalone detail with PR filters", async () => {
+    nav.params = new URLSearchParams("space=1&repo=acme/repo");
+    const id = "2c924d56-d44e-4333-9cb3-acff1f7d88f1";
+    render(<RepositoriesPage />);
+    await waitFor(() => expect(calls).toHaveLength(1));
+
+    await act(async () => {
+      calls[0]?.resolve(detail({ open_findings: [finding(id, "Finding to triage")] }));
+    });
+    const link = await screen.findByRole("link", { name: "Finding to triage" });
+    expect(link.getAttribute("href")).toBe(`/findings/?repo=acme%2Frepo&pr=4&finding=${id}`);
+  });
+
   it("requests repo detail once after the searching re-render", async () => {
     await renderPage();
     expect(findingCalls("find-9")).toHaveLength(1);

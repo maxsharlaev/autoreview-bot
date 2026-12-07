@@ -697,7 +697,16 @@ function RepositoriesContent() {
                                 </span>
                               </td>
                               <td>
-                                <span className="finding-title">{finding.title}</span>
+                                <Link
+                                  className="finding-title"
+                                  href={`/findings/?${new URLSearchParams({
+                                    repo: selectedRepo,
+                                    pr: String(finding.pull_request_number),
+                                    finding: finding.id,
+                                  })}`}
+                                >
+                                  {finding.title}
+                                </Link>
                                 <div className="muted mono text-small">{finding.stable_id}</div>
                               </td>
                               <td className="mono muted">

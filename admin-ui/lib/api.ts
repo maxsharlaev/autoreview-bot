@@ -62,6 +62,30 @@ export type RepoFindingItem = {
   pull_request_number: number;
 };
 
+export type AdminFindingItem = RepoFindingItem & {
+  owner_id: string;
+  repository: string;
+  current_status: string;
+  status_changed_by: string | null;
+  status_changed_at: string | null;
+  status_reason: string | null;
+};
+
+export type AdminFindingDetail = AdminFindingItem & {
+  scenario: string;
+  evidence: string;
+  recommendation: string;
+};
+
+export type AdminFindingList = {
+  items: AdminFindingItem[];
+  limit: number;
+  offset: number;
+  count: number;
+};
+
+export type FindingSuppression = "accepted" | "false_positive";
+
 export type RepoDetailResponse = {
   full_name: string;
   open_prs: RepoPRItem[];
@@ -124,6 +148,26 @@ export function login(loginName: string, password: string): Promise<LoginRespons
 
 export function logout(): Promise<void> {
   return apiPost<void>("/logout", {});
+}
+
+export function getFindings(query: string, signal?: AbortSignal): Promise<AdminFindingList> {
+  return apiGet<AdminFindingList>(`/findings?${query}`, signal);
+}
+
+export function getFinding(id: string, signal?: AbortSignal): Promise<AdminFindingDetail> {
+  return apiGet<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}`, signal);
+}
+
+export function suppressFinding(
+  id: string,
+  status: FindingSuppression,
+  reason: string
+): Promise<AdminFindingDetail> {
+  return apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/suppress`, { status, reason });
+}
+
+export function unsuppressFinding(id: string): Promise<AdminFindingDetail> {
+  return apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/unsuppress`, {});
 }
 
 export function getSpaces(): Promise<SpaceListResponse> {
