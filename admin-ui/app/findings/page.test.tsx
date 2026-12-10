@@ -296,8 +296,9 @@ describe("Findings", () => {
     expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
   });
 
-  it("offers offset pagination after leaving an incompatible cursor on an older API", async () => {
-    nav.params = new URLSearchParams({ repo: "acme/repo", cursor: nextCursor });
+  it.each(["an incompatible cursor", "a default page"])("preserves offset history after opening %s on an older API", async (entry) => {
+    nav.params = new URLSearchParams({ repo: "acme/repo" });
+    if (entry === "an incompatible cursor") nav.params.set("cursor", nextCursor);
     const fetcher = mockApi("viewer");
     const request = fetcher.getMockImplementation()!;
     let olderApi = true;
@@ -318,27 +319,34 @@ describe("Findings", () => {
       return request(path, init);
     });
     const view = render(<FindingsPage />);
-    expect((await screen.findByRole("alert")).textContent).toContain("unavailable with the current API");
-    expect(screen.queryByRole("table")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "First page" }));
-    expect(nav.router.push).toHaveBeenCalledWith("/findings/?repo=acme%2Frepo&offset=0");
+    const offsetHome = "/findings/?repo=acme%2Frepo&offset=0";
+    if (entry === "an incompatible cursor") {
+      expect((await screen.findByRole("alert")).textContent).toContain("unavailable with the current API");
+      expect(screen.queryByRole("table")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "First page" }));
+      expect(nav.router.push).toHaveBeenCalledWith(offsetHome);
+    } else {
+      await waitFor(() => expect(nav.router.replace).toHaveBeenCalledWith(offsetHome));
+      expect((await screen.findByRole<HTMLButtonElement>("button", { name: "Next" })).disabled).toBe(true);
+    }
 
-    nav.params.delete("cursor");
-    nav.params.set("offset", "0");
+    nav.params = new URL(offsetHome, "http://localhost").searchParams;
     view.rerender(<FindingsPage />);
     fireEvent.click(await screen.findByRole("button", { name: "Next" }));
-    expect(nav.router.push).toHaveBeenCalledWith("/findings/?repo=acme%2Frepo&offset=50");
+    const offsetNext = "/findings/?repo=acme%2Frepo&offset=50";
+    expect(nav.router.push).toHaveBeenCalledWith(offsetNext);
 
     olderApi = false;
-    nav.params.set("offset", "50");
+    nav.params = new URL(offsetNext, "http://localhost").searchParams;
     view.rerender(<FindingsPage />);
     expect(await screen.findByRole("link", { name: "Second offset page" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Previous" }));
-    expect(nav.router.push).toHaveBeenCalledWith("/findings/?repo=acme%2Frepo&offset=0");
-    nav.params.set("offset", "0");
+    nav.params = new URL(offsetHome, "http://localhost").searchParams;
     view.rerender(<FindingsPage />);
     expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
     expect(screen.queryByRole("link", { name: "Cursor order" })).toBeNull();
+    nav.params = new URL(offsetNext, "http://localhost").searchParams;
+    view.rerender(<FindingsPage />);
+    expect(await screen.findByRole("link", { name: "Second offset page" })).toBeTruthy();
   });
 
   it("distinguishes findings with the same title and PR by owner", async () => {
@@ -646,7 +654,7 @@ describe("Findings", () => {
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
   });
 
-  it("shows the unconfirmed save outcome if reconciliation prevents a late write while the panel is reopened", async () => {
+  it.each(["before", "after"])("shows an unconfirmed save when the panel is reopened %s reconciliation", async (reopen) => {
     const fetcher = mockApi();
     const request = fetcher.getMockImplementation()!;
     let release!: () => void;
@@ -664,11 +672,17 @@ describe("Findings", () => {
     nav.params = new URLSearchParams({ repo: "acme/repo", pr: "53" });
     view.rerender(<FindingsPage />);
     expect(screen.queryByRole("region", { name: "Finding details" })).toBeNull();
+    if (reopen === "after") {
+      await act(async () => { release(); });
+      expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/reconcile`)).toHaveLength(1);
+    }
     nav.params = original;
     view.rerender(<FindingsPage />);
     const accept = await screen.findByRole<HTMLButtonElement>("button", { name: "Accept risk" });
-    expect(accept.disabled).toBe(true);
-    release();
+    if (reopen === "before") {
+      expect(accept.disabled).toBe(true);
+      release();
+    }
 
     expect((await screen.findByRole("alert")).textContent).toContain("The save could not be confirmed.");
     await waitFor(() => expect(accept.disabled).toBe(false));

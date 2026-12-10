@@ -42,6 +42,7 @@ type FindingOperationFeedback = {
   message: string;
 };
 const pendingFindingSaves = new Map<string, Promise<FindingOperationFeedback | null>>();
+const completedFindingFeedback = new Map<string, FindingOperationFeedback>();
 const findingSaveVersions = new Map<string, string>();
 const findingStatusChanges = new EventTarget();
 
@@ -138,17 +139,20 @@ function FindingDetails({
   const [waitingForSave, setWaitingForSave] = useState(false);
   const [stale, setStale] = useState<"conflict" | "unconfirmed" | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
+  const mounted = useRef(false);
   const controlsDisabled = busy || waitingForSave || loadingDetails || Boolean(loadError || stale) ||
     feedback?.kind === "incompatible";
 
   useEffect(() => {
+    mounted.current = true;
     heading.current?.focus();
+    return () => { mounted.current = false; };
   }, []);
 
   useEffect(() => {
     const pending = canEdit ? pendingFindingSaves.get(id) : undefined;
     let controller = new AbortController();
-    function loadDetails(readOnly: boolean) {
+    function loadDetails(readOnly: boolean, outcome?: FindingOperationFeedback | null) {
       const signal = controller.signal;
       setLoadError("");
       setLoadingDetails(true);
@@ -157,6 +161,11 @@ function FindingDetails({
           if (signal.aborted) return;
           setFinding(detail);
           if (readOnly) return;
+          const displayedFeedback = canEdit ? outcome ?? completedFindingFeedback.get(id) : null;
+          if (displayedFeedback) {
+            completedFindingFeedback.delete(id);
+            setFeedback(displayedFeedback);
+          }
           const unconfirmed = canEdit && findingSaveVersion(id);
           setWaitingForSave(false);
           setStale(unconfirmed ? "unconfirmed" : null);
@@ -177,10 +186,9 @@ function FindingDetails({
       setWaitingForSave(true);
       function reloadAfterSave(outcome: FindingOperationFeedback | null) {
         if (controller.signal.aborted) return;
-        setFeedback(outcome);
         controller.abort();
         controller = new AbortController();
-        loadDetails(false);
+        loadDetails(false, outcome);
       }
       void pending.then(reloadAfterSave, () => reloadAfterSave(null));
     }
@@ -234,7 +242,8 @@ function FindingDetails({
     setFeedback(null);
     const pending = operation()
       .then((outcome) => {
-        setFeedback(outcome);
+        if (mounted.current) setFeedback(outcome);
+        else if (outcome) completedFindingFeedback.set(id, outcome);
         return outcome;
       })
       .finally(() => {
@@ -426,6 +435,7 @@ function FindingsPageContent() {
   const error = result?.key === loadKey && "error" in result ? result.error : null;
   const usesCursor = page && !explicitOffset && (Object.hasOwn(page, "previous_cursor") || Object.hasOwn(page, "next_cursor"));
   const incompatibleCursor = Boolean(page && cursor && !usesCursor);
+  const unmarkedLegacyPage = Boolean(page && !usesCursor && !cursor && !explicitOffset);
   const invalidCursor = cursor && error instanceof AdminApiError && error.status === 422;
   const previousOffset = page && !usesCursor ? Math.max(0, page.offset - page.limit) : 0;
   const nextOffset = page && !usesCursor ? page.offset + page.limit : 0;
@@ -460,6 +470,13 @@ function FindingsPageContent() {
     findingStatusChanges.addEventListener("change", refresh);
     return () => findingStatusChanges.removeEventListener("change", refresh);
   }, []);
+
+  useEffect(() => {
+    if (!unmarkedLegacyPage) return;
+    const params = new URLSearchParams(returnQuery);
+    params.set("offset", "0");
+    router.replace(findingsHref(params));
+  }, [unmarkedLegacyPage, returnQuery, router]);
 
   useEffect(() => {
     if (!me || sessionExpired || invalidPr) return;
@@ -636,7 +653,7 @@ function FindingsPageContent() {
                 </button>
               )}
               <span className="pagination-info">{page.count} findings</span>
-              <button type="button" className="secondary" disabled={!hasNext} onClick={() => goToPage(page.next_cursor ?? null, usesCursor ? undefined : nextOffset)}>Next</button>
+              <button type="button" className="secondary" disabled={!hasNext || unmarkedLegacyPage} onClick={() => goToPage(page.next_cursor ?? null, usesCursor ? undefined : nextOffset)}>Next</button>
             </div>
           )}
         </>
