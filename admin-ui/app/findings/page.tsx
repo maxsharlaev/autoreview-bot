@@ -91,6 +91,14 @@ function statusLabel(status: string): string {
   return Object.hasOwn(STATUSES, status) ? STATUSES[status as keyof typeof STATUSES] : status;
 }
 
+function compareFindingVersions(left: string, right: string): number {
+  const milliseconds = Date.parse(left) - Date.parse(right);
+  if (milliseconds !== 0) return milliseconds;
+  // The API preserves microseconds, which Date.parse truncates.
+  const fraction = (version: string) => Number(`0.${version.match(/\.(\d+)/)?.[1] ?? "0"}`);
+  return fraction(left) - fraction(right);
+}
+
 function findingsHref(params: URLSearchParams): string {
   return params.size ? `/findings/?${params}` : "/findings/";
 }
@@ -120,6 +128,7 @@ function FindingDetails({
   canEdit,
   closeHref,
   listedVersion,
+  onListStale,
   refreshRevision,
   onSessionExpired,
 }: {
@@ -128,6 +137,7 @@ function FindingDetails({
   canEdit: boolean;
   closeHref: string;
   listedVersion?: string;
+  onListStale: () => void;
   refreshRevision: number;
   onSessionExpired: () => void;
 }) {
@@ -142,7 +152,7 @@ function FindingDetails({
   const [stale, setStale] = useState<"conflict" | "unconfirmed" | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const mounted = useRef(false);
-  const checkedListVersion = useRef<string | undefined>(undefined);
+  const checkedVersionPair = useRef<string | undefined>(undefined);
   const controlsDisabled = busy || waitingForSave || loadingDetails || Boolean(loadError || stale) ||
     feedback?.kind === "incompatible";
 
@@ -200,10 +210,14 @@ function FindingDetails({
   }, [id, ownerId, canEdit, onSessionExpired, loadRevision, refreshRevision]);
 
   useEffect(() => {
-    if (!listedVersion || listedVersion === checkedListVersion.current || !finding || controlsDisabled) return;
-    checkedListVersion.current = listedVersion;
-    if (listedVersion !== finding.updated_at) setLoadRevision((previous) => previous + 1);
-  }, [listedVersion, finding, controlsDisabled]);
+    if (!listedVersion || !finding || controlsDisabled || listedVersion === finding.updated_at) return;
+    const pair = `${listedVersion}/${finding.updated_at}`;
+    if (pair === checkedVersionPair.current) return;
+    checkedVersionPair.current = pair;
+    const order = compareFindingVersions(listedVersion, finding.updated_at);
+    if (order > 0) setLoadRevision((previous) => previous + 1);
+    if (order < 0) onListStale();
+  }, [listedVersion, finding, controlsDisabled, onListStale]);
 
   function showMissingFinding() {
     rememberFindingVersion(id, null);
@@ -405,6 +419,7 @@ function FindingsPageContent() {
   const [sessionRevision, setSessionRevision] = useState(0);
   const expireSession = useCallback(() => setSessionExpired(true), []);
   const [revision, setRevision] = useState(0);
+  const refreshList = useCallback(() => setRevision((previous) => previous + 1), []);
   const [detailRefreshRevision, setDetailRefreshRevision] = useState(0);
   const [result, setResult] = useState<({ key: string } & (
     { page: AdminFindingList } | { error: Error }
@@ -480,10 +495,9 @@ function FindingsPageContent() {
   }, [sessionExpired, returnQuery, router]);
 
   useEffect(() => {
-    const refresh = () => setRevision((previous) => previous + 1);
-    findingStatusChanges.addEventListener("change", refresh);
-    return () => findingStatusChanges.removeEventListener("change", refresh);
-  }, []);
+    findingStatusChanges.addEventListener("change", refreshList);
+    return () => findingStatusChanges.removeEventListener("change", refreshList);
+  }, [refreshList]);
 
   useEffect(() => {
     if (!unmarkedLegacyPage) return;
@@ -606,6 +620,7 @@ function FindingsPageContent() {
           canEdit={me.role === "admin"}
           closeHref={findingsHref(pageParams)}
           listedVersion={listedVersion}
+          onListStale={refreshList}
           refreshRevision={detailRefreshRevision}
           onSessionExpired={expireSession}
         />

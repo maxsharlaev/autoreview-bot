@@ -430,23 +430,26 @@ describe("Findings", () => {
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(phase === "detail" ? 0 : 1);
   });
 
-  it("reloads details when the list reads a newer decision after the first detail refresh", async () => {
+  it.each(["list", "details"])("keeps the list and details in sync when %s reads the newer decision first", async (newerRead) => {
     nav.params.set("status", "all");
     const fetcher = mockApi();
     const request = fetcher.getMockImplementation()!;
     const newerDecision = {
       ...finding, current_status: "false_positive", status_reason: "Already tracked elsewhere",
-      status_changed_by: "another-admin", updated_at: "2026-01-01T00:00:02.123456Z",
+      status_changed_by: "another-admin", updated_at: "2026-01-01T00:00:01.123457Z",
     } satisfies AdminFindingDetail;
     let saved = false;
     let changed = false;
-    let releaseList!: () => void;
-    const listRefresh = new Promise<void>((resolve) => { releaseList = resolve; });
+    let releaseNewerRead!: () => void;
+    const newerResponse = new Promise<void>((resolve) => { releaseNewerRead = resolve; });
     fetcher.mockImplementation(async (path, init) => {
-      if (changed && path === endpoint) return Response.json(newerDecision);
+      if (saved && path === endpoint) {
+        if (newerRead === "details") await newerResponse;
+        if (changed) return Response.json(newerDecision);
+      }
       if (saved && path.startsWith("/api/v1/admin/findings?")) {
-        await listRefresh;
-        return Response.json({ items: [newerDecision], limit: 50, offset: 0, count: 1 });
+        if (newerRead === "list") await newerResponse;
+        if (changed) return Response.json({ items: [newerDecision], limit: 50, offset: 0, count: 1 });
       }
       const response = await request(path, init);
       if (path === `${endpoint}/suppress`) saved = true;
@@ -457,17 +460,21 @@ describe("Findings", () => {
     expect(await screen.findByRole("cell", { name: "Open" })).toBeTruthy();
     fireEvent.click(await within(details).findByRole("button", { name: "Accept risk" }));
 
-    await waitFor(() => expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(2));
-    await waitFor(() => expect(within(details).getByRole<HTMLButtonElement>("button", { name: "Reopen finding" }).disabled).toBe(false));
-    expect(within(details).getByText(/· Accepted risk ·/)).toBeTruthy();
+    if (newerRead === "list") {
+      await waitFor(() => expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(2));
+      await waitFor(() => expect(within(details).getByRole<HTMLButtonElement>("button", { name: "Reopen finding" }).disabled).toBe(false));
+      expect(within(details).getByText(/· Accepted risk ·/)).toBeTruthy();
+    } else {
+      expect(await screen.findByRole("cell", { name: "Accepted risk" })).toBeTruthy();
+    }
     changed = true;
-    releaseList();
+    releaseNewerRead();
 
     expect(await screen.findByRole("cell", { name: "False positive" })).toBeTruthy();
     expect(await within(details).findByText("Reason: Already tracked elsewhere")).toBeTruthy();
     expect(within(details).getByText(/· False positive ·/)).toBeTruthy();
     expect(within(details).getByText("Status updated to Accepted risk.")).toBeTruthy();
-    expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(3);
+    expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(newerRead === "list" ? 3 : 2);
   });
 
   it("reloads the current decision after a stale mutation without retrying it", async () => {
