@@ -91,14 +91,6 @@ function statusLabel(status: string): string {
   return Object.hasOwn(STATUSES, status) ? STATUSES[status as keyof typeof STATUSES] : status;
 }
 
-function compareFindingVersions(left: string, right: string): number {
-  const milliseconds = Date.parse(left) - Date.parse(right);
-  if (milliseconds !== 0) return milliseconds;
-  // The API preserves microseconds, which Date.parse truncates.
-  const fraction = (version: string) => Number(`0.${version.match(/\.(\d+)/)?.[1] ?? "0"}`);
-  return fraction(left) - fraction(right);
-}
-
 function findingsHref(params: URLSearchParams): string {
   return params.size ? `/findings/?${params}` : "/findings/";
 }
@@ -136,7 +128,7 @@ function FindingDetails({
   ownerId: string;
   canEdit: boolean;
   closeHref: string;
-  listedVersion?: string;
+  listedVersion: string | null | undefined;
   onListStale: () => void;
   refreshRevision: number;
   onSessionExpired: () => void;
@@ -153,6 +145,7 @@ function FindingDetails({
   const heading = useRef<HTMLHeadingElement>(null);
   const mounted = useRef(false);
   const checkedVersionPair = useRef<string | undefined>(undefined);
+  const savedStatus = useRef<string | undefined>(undefined);
   const controlsDisabled = busy || waitingForSave || loadingDetails || Boolean(loadError || stale) ||
     feedback?.kind === "incompatible";
 
@@ -210,13 +203,14 @@ function FindingDetails({
   }, [id, ownerId, canEdit, onSessionExpired, loadRevision, refreshRevision]);
 
   useEffect(() => {
-    if (!listedVersion || !finding || controlsDisabled || listedVersion === finding.updated_at) return;
+    if (listedVersion === undefined || !finding || controlsDisabled || listedVersion === finding.updated_at) return;
+    if (listedVersion === null && (!savedStatus.current || savedStatus.current === finding.current_status)) return;
     const pair = `${listedVersion}/${finding.updated_at}`;
     if (pair === checkedVersionPair.current) return;
     checkedVersionPair.current = pair;
-    const order = compareFindingVersions(listedVersion, finding.updated_at);
-    if (order > 0) setLoadRevision((previous) => previous + 1);
-    if (order < 0) onListStale();
+    // Versions are opaque. Either request may have read before the last write.
+    if (listedVersion !== null) setLoadRevision((previous) => previous + 1);
+    onListStale();
   }, [listedVersion, finding, controlsDisabled, onListStale]);
 
   function showMissingFinding() {
@@ -293,6 +287,8 @@ function FindingDetails({
         : await suppressFinding(id, action, reason.trim(), expectedUpdatedAt);
       const label = statusLabel(updated.current_status);
       rememberFindingVersion(id, null);
+      savedStatus.current = updated.current_status;
+      checkedVersionPair.current = undefined;
       setFinding(updated);
       setReason("");
       findingStatusChanges.dispatchEvent(new Event("change"));
@@ -460,7 +456,7 @@ function FindingsPageContent() {
   const queryString = query.toString();
   const loadKey = `${revision}:${queryString}`;
   const page = result?.key === loadKey && "page" in result ? result.page : null;
-  const listedVersion = page?.items.find((item) => item.id === findingId)?.updated_at;
+  const listedVersion = page ? page.items.find((item) => item.id === findingId)?.updated_at ?? null : undefined;
   const error = result?.key === loadKey && "error" in result ? result.error : null;
   const usesCursor = page && !explicitOffset && (Object.hasOwn(page, "previous_cursor") || Object.hasOwn(page, "next_cursor"));
   const incompatibleCursor = Boolean(page && cursor && !usesCursor);
