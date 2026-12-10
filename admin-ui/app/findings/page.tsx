@@ -119,6 +119,7 @@ function FindingDetails({
   ownerId,
   canEdit,
   closeHref,
+  listedVersion,
   refreshRevision,
   onSessionExpired,
 }: {
@@ -126,6 +127,7 @@ function FindingDetails({
   ownerId: string;
   canEdit: boolean;
   closeHref: string;
+  listedVersion?: string;
   refreshRevision: number;
   onSessionExpired: () => void;
 }) {
@@ -140,6 +142,7 @@ function FindingDetails({
   const [stale, setStale] = useState<"conflict" | "unconfirmed" | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const mounted = useRef(false);
+  const checkedListVersion = useRef<string | undefined>(undefined);
   const controlsDisabled = busy || waitingForSave || loadingDetails || Boolean(loadError || stale) ||
     feedback?.kind === "incompatible";
 
@@ -195,6 +198,12 @@ function FindingDetails({
     loadDetails(Boolean(pending));
     return () => controller.abort();
   }, [id, ownerId, canEdit, onSessionExpired, loadRevision, refreshRevision]);
+
+  useEffect(() => {
+    if (!listedVersion || listedVersion === checkedListVersion.current || !finding || controlsDisabled) return;
+    checkedListVersion.current = listedVersion;
+    if (listedVersion !== finding.updated_at) setLoadRevision((previous) => previous + 1);
+  }, [listedVersion, finding, controlsDisabled]);
 
   function showMissingFinding() {
     rememberFindingVersion(id, null);
@@ -436,6 +445,7 @@ function FindingsPageContent() {
   const queryString = query.toString();
   const loadKey = `${revision}:${queryString}`;
   const page = result?.key === loadKey && "page" in result ? result.page : null;
+  const listedVersion = page?.items.find((item) => item.id === findingId)?.updated_at;
   const error = result?.key === loadKey && "error" in result ? result.error : null;
   const usesCursor = page && !explicitOffset && (Object.hasOwn(page, "previous_cursor") || Object.hasOwn(page, "next_cursor"));
   const incompatibleCursor = Boolean(page && cursor && !usesCursor);
@@ -595,6 +605,7 @@ function FindingsPageContent() {
           ownerId={ownerId}
           canEdit={me.role === "admin"}
           closeHref={findingsHref(pageParams)}
+          listedVersion={listedVersion}
           refreshRevision={detailRefreshRevision}
           onSessionExpired={expireSession}
         />

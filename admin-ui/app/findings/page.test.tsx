@@ -430,7 +430,7 @@ describe("Findings", () => {
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(phase === "detail" ? 0 : 1);
   });
 
-  it("shows a newer decision in the list and details without changing the save confirmation", async () => {
+  it("reloads details when the list reads a newer decision after the first detail refresh", async () => {
     nav.params.set("status", "all");
     const fetcher = mockApi();
     const request = fetcher.getMockImplementation()!;
@@ -439,9 +439,13 @@ describe("Findings", () => {
       status_changed_by: "another-admin", updated_at: "2026-01-01T00:00:02.123456Z",
     } satisfies AdminFindingDetail;
     let saved = false;
+    let changed = false;
+    let releaseList!: () => void;
+    const listRefresh = new Promise<void>((resolve) => { releaseList = resolve; });
     fetcher.mockImplementation(async (path, init) => {
-      if (saved && path === endpoint) return Response.json(newerDecision);
+      if (changed && path === endpoint) return Response.json(newerDecision);
       if (saved && path.startsWith("/api/v1/admin/findings?")) {
+        await listRefresh;
         return Response.json({ items: [newerDecision], limit: 50, offset: 0, count: 1 });
       }
       const response = await request(path, init);
@@ -453,10 +457,17 @@ describe("Findings", () => {
     expect(await screen.findByRole("cell", { name: "Open" })).toBeTruthy();
     fireEvent.click(await within(details).findByRole("button", { name: "Accept risk" }));
 
+    await waitFor(() => expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(2));
+    await waitFor(() => expect(within(details).getByRole<HTMLButtonElement>("button", { name: "Reopen finding" }).disabled).toBe(false));
+    expect(within(details).getByText(/· Accepted risk ·/)).toBeTruthy();
+    changed = true;
+    releaseList();
+
     expect(await screen.findByRole("cell", { name: "False positive" })).toBeTruthy();
     expect(await within(details).findByText("Reason: Already tracked elsewhere")).toBeTruthy();
     expect(within(details).getByText(/· False positive ·/)).toBeTruthy();
     expect(within(details).getByText("Status updated to Accepted risk.")).toBeTruthy();
+    expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(3);
   });
 
   it("reloads the current decision after a stale mutation without retrying it", async () => {
