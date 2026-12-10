@@ -241,14 +241,18 @@ function FindingDetails({
     setBusy(true);
     setFeedback(null);
     const pending = operation()
-      .then((outcome) => {
-        if (mounted.current) setFeedback(outcome);
-        else if (outcome) completedFindingFeedback.set(id, outcome);
-        return outcome;
-      })
       .finally(() => {
         pendingFindingSaves.delete(id);
         setBusy(false);
+      })
+      .then((outcome) => {
+        if (mounted.current) {
+          setFeedback(outcome);
+          if (outcome?.kind === "success") setLoadRevision((previous) => previous + 1);
+        } else if (outcome) {
+          completedFindingFeedback.set(id, outcome);
+        }
+        return outcome;
       });
     pendingFindingSaves.set(id, pending);
   }
@@ -375,10 +379,10 @@ function FindingDetails({
               )}
             </div>
           )}
-          {feedback?.kind === "success" && <p role="status">{feedback.message}</p>}
           {(actionFeedback || unconfirmedFeedback) && <p className="error" role="alert">{actionFeedback || unconfirmedFeedback}</p>}
         </>
       )}
+      {feedback?.kind === "success" && <p role="status">{feedback.message}</p>}
     </section>
   );
 }
