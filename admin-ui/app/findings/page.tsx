@@ -152,7 +152,10 @@ function FindingDetails({
       findingStatusChanges.dispatchEvent(new Event("change"));
     } catch (error) {
       if (isSessionExpired(error)) onSessionExpired();
-      else setActionError(`${message} Reload its details before trying again.`);
+      else {
+        setActionError(`${message} Reload its details before trying again.`);
+        findingStatusChanges.dispatchEvent(new Event("change"));
+      }
     }
   }
 
@@ -442,6 +445,9 @@ function FindingsPageContent() {
           </select>
         </label>
         <button className="primary" type="submit">Apply filters</button>
+        <button className="secondary" type="button" onClick={() => setRevision((previous) => previous + 1)}>
+          Refresh findings
+        </button>
       </form>
 
       {findingId && !validFindingId && <p className="error" role="alert">Invalid finding link.</p>}

@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import delete, inspect, select, update
+from sqlalchemy import delete, func, inspect, select, update
 from tests.test_admin_api import FakeRedis
 from tests.test_admin_guards_db import _asyncpg_url, _skip_reason, _upgrade_head
 from tests.test_finding_suppression import _view
@@ -302,25 +302,32 @@ async def test_reconciliation_fences_a_late_save_and_observes_a_committed_save(f
             )
         assert late.value.status_code == 409
 
-    started = asyncio.Event()
-
-    async def read_after_save():
-        async with factory() as session:
-            started.set()
-            return await reconcile_finding(
-                fid, session, None, admin, AdminFindingReconcileRequest(expected_updated_at=fenced.updated_at)
-            )
-
-    async with factory() as writer:
+    async with factory() as writer, factory() as recovery:
+        writer_pid = await writer.scalar(select(func.pg_backend_pid()))
+        recovery_pid = await recovery.scalar(select(func.pg_backend_pid()))
         await writer.execute(
             update(Finding)
             .where(Finding.id == fid, Finding.updated_at == fenced.updated_at)
             .values(current_status="accepted", status_reason="decision from the original save")
         )
-        pending = asyncio.create_task(read_after_save())
-        await started.wait()
-        await writer.commit()
-    current = await pending
+        pending = asyncio.create_task(
+            reconcile_finding(
+                fid, recovery, None, admin, AdminFindingReconcileRequest(expected_updated_at=fenced.updated_at)
+            )
+        )
+        try:
+            async with asyncio.timeout(5):
+                while writer_pid not in await writer.scalar(select(func.pg_blocking_pids(recovery_pid))):
+                    if pending.done():
+                        pending.result()
+                        pytest.fail("reconciliation finished without waiting on the original write")
+                    await asyncio.sleep(0.01)
+            await writer.commit()
+            current = await pending
+        finally:
+            if not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
     assert current.current_status == "accepted"
     assert current.status_reason == "decision from the original save"
 

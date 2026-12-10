@@ -320,6 +320,38 @@ describe("Findings", () => {
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
   });
 
+  it("refreshes the Open list even if reconciliation fails and the panel closes", async () => {
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    let recoveryUnavailable = true;
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === `${endpoint}/reconcile` && recoveryUnavailable) {
+        return Response.json({ detail: "Temporary failure" }, { status: 503 });
+      }
+      const response = await request(path, init);
+      if (path === `${endpoint}/suppress`) throw new TypeError("Connection lost");
+      return response;
+    });
+    const view = render(<FindingsPage />);
+    expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Accept risk" }));
+    expect(await screen.findByRole("button", { name: "Reload details" })).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Accept risk" }).disabled).toBe(true);
+
+    const detailParams = nav.params;
+    nav.params = new URLSearchParams({ repo: "acme/repo", pr: "53" });
+    view.rerender(<FindingsPage />);
+    expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh findings" }));
+    expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
+
+    recoveryUnavailable = false;
+    nav.params = detailParams;
+    view.rerender(<FindingsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Reload details" }));
+    await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "Reopen finding" }).disabled).toBe(false));
+  });
+
   it("blocks stale actions after a failed reload and retains the reason draft", async () => {
     const fetcher = mockApi("admin", 1, true);
     const request = fetcher.getMockImplementation()!;
