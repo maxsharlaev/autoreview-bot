@@ -74,6 +74,10 @@ function isSessionExpired(error: unknown): boolean {
   return error instanceof AdminApiError && error.status === 401;
 }
 
+function isSessionChanged(error: unknown): boolean {
+  return error instanceof AdminApiError && error.status === 412 && error.message === "admin session changed";
+}
+
 function isFindingMissing(error: unknown): boolean {
   return error instanceof AdminApiError && error.status === 404 && error.message === "finding not found";
 }
@@ -84,7 +88,8 @@ function rejectsVersionedTriage(error: unknown): boolean {
     const issues: unknown = JSON.parse(error.message);
     return Array.isArray(issues) && issues.some((issue) =>
       issue?.type === "extra_forbidden" && Array.isArray(issue.loc) &&
-      issue.loc.length === 2 && issue.loc[0] === "body" && issue.loc[1] === "expected_updated_at"
+      issue.loc.length === 2 && issue.loc[0] === "body" &&
+      ["expected_updated_at", "expected_session_ref"].includes(issue.loc[1])
     );
   } catch {
     return false;
@@ -129,6 +134,7 @@ function FindingDetails({
   onListStale,
   refreshRevision,
   onSessionExpired,
+  onSessionChanged,
 }: {
   id: string;
   ownerId: string;
@@ -140,6 +146,7 @@ function FindingDetails({
   onListStale: () => void;
   refreshRevision: number;
   onSessionExpired: () => void;
+  onSessionChanged: () => void;
 }) {
   const [finding, setFinding] = useState<AdminFindingDetail | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -155,7 +162,7 @@ function FindingDetails({
   const checkedVersionPair = useRef<string | undefined>(undefined);
   const observedStatus = feedback?.observedStatus;
   const controlsDisabled = busy || waitingForSave || loadingDetails || Boolean(loadError || stale) ||
-    feedback?.kind === "incompatible";
+    feedback?.kind === "incompatible" || (canEdit && !sessionRef);
 
   useEffect(() => {
     mounted.current = true;
@@ -164,7 +171,7 @@ function FindingDetails({
   }, []);
 
   useEffect(() => {
-    const pending = canEdit ? pendingFindingSaves.get(id) : undefined;
+    const pending = pendingFindingSaves.get(id);
     let controller = new AbortController();
     function loadDetails(readOnly: boolean, outcome?: FindingOperationFeedback | null) {
       const signal = controller.signal;
@@ -237,11 +244,12 @@ function FindingDetails({
   }
 
   async function refreshStatus(outcome: "conflict" | "unconfirmed"): Promise<FindingOperationFeedback | null> {
+    if (!sessionRef) return null;
     setStale(outcome);
     const message = outcome === "conflict" ? "This finding changed." : "The save could not be confirmed.";
     try {
       const version = outcome === "unconfirmed" ? findingSaveVersion(id) : null;
-      const current = version ? await reconcileFinding(id, version) : await getFinding(id, ownerId);
+      const current = version ? await reconcileFinding(id, version, sessionRef) : await getFinding(id, ownerId);
       if (version) rememberFindingVersion(id, null);
       setFinding(current);
       setLoadError("");
@@ -254,6 +262,10 @@ function FindingDetails({
     } catch (error) {
       if (isSessionExpired(error)) {
         onSessionExpired();
+        return null;
+      }
+      if (isSessionChanged(error)) {
+        onSessionChanged();
         return null;
       }
       if (isFindingMissing(error)) {
@@ -299,11 +311,12 @@ function FindingDetails({
   }
 
   async function saveStatus(action: FindingSuppression | "reopen", expectedUpdatedAt: string): Promise<FindingOperationFeedback | null> {
+    if (!sessionRef) return null;
     rememberFindingVersion(id, expectedUpdatedAt);
     try {
       const updated = action === "reopen"
-        ? await unsuppressFinding(id, expectedUpdatedAt)
-        : await suppressFinding(id, action, reason.trim(), expectedUpdatedAt);
+        ? await unsuppressFinding(id, expectedUpdatedAt, sessionRef)
+        : await suppressFinding(id, action, reason.trim(), expectedUpdatedAt, sessionRef);
       const label = statusLabel(updated.current_status);
       rememberFindingVersion(id, null);
       setFinding(updated);
@@ -314,6 +327,10 @@ function FindingDetails({
       if (isSessionExpired(error)) {
         rememberFindingVersion(id, null);
         onSessionExpired();
+        return null;
+      } else if (isSessionChanged(error)) {
+        rememberFindingVersion(id, null);
+        onSessionChanged();
         return null;
       } else if (isFindingMissing(error)) {
         showMissingFinding();
@@ -386,12 +403,13 @@ function FindingDetails({
           {finding.status_reason && <p className="finding-text">Reason: {finding.status_reason}</p>}
           {canEdit && (
             <div className="finding-actions">
+              {!sessionRef && <p role="alert">Changing finding status requires a compatible API.</p>}
               {waitingForSave && !loadError && <p className="muted" role="status">Waiting for the current decision…</p>}
               {OPEN_STATUSES.includes(finding.current_status) && (
                 <>
                   <label className="field-label">
                     Reason (optional)
-                    <textarea value={reason} onChange={(event) => setReason(event.target.value)} maxLength={1000} disabled={busy || waitingForSave} />
+                    <textarea value={reason} onChange={(event) => setReason(event.target.value)} maxLength={1000} disabled={busy || waitingForSave || !sessionRef} />
                   </label>
                   <div className="findings-buttons">
                     <button type="button" className="secondary" disabled={controlsDisabled} onClick={() => updateStatus("false_positive")}>
@@ -409,7 +427,7 @@ function FindingDetails({
                 </button>
               )}
               {stale && (
-                <button type="button" className="secondary" disabled={busy || waitingForSave || loadingDetails} onClick={() => runFindingOperation(() => refreshStatus(stale))}>
+                <button type="button" className="secondary" disabled={busy || waitingForSave || loadingDetails || !sessionRef} onClick={() => runFindingOperation(() => refreshStatus(stale))}>
                   Reload details
                 </button>
               )}
@@ -429,10 +447,17 @@ function FindingsPageContent() {
   const [me, setMe] = useState<AdminMe | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [sessionError, setSessionError] = useState("");
+  const [sessionChanged, setSessionChanged] = useState(false);
   const [sessionRevision, setSessionRevision] = useState(0);
   const expireSession = useCallback(() => setSessionExpired(true), []);
   const [revision, setRevision] = useState(0);
   const refreshList = useCallback(() => setRevision((previous) => previous + 1), []);
+  const reloadSession = useCallback(() => {
+    setMe(null);
+    setSessionChanged(true);
+    setSessionRevision((previous) => previous + 1);
+    refreshList();
+  }, [refreshList]);
   const [detailRefreshRevision, setDetailRefreshRevision] = useState(0);
   const [result, setResult] = useState<({ key: string } & (
     { page: AdminFindingList } | { error: Error }
@@ -593,6 +618,7 @@ function FindingsPageContent() {
 
   return (
     <Shell user={me} pageTitle="Findings">
+      {sessionChanged && <p role="status">Your admin session changed. Review the finding before making a decision.</p>}
       <form className="toolbar findings-filters" key={`${filterKey}:${rawPr}`} onSubmit={applyFilters}>
         <label className="field-label">
           Repository
@@ -641,6 +667,7 @@ function FindingsPageContent() {
           onListStale={refreshList}
           refreshRevision={detailRefreshRevision}
           onSessionExpired={expireSession}
+          onSessionChanged={reloadSession}
         />
       )}
       {invalidPr && <p className="error" role="alert">PR number must be an integer from 1 to {MAX_FILTER_INTEGER}.</p>}

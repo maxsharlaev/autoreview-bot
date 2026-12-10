@@ -198,6 +198,20 @@ async def test_suppress_reappear_unsuppress_flow(factory) -> None:  # noqa: ANN0
                 assert "evidence" not in listed["items"][0]
                 initial = (await viewer.get(f"/api/v1/admin/findings/{fid}")).json()
                 assert initial["evidence"] == "evidence"
+                root_ref = (await root.get("/api/v1/admin/me")).json()["session_ref"]
+                viewer_ref = (await viewer.get("/api/v1/admin/me")).json()["session_ref"]
+                for action, fields in (("suppress", {"status": "accepted"}), ("reconcile", {}), ("unsuppress", {})):
+                    rejected = await root.post(
+                        f"/api/v1/admin/findings/{fid}/{action}",
+                        json={
+                            **fields,
+                            "expected_updated_at": initial["updated_at"],
+                            "expected_session_ref": viewer_ref,
+                        },
+                    )
+                    assert rejected.status_code == 412
+                    assert rejected.json() == {"detail": "admin session changed"}
+                assert (await viewer.get(f"/api/v1/admin/findings/{fid}")).json() == initial
                 assert (
                     await viewer.post(f"/api/v1/admin/findings/{fid}/suppress", json={"status": "accepted"})
                 ).status_code == 403
@@ -212,6 +226,7 @@ async def test_suppress_reappear_unsuppress_flow(factory) -> None:  # noqa: ANN0
                     f"/api/v1/admin/findings/{fid}/suppress",
                     json={
                         "status": "false_positive",
+                        "expected_session_ref": root_ref,
                         "reason": " noise ",
                         "expected_updated_at": initial["updated_at"],
                     },

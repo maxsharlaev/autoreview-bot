@@ -274,8 +274,13 @@ async def logout(
 
 @router.get("/me", response_model=AdminMeResponse)
 async def me(principal: AdminPrincipalDep) -> AdminMeResponse:
-    session_ref = sha256(f"admin-ui:{principal.session_token}".encode()).hexdigest()
-    return AdminMeResponse(login=principal.login, role=principal.role, kind=principal.kind, session_ref=session_ref)
+    return AdminMeResponse(
+        login=principal.login, role=principal.role, kind=principal.kind, session_ref=_admin_session_ref(principal)
+    )
+
+
+def _admin_session_ref(principal: AdminPrincipal) -> str:
+    return sha256(f"admin-ui:{principal.session_token}".encode()).hexdigest()
 
 
 def _admin_only(principal: AdminPrincipal) -> AdminPrincipal:
@@ -681,6 +686,12 @@ async def _finish_finding_update(session: Any, finding_id: uuid.UUID) -> AdminFi
     return detail
 
 
+def _require_finding_editor(principal: AdminPrincipal, expected_session_ref: str | None) -> None:
+    if expected_session_ref is not None and not _secure_eq(expected_session_ref, _admin_session_ref(principal)):
+        raise HTTPException(status_code=412, detail="admin session changed")
+    _admin_only(principal)
+
+
 @router.post("/findings/{finding_id}/reconcile", response_model=AdminFindingDetail)
 async def reconcile_finding(
     finding_id: uuid.UUID,
@@ -689,7 +700,7 @@ async def reconcile_finding(
     principal: AdminPrincipalDep,
     body: AdminFindingReconcileRequest,
 ) -> AdminFindingDetail:
-    _admin_only(principal)
+    _require_finding_editor(principal, body.expected_session_ref)
     # A delayed save and reconciliation compete for the same version. If reconciliation
     # wins, it retires that version without changing the decision or its audit fields.
     await session.execute(
@@ -708,7 +719,7 @@ async def suppress_finding(
     principal: AdminPrincipalDep,
     body: AdminFindingSuppressRequest,
 ) -> AdminFindingDetail:
-    _admin_only(principal)
+    _require_finding_editor(principal, body.expected_session_ref)
     # Single UPDATE; a review run already in flight may still overwrite it (documented residual risk).
     stmt = update(Finding).where(Finding.id == finding_id)
     if body.expected_updated_at is not None:
@@ -739,7 +750,7 @@ async def unsuppress_finding(
     principal: AdminPrincipalDep,
     body: AdminFindingUnsuppressRequest,
 ) -> AdminFindingDetail:
-    _admin_only(principal)
+    _require_finding_editor(principal, body.expected_session_ref)
     stmt = update(Finding).where(
         Finding.id == finding_id, Finding.current_status.in_(sorted(SUPPRESSED_FINDING_STATUSES))
     )

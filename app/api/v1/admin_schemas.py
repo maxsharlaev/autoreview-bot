@@ -156,18 +156,21 @@ class AdminFindingSuppressRequest(BaseModel):
     status: Literal["accepted", "false_positive"]
     reason: str | None = Field(default=None, max_length=MAX_FINDING_REASON_LENGTH)
     expected_updated_at: AwareDatetime | None = None
+    expected_session_ref: str | None = Field(default=None, max_length=64)
 
 
 class AdminFindingUnsuppressRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_updated_at: AwareDatetime | None = None
+    expected_session_ref: str | None = Field(default=None, max_length=64)
 
 
 class AdminFindingReconcileRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_updated_at: AwareDatetime
+    expected_session_ref: str | None = Field(default=None, max_length=64)
 
 
 class AdminCommentCleanupRequest(BaseModel):

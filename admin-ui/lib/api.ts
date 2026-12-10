@@ -191,10 +191,11 @@ export function getFinding(id: string, ownerId: string, signal?: AbortSignal): P
   return withRequestDeadline((deadline) => apiGet<AdminFindingDetail>(path, deadline), signal);
 }
 
-export function reconcileFinding(id: string, expectedUpdatedAt: string): Promise<AdminFindingDetail> {
+export function reconcileFinding(id: string, expectedUpdatedAt: string, sessionRef: string): Promise<AdminFindingDetail> {
   return withRequestDeadline((signal) =>
     apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/reconcile`, {
       expected_updated_at: expectedUpdatedAt,
+      expected_session_ref: sessionRef,
     }, signal)
   );
 }
@@ -203,21 +204,24 @@ export function suppressFinding(
   id: string,
   status: FindingSuppression,
   reason: string,
-  expectedUpdatedAt: string
+  expectedUpdatedAt: string,
+  sessionRef: string
 ): Promise<AdminFindingDetail> {
   return withRequestDeadline((signal) =>
     apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/suppress`, {
       status,
       reason,
       expected_updated_at: expectedUpdatedAt,
+      expected_session_ref: sessionRef,
     }, signal)
   );
 }
 
-export function unsuppressFinding(id: string, expectedUpdatedAt: string): Promise<AdminFindingDetail> {
+export function unsuppressFinding(id: string, expectedUpdatedAt: string, sessionRef: string): Promise<AdminFindingDetail> {
   return withRequestDeadline((signal) =>
     apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/unsuppress`, {
       expected_updated_at: expectedUpdatedAt,
+      expected_session_ref: sessionRef,
     }, signal)
   );
 }

@@ -136,14 +136,14 @@ describe("Findings", () => {
     expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
     const post = fetcher.mock.calls.find(([path]) => path === `${endpoint}/suppress`);
     expect(JSON.parse(String(post?.[1]?.body))).toEqual({
-      status, reason: "Reviewed by triage", expected_updated_at: finding.updated_at,
+      status, reason: "Reviewed by triage", expected_updated_at: finding.updated_at, expected_session_ref: expect.any(String),
     });
 
     fireEvent.click(within(details).getByRole("button", { name: "Reopen finding" }));
     expect(await screen.findByText("Status updated to Open.")).toBeTruthy();
     expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
     expect(JSON.parse(String(fetcher.mock.calls.find(([path]) => path === `${endpoint}/unsuppress`)?.[1]?.body))).toEqual({
-      expected_updated_at: "2026-01-01T00:00:01.123456Z",
+      expected_updated_at: "2026-01-01T00:00:01.123456Z", expected_session_ref: expect.any(String),
     });
   });
 
@@ -535,6 +535,62 @@ describe("Findings", () => {
     expect(within(details).queryByText("Status updated to Accepted risk.")).toBeNull();
   });
 
+  it("reloads the displayed administrator after a session mismatch without replaying the decision", async () => {
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    let session = { login: "first-admin", session_ref: "first-session" };
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === "/api/v1/admin/me") return Response.json({ ...session, role: "admin", kind: "user" });
+      if (path === `${endpoint}/suppress` && JSON.parse(String(init?.body)).expected_session_ref !== session.session_ref) {
+        return Response.json({ detail: "admin session changed" }, { status: 412 });
+      }
+      return request(path, init);
+    });
+    render(<FindingsPage />);
+    expect(await screen.findByText("first-admin")).toBeTruthy();
+    const accept = await screen.findByRole("button", { name: "Accept risk" });
+    session = { login: "second-admin", session_ref: "second-session" };
+    fireEvent.click(accept);
+
+    expect(await screen.findByText("second-admin")).toBeTruthy();
+    expect(screen.getByText("Your admin session changed. Review the finding before making a decision.")).toBeTruthy();
+    const nextAccept = await screen.findByRole<HTMLButtonElement>("button", { name: "Accept risk" });
+    await waitFor(() => expect(nextAccept.disabled).toBe(false));
+    const writes = () => fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`);
+    expect(writes()).toHaveLength(1);
+    expect(JSON.parse(String(writes()[0][1]?.body)).expected_session_ref).toBe("first-session");
+    fireEvent.click(nextAccept);
+    expect(await screen.findByText("Status updated to Accepted risk.")).toBeTruthy();
+    expect(JSON.parse(String(writes()[1][1]?.body)).expected_session_ref).toBe("second-session");
+  });
+
+  it("updates a viewer's open details after an administrator's pending decision settles", async () => {
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    let viewer = false;
+    let releaseSave!: () => void;
+    const save = new Promise<void>((resolve) => { releaseSave = resolve; });
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === "/api/v1/admin/me" && viewer) {
+        return Response.json({ login: "observer", role: "viewer", kind: "user", session_ref: "viewer-session" });
+      }
+      if (path === `${endpoint}/suppress`) await save;
+      return request(path, init);
+    });
+    const first = render(<FindingsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Accept risk" }));
+    first.unmount();
+    viewer = true;
+    render(<FindingsPage />);
+    const details = await screen.findByRole("region", { name: "Finding details" });
+    expect(await within(details).findByText(/· Open ·/)).toBeTruthy();
+    releaseSave();
+
+    expect(await within(details).findByText(/· Accepted risk ·/)).toBeTruthy();
+    expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
+    expect(within(details).queryByText("Status updated to Accepted risk.")).toBeNull();
+  });
+
   it("reloads the current decision after a stale mutation without retrying it", async () => {
     const fetcher = mockApi("admin", 1, true);
     render(<FindingsPage />);
@@ -627,16 +683,18 @@ describe("Findings", () => {
     expect(screen.queryByText("Could not load finding: Temporary detail failure")).toBeNull();
     const attempts = fetcher.mock.calls.filter(([path]) => path === `${endpoint}/reconcile`);
     expect(attempts).toHaveLength(2);
-    expect(JSON.parse(String(attempts[1][1]?.body))).toEqual({ expected_updated_at: finding.updated_at });
+    expect(JSON.parse(String(attempts[1][1]?.body))).toEqual({
+      expected_updated_at: finding.updated_at, expected_session_ref: expect.any(String),
+    });
   });
 
-  it("disables triage if an older API rejects the version check without retrying the write", async () => {
+  it.each(["expected_updated_at", "expected_session_ref"])("disables triage if an older API rejects %s without retrying the write", async (field) => {
     const fetcher = mockApi();
     const request = fetcher.getMockImplementation()!;
     fetcher.mockImplementation(async (path, init) => {
       if (path === `${endpoint}/suppress`) {
         return Response.json({
-          detail: [{ type: "extra_forbidden", loc: ["body", "expected_updated_at"], msg: "Extra inputs are not permitted" }],
+          detail: [{ type: "extra_forbidden", loc: ["body", field], msg: "Extra inputs are not permitted" }],
         }, { status: 422 });
       }
       return request(path, init);
