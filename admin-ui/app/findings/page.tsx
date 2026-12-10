@@ -101,17 +101,20 @@ function FindingDetails({
   ownerId,
   canEdit,
   closeHref,
+  refreshRevision,
   onSessionExpired,
 }: {
   id: string;
   ownerId: string;
   canEdit: boolean;
   closeHref: string;
+  refreshRevision: number;
   onSessionExpired: () => void;
 }) {
   const [finding, setFinding] = useState<AdminFindingDetail | null>(null);
   const [loadError, setLoadError] = useState("");
   const [loadRevision, setLoadRevision] = useState(0);
+  const [loadingDetails, setLoadingDetails] = useState(true);
   const [actionError, setActionError] = useState("");
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -119,14 +122,19 @@ function FindingDetails({
   const [stale, setStale] = useState<"conflict" | "unconfirmed" | null>(null);
   const [confirmation, setConfirmation] = useState("");
   const heading = useRef<HTMLHeadingElement>(null);
+  const controlsDisabled = busy || waitingForSave || loadingDetails || Boolean(loadError || stale);
 
   useEffect(() => {
     heading.current?.focus();
+  }, []);
+
+  useEffect(() => {
     const pending = canEdit ? pendingFindingSaves.get(id) : undefined;
     let controller = new AbortController();
     function loadDetails(readOnly: boolean) {
       const signal = controller.signal;
       setLoadError("");
+      setLoadingDetails(true);
       getFinding(id, ownerId, signal)
         .then((detail) => {
           if (signal.aborted) return;
@@ -144,6 +152,9 @@ function FindingDetails({
             if (isFindingMissing(error)) setFinding(null);
             setLoadError(error.message);
           }
+        })
+        .finally(() => {
+          if (!signal.aborted) setLoadingDetails(false);
         });
     }
     if (pending) {
@@ -158,7 +169,7 @@ function FindingDetails({
     }
     loadDetails(Boolean(pending));
     return () => controller.abort();
-  }, [id, ownerId, canEdit, onSessionExpired, loadRevision]);
+  }, [id, ownerId, canEdit, onSessionExpired, loadRevision, refreshRevision]);
 
   function showMissingFinding() {
     rememberFindingVersion(id, null);
@@ -200,7 +211,7 @@ function FindingDetails({
   }
 
   function updateStatus(action: FindingSuppression | "reopen") {
-    if (!finding || waitingForSave || stale || findingSaveVersion(id)) return;
+    if (!finding || controlsDisabled || findingSaveVersion(id)) return;
     runFindingOperation(() => saveStatus(action, finding.updated_at));
   }
 
@@ -237,7 +248,6 @@ function FindingDetails({
   }
 
   const suppressed = finding?.current_status === "accepted" || finding?.current_status === "false_positive";
-  const controlsDisabled = busy || waitingForSave || Boolean(stale);
 
   return (
     <section className="card finding-detail" aria-label="Finding details">
@@ -306,7 +316,7 @@ function FindingDetails({
                 </button>
               )}
               {stale && (
-                <button type="button" className="secondary" disabled={busy || waitingForSave} onClick={() => runFindingOperation(() => refreshStatus(stale))}>
+                <button type="button" className="secondary" disabled={busy || waitingForSave || loadingDetails} onClick={() => runFindingOperation(() => refreshStatus(stale))}>
                   Reload details
                 </button>
               )}
@@ -329,6 +339,7 @@ function FindingsPageContent() {
   const [sessionRevision, setSessionRevision] = useState(0);
   const expireSession = useCallback(() => setSessionExpired(true), []);
   const [revision, setRevision] = useState(0);
+  const [detailRefreshRevision, setDetailRefreshRevision] = useState(0);
   const [result, setResult] = useState<({ key: string } & (
     { page: AdminFindingList } | { error: Error }
   )) | null>(null);
@@ -373,17 +384,17 @@ function FindingsPageContent() {
   const returnQuery = search.toString();
 
   useEffect(() => {
-    let cancelled = false;
-    getMe()
+    const controller = new AbortController();
+    getMe(controller.signal)
       .then((principal) => {
-        if (!cancelled) setMe(principal);
+        if (!controller.signal.aborted) setMe(principal);
       })
       .catch((error: unknown) => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         if (isSessionExpired(error)) expireSession();
         else setSessionError(error instanceof Error ? error.message : "Could not check the session.");
       });
-    return () => { cancelled = true; };
+    return () => controller.abort();
   }, [expireSession, sessionRevision]);
 
   useEffect(() => {
@@ -437,6 +448,11 @@ function FindingsPageContent() {
     router.push(findingsHref(params));
   }
 
+  function refreshFindings() {
+    setRevision((previous) => previous + 1);
+    setDetailRefreshRevision((previous) => previous + 1);
+  }
+
   if (!me || sessionExpired) {
     return (
       <div className="login-container">
@@ -486,7 +502,7 @@ function FindingsPageContent() {
           </select>
         </label>
         <button className="primary" type="submit">Apply filters</button>
-        <button className="secondary" type="button" onClick={() => setRevision((previous) => previous + 1)}>
+        <button className="secondary" type="button" onClick={refreshFindings}>
           Refresh findings
         </button>
       </form>
@@ -499,6 +515,7 @@ function FindingsPageContent() {
           ownerId={ownerId}
           canEdit={me.role === "admin"}
           closeHref={findingsHref(pageParams)}
+          refreshRevision={detailRefreshRevision}
           onSessionExpired={expireSession}
         />
       )}

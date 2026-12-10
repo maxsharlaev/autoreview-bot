@@ -149,8 +149,9 @@ export async function apiPost<T>(path: string, body: unknown = {}, signal?: Abor
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
-export function getMe(): Promise<AdminMe> {
-  return apiGet<AdminMe>("/me");
+export function getMe(signal?: AbortSignal): Promise<AdminMe> {
+  if (!signal) return apiGet<AdminMe>("/me");
+  return withRequestDeadline((deadline) => apiGet<AdminMe>("/me", deadline), signal);
 }
 
 export function login(loginName: string, password: string): Promise<LoginResponse> {
@@ -165,14 +166,18 @@ export function getFindings(query: string, signal?: AbortSignal): Promise<AdminF
   return apiGet<AdminFindingList>(`/findings?${query}`, signal);
 }
 
-async function withFindingDeadline<T>(request: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
+async function withRequestDeadline<T>(request: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
   const controller = new AbortController();
   const cancel = () => controller.abort(signal?.reason);
   if (signal?.aborted) cancel();
   else signal?.addEventListener("abort", cancel, { once: true });
-  const timer = setTimeout(() => controller.abort(), 15_000);
+  const timeout = new Error("Request timed out.");
+  const timer = setTimeout(() => controller.abort(timeout), 15_000);
   try {
     return await request(controller.signal);
+  } catch (error) {
+    if (controller.signal.reason === timeout) throw timeout;
+    throw error;
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", cancel);
@@ -182,11 +187,11 @@ async function withFindingDeadline<T>(request: (signal: AbortSignal) => Promise<
 export function getFinding(id: string, ownerId: string, signal?: AbortSignal): Promise<AdminFindingDetail> {
   const query = ownerId ? `?${new URLSearchParams({ owner_id: ownerId })}` : "";
   const path = `/findings/${encodeURIComponent(id)}${query}`;
-  return withFindingDeadline((deadline) => apiGet<AdminFindingDetail>(path, deadline), signal);
+  return withRequestDeadline((deadline) => apiGet<AdminFindingDetail>(path, deadline), signal);
 }
 
 export function reconcileFinding(id: string, expectedUpdatedAt: string): Promise<AdminFindingDetail> {
-  return withFindingDeadline((signal) =>
+  return withRequestDeadline((signal) =>
     apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/reconcile`, {
       expected_updated_at: expectedUpdatedAt,
     }, signal)
@@ -199,7 +204,7 @@ export function suppressFinding(
   reason: string,
   expectedUpdatedAt: string
 ): Promise<AdminFindingDetail> {
-  return withFindingDeadline((signal) =>
+  return withRequestDeadline((signal) =>
     apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/suppress`, {
       status,
       reason,
@@ -209,7 +214,7 @@ export function suppressFinding(
 }
 
 export function unsuppressFinding(id: string, expectedUpdatedAt: string): Promise<AdminFindingDetail> {
-  return withFindingDeadline((signal) =>
+  return withRequestDeadline((signal) =>
     apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/unsuppress`, {
       expected_updated_at: expectedUpdatedAt,
     }, signal)

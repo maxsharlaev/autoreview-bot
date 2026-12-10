@@ -174,6 +174,59 @@ describe("Findings", () => {
     expect(nav.router.push).toHaveBeenCalledWith(`/findings/?${expected}`);
   });
 
+  it("refreshes the open detail as well as the list for a viewer", async () => {
+    nav.params.set("status", "all");
+    const fetcher = mockApi("viewer");
+    const request = fetcher.getMockImplementation()!;
+    let accepted = false;
+    const updated = { ...finding, current_status: "accepted", status_reason: "Reviewed during triage" };
+    fetcher.mockImplementation(async (path, init) => {
+      if (accepted && path === endpoint) return Response.json(updated);
+      if (accepted && path.startsWith("/api/v1/admin/findings?")) {
+        return Response.json({ items: [updated], count: 1, limit: 50, offset: 0 });
+      }
+      return request(path, init);
+    });
+    render(<FindingsPage />);
+    const panel = await screen.findByRole("region", { name: "Finding details" });
+    await within(panel).findByText("Private evidence");
+    expect(panel.textContent).toContain("Open");
+    accepted = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh findings" }));
+
+    expect(await within(await screen.findByRole("table")).findByText("Accepted risk")).toBeTruthy();
+    expect(await within(panel).findByText("Reason: Reviewed during triage")).toBeTruthy();
+    expect(panel.textContent).toContain("Accepted risk");
+    expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(2);
+  });
+
+  it("preserves a draft and protects actions while refreshing an open detail", async () => {
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    let release!: () => void;
+    const detailRefresh = new Promise<void>((resolve) => { release = resolve; });
+    let detailReads = 0;
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === endpoint && ++detailReads === 2) {
+        await detailRefresh;
+        return Response.json({ ...finding, evidence: "Updated evidence" });
+      }
+      return request(path, init);
+    });
+    render(<FindingsPage />);
+    const reason = await screen.findByLabelText<HTMLTextAreaElement>("Reason (optional)");
+    const accept = screen.getByRole<HTMLButtonElement>("button", { name: "Accept risk" });
+    fireEvent.change(reason, { target: { value: "Preserve my draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh findings" }));
+    expect(accept.disabled).toBe(true);
+    expect(reason.value).toBe("Preserve my draft");
+    release();
+
+    expect(await screen.findByText("Updated evidence")).toBeTruthy();
+    expect(reason.value).toBe("Preserve my draft");
+    expect(accept.disabled).toBe(false);
+  });
+
   it("offers the previous cursor when triage leaves the last page empty", async () => {
     nav.params = new URLSearchParams({ cursor: nextCursor });
     const previousCursor = nextCursor.replace("next|", "previous_inclusive|");
@@ -550,6 +603,37 @@ describe("Findings", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("Temporary session failure");
     fireEvent.click(screen.getByRole("button", { name: "Retry session check" }));
     expect(await screen.findByText("Private evidence")).toBeTruthy();
+    expect(nav.router.replace).not.toHaveBeenCalled();
+  });
+
+  it("times out an unanswered session check and retries the bookmarked finding", async () => {
+    const fetcher = mockApi("viewer");
+    const request = fetcher.getMockImplementation()!;
+    let stalledSignal: AbortSignal | undefined;
+    fetcher.mockImplementationOnce(async (path, init) => {
+      expect(path).toBe("/api/v1/admin/me");
+      const signal = init?.signal;
+      if (!signal) throw new Error("Expected an abort signal for the session check");
+      stalledSignal = signal;
+      return new Promise<Response>((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      render(<FindingsPage />);
+      expect(screen.getByText("Checking session…")).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(stalledSignal?.aborted).toBe(true);
+    expect(screen.getByRole("alert").textContent).toContain("Request timed out.");
+
+    fetcher.mockImplementation(request);
+    fireEvent.click(screen.getByRole("button", { name: "Retry session check" }));
+    expect(await screen.findByText("Private evidence")).toBeTruthy();
+    expect(fetcher.mock.calls.filter(([path]) => path === "/api/v1/admin/me")).toHaveLength(2);
     expect(nav.router.replace).not.toHaveBeenCalled();
   });
 
