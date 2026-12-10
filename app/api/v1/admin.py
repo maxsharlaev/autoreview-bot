@@ -530,8 +530,8 @@ async def _load_finding(session: Any, finding_id: uuid.UUID) -> Finding | None:
     ).scalar_one_or_none()
 
 
-def _finding_page_cursor(finding: Finding, direction: str) -> str:
-    return f"{direction}|{finding.created_at.isoformat()}|{finding.id}"
+def _finding_page_cursor(direction: str, created_at: datetime, finding_id: uuid.UUID) -> str:
+    return f"{direction}|{created_at.isoformat()}|{finding_id}"
 
 
 @router.get("/findings", response_model=AdminFindingListResponse, response_model_exclude_unset=True)
@@ -548,15 +548,19 @@ async def list_findings(
     cursor: Annotated[str | None, Query(max_length=96, description="Empty to start cursor pagination")] = None,
 ) -> AdminFindingListResponse:
     backward = False
+    inclusive = False
     boundary = None
     if cursor:
         try:
             direction, created_at, finding_id = cursor.split("|")
             timestamp = datetime.fromisoformat(created_at)
-            if direction not in ("next", "previous") or timestamp.tzinfo is None or offset:
+            if direction not in ("next", "previous", "next_inclusive", "previous_inclusive"):
+                raise ValueError
+            if timestamp.tzinfo is None or offset:
                 raise ValueError
             boundary = (timestamp.astimezone(UTC), uuid.UUID(finding_id))
-            backward = direction == "previous"
+            backward = direction.startswith("previous")
+            inclusive = direction.endswith("_inclusive")
         except (ValueError, OverflowError):
             raise HTTPException(status_code=422, detail="invalid finding cursor") from None
 
@@ -588,6 +592,7 @@ async def list_findings(
         joined = joined.where(*filters)
         count_q = count_q.where(*filters)
     total = int((await session.execute(count_q)).scalar_one())
+    matching = joined
     joined = joined.options(selectinload(Finding.pull_request).selectinload(PullRequest.repository))
     if cursor is None:
         rows = (
@@ -599,9 +604,12 @@ async def list_findings(
             items=[AdminFindingItem(**_finding_fields(f)) for f in rows], limit=limit, offset=offset, count=total
         )
 
+    sort_key = tuple_(Finding.created_at, Finding.id)
     if boundary is not None:
-        sort_key = tuple_(Finding.created_at, Finding.id)
-        joined = joined.where(sort_key > boundary if backward else sort_key < boundary)
+        if backward:
+            joined = joined.where(sort_key >= boundary if inclusive else sort_key > boundary)
+        else:
+            joined = joined.where(sort_key <= boundary if inclusive else sort_key < boundary)
     if backward:
         joined = joined.order_by(Finding.created_at, Finding.id)
     else:
@@ -611,15 +619,35 @@ async def list_findings(
     page = list(rows[:limit])
     if backward:
         page.reverse()
-    has_previous = has_more if backward else boundary is not None or offset > 0
-    has_next = boundary is not None if backward else has_more
+    previous_cursor = None
+    next_cursor = None
+    if page:
+        first, last = page[0], page[-1]
+        first_key = (first.created_at, first.id)
+        last_key = (last.created_at, last.id)
+        has_previous = has_more if backward else False
+        has_next = has_more if not backward else False
+        if backward:
+            has_next = bool(await session.scalar(select(matching.where(sort_key < last_key).exists())))
+        elif boundary is not None or offset > 0:
+            has_previous = bool(await session.scalar(select(matching.where(sort_key > first_key).exists())))
+        if has_previous:
+            previous_cursor = _finding_page_cursor("previous", *first_key)
+        if has_next:
+            next_cursor = _finding_page_cursor("next", *last_key)
+    elif boundary is not None and total:
+        # An empty traversal can return across its original edge even if that row still exists.
+        if backward:
+            next_cursor = _finding_page_cursor("next_inclusive", *boundary)
+        else:
+            previous_cursor = _finding_page_cursor("previous_inclusive", *boundary)
     return AdminFindingListResponse(
         items=[AdminFindingItem(**_finding_fields(f)) for f in page],
         limit=limit,
         offset=offset,
         count=total,
-        previous_cursor=_finding_page_cursor(page[0], "previous") if page and has_previous else None,
-        next_cursor=_finding_page_cursor(page[-1], "next") if page and has_next else None,
+        previous_cursor=previous_cursor,
+        next_cursor=next_cursor,
     )
 
 

@@ -166,6 +166,26 @@ describe("Findings", () => {
     expect(nav.router.push).toHaveBeenCalledWith(`/findings/?${expected}`);
   });
 
+  it("offers the previous cursor when triage leaves the last page empty", async () => {
+    nav.params = new URLSearchParams({ cursor: nextCursor });
+    const previousCursor = nextCursor.replace("next|", "previous_inclusive|");
+    const fetcher = mockApi("admin");
+    const request = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (path, init) => {
+      if (path.startsWith("/api/v1/admin/findings?")) {
+        return Response.json({
+          items: [], limit: 50, offset: 0, count: 50, previous_cursor: previousCursor, next_cursor: null,
+        });
+      }
+      return request(path, init);
+    });
+    render(<FindingsPage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Previous" }));
+    expect(nav.router.push).toHaveBeenCalledWith(`/findings/?${new URLSearchParams({ cursor: previousCursor })}`);
+    expect(screen.queryByRole("button", { name: "First page" })).toBeNull();
+  });
+
   it("distinguishes findings with the same title and PR by owner", async () => {
     const otherId = "6c0551b2-4ff5-4a17-bb4a-83f3f40494c8";
     const fetcher = mockApi();
@@ -263,7 +283,7 @@ describe("Findings", () => {
     expect(await screen.findByText("Reason: Submitted reason")).toBeTruthy();
   });
 
-  it("waits for an in-flight save before loading reopened details", async () => {
+  it.each(["closing the panel", "leaving Findings"])("waits for an in-flight save after %s", async (navigation) => {
     const fetcher = mockApi();
     const request = fetcher.getMockImplementation()!;
     let release!: () => void;
@@ -278,15 +298,21 @@ describe("Findings", () => {
     fireEvent.click(within(details).getByRole("button", { name: "Accept risk" }));
 
     const original = nav.params;
-    nav.params = new URLSearchParams({ repo: "acme/repo", pr: "53" });
-    view.rerender(<FindingsPage />);
+    if (navigation === "leaving Findings") {
+      view.unmount();
+    } else {
+      nav.params = new URLSearchParams({ repo: "acme/repo", pr: "53" });
+      view.rerender(<FindingsPage />);
+    }
     expect(screen.queryByRole("region", { name: "Finding details" })).toBeNull();
     nav.params = original;
-    view.rerender(<FindingsPage />);
+    if (navigation === "leaving Findings") render(<FindingsPage />);
+    else view.rerender(<FindingsPage />);
 
-    const reopened = screen.getByRole("region", { name: "Finding details" });
+    const reopened = await screen.findByRole("region", { name: "Finding details" });
     expect(within(reopened).queryByRole("button", { name: "Accept risk" })).toBeNull();
     expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(1);
+    expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
     release();
 
     expect(await within(reopened).findByRole("button", { name: "Reopen finding" })).toBeTruthy();

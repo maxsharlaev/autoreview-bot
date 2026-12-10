@@ -318,6 +318,20 @@ async def test_finding_cursor_survives_triage_on_the_previous_page(factory) -> N
     assert [item.id for item in previous.items] == [expected[1]]
     assert previous.previous_cursor is None
 
+    # Triage removes the remaining rows after the saved boundary. The recovery cursor must
+    # include the original boundary row because that finding is still open.
+    for row_id in expected[2:]:
+        async with factory() as writer:
+            await writer.execute(update(Finding).where(Finding.id == row_id).values(current_status="accepted"))
+            await writer.commit()
+    empty = await fetch(first.next_cursor)
+    assert not empty.items
+    assert empty.previous_cursor is not None
+    nearby = await fetch(empty.previous_cursor)
+    assert [item.id for item in nearby.items] == [expected[1]]
+    assert nearby.previous_cursor is None
+    assert nearby.next_cursor is None
+
 
 async def test_migration_010_up_down(factory) -> None:  # noqa: ANN001
     from sqlalchemy.ext.asyncio import create_async_engine

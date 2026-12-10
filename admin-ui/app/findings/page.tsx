@@ -33,6 +33,8 @@ const STATUSES = {
 const STATUS_FILTERS = ["open", "all", "accepted", "false_positive", "resolved", "obsolete"] as const;
 const SEVERITIES = ["P0", "P1", "P2", "P3"];
 const FINDING_ID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
+const pendingFindingSaves = new Map<string, Promise<void>>();
+const findingStatusChanges = new EventTarget();
 
 function isSessionExpired(error: unknown): boolean {
   return error instanceof AdminApiError && error.status === 401;
@@ -70,16 +72,12 @@ function FindingDetails({
   ownerId,
   canEdit,
   closeHref,
-  pendingSaves,
-  onStatusChange,
   onSessionExpired,
 }: {
   id: string;
   ownerId: string;
   canEdit: boolean;
   closeHref: string;
-  pendingSaves: Map<string, Promise<void>>;
-  onStatusChange: () => void;
   onSessionExpired: () => void;
 }) {
   const [finding, setFinding] = useState<AdminFindingDetail | null>(null);
@@ -95,7 +93,7 @@ function FindingDetails({
   useEffect(() => {
     heading.current?.focus();
     const controller = new AbortController();
-    const pending = pendingSaves.get(id);
+    const pending = pendingFindingSaves.get(id);
     async function loadDetails() {
       await pending;
       if (controller.signal.aborted) return;
@@ -111,14 +109,14 @@ function FindingDetails({
         else setLoadError(error.message);
       });
     return () => controller.abort();
-  }, [id, ownerId, onSessionExpired, loadRevision, pendingSaves]);
+  }, [id, ownerId, onSessionExpired, loadRevision]);
 
   async function reloadAfterConflict() {
     setBusy(true);
     try {
       setFinding(await getFinding(id, ownerId));
       setStale(false);
-      onStatusChange();
+      findingStatusChanges.dispatchEvent(new Event("change"));
       setActionError("This finding changed. Review its current status before trying again.");
     } catch (error) {
       if (isSessionExpired(error)) onSessionExpired();
@@ -129,15 +127,15 @@ function FindingDetails({
   }
 
   function updateStatus(action: FindingSuppression | "reopen") {
-    if (!finding || stale || busy || pendingSaves.has(id)) return;
+    if (!finding || stale || busy || pendingFindingSaves.has(id)) return;
     setBusy(true);
     setActionError("");
     setConfirmation("");
     const save = saveStatus(action, finding.updated_at).finally(() => {
-      pendingSaves.delete(id);
+      pendingFindingSaves.delete(id);
       setBusy(false);
     });
-    pendingSaves.set(id, save);
+    pendingFindingSaves.set(id, save);
   }
 
   async function saveStatus(action: FindingSuppression | "reopen", expectedUpdatedAt: string) {
@@ -148,7 +146,7 @@ function FindingDetails({
       setFinding(updated);
       setReason("");
       setConfirmation(`Status updated to ${statusLabel(updated.current_status)}.`);
-      onStatusChange();
+      findingStatusChanges.dispatchEvent(new Event("change"));
     } catch (error) {
       if (isSessionExpired(error)) {
         onSessionExpired();
@@ -245,7 +243,6 @@ function FindingsPageContent() {
   const [sessionRevision, setSessionRevision] = useState(0);
   const expireSession = useCallback(() => setSessionExpired(true), []);
   const [revision, setRevision] = useState(0);
-  const [pendingSaves] = useState(() => new Map<string, Promise<void>>());
   const [result, setResult] = useState<({ key: string } & (
     { page: AdminFindingList } | { error: string }
   )) | null>(null);
@@ -285,6 +282,7 @@ function FindingsPageContent() {
   const loadKey = `${revision}:${queryString}`;
   const page = result?.key === loadKey && "page" in result ? result.page : null;
   const error = result?.key === loadKey && "error" in result ? result.error : "";
+  const canReturnToStart = page && !page.items.length && !page.previous_cursor && !page.next_cursor && (cursor || offset > 0);
   const returnQuery = search.toString();
 
   useEffect(() => {
@@ -307,6 +305,12 @@ function FindingsPageContent() {
       router.replace(`/login/?${target}`);
     }
   }, [sessionExpired, returnQuery, router]);
+
+  useEffect(() => {
+    const refresh = () => setRevision((previous) => previous + 1);
+    findingStatusChanges.addEventListener("change", refresh);
+    return () => findingStatusChanges.removeEventListener("change", refresh);
+  }, []);
 
   useEffect(() => {
     if (!me || sessionExpired || invalidPr) return;
@@ -405,8 +409,6 @@ function FindingsPageContent() {
           ownerId={ownerId}
           canEdit={me.role === "admin"}
           closeHref={findingsHref(pageParams)}
-          pendingSaves={pendingSaves}
-          onStatusChange={() => setRevision((previous) => previous + 1)}
           onSessionExpired={expireSession}
         />
       )}
@@ -452,9 +454,9 @@ function FindingsPageContent() {
           ) : (
             <p className="muted" role="status">{page.count ? "No findings on this page." : "No findings match the filters."}</p>
           )}
-          {(page.previous_cursor || page.next_cursor || ((cursor || offset > 0) && !page.items.length)) && (
+          {(page.previous_cursor || page.next_cursor || canReturnToStart) && (
             <div className="pagination">
-              {(cursor || offset > 0) && !page.items.length ? (
+              {canReturnToStart ? (
                 <button type="button" className="secondary" onClick={() => goToPage(null)}>First page</button>
               ) : (
                 <button type="button" className="secondary" disabled={!page.previous_cursor} onClick={() => goToPage(page.previous_cursor ?? null)}>
