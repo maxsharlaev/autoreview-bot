@@ -8,7 +8,7 @@ import re
 import secrets
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
@@ -25,6 +25,7 @@ from app.api.v1.admin_schemas import (
     AdminFindingDetail,
     AdminFindingItem,
     AdminFindingListResponse,
+    AdminFindingReconcileRequest,
     AdminFindingSuppressRequest,
     AdminFindingUnsuppressRequest,
     AdminLoginRequest,
@@ -674,6 +675,25 @@ async def _finish_finding_update(session: Any, finding_id: uuid.UUID) -> AdminFi
     detail = _finding_detail(finding)
     await session.commit()
     return detail
+
+
+@router.post("/findings/{finding_id}/reconcile", response_model=AdminFindingDetail)
+async def reconcile_finding(
+    finding_id: uuid.UUID,
+    session: SessionDep,
+    _: JsonContentType,
+    principal: AdminPrincipalDep,
+    body: AdminFindingReconcileRequest,
+) -> AdminFindingDetail:
+    _admin_only(principal)
+    # A delayed save and reconciliation compete for the same version. If reconciliation
+    # wins, it retires that version without changing the decision or its audit fields.
+    await session.execute(
+        update(Finding)
+        .where(Finding.id == finding_id, Finding.updated_at == body.expected_updated_at)
+        .values(updated_at=func.greatest(func.clock_timestamp(), Finding.updated_at + timedelta(microseconds=1)))
+    )
+    return await _finish_finding_update(session, finding_id)
 
 
 @router.post("/findings/{finding_id}/suppress", response_model=AdminFindingDetail)

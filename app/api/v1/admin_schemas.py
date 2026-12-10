@@ -163,6 +163,12 @@ class AdminFindingUnsuppressRequest(BaseModel):
     expected_updated_at: AwareDatetime | None = None
 
 
+class AdminFindingReconcileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_updated_at: AwareDatetime
+
+
 class AdminCommentCleanupRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

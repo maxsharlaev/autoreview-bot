@@ -169,6 +169,12 @@ export function getFinding(id: string, ownerId: string, signal?: AbortSignal): P
   return apiGet<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}${query}`, signal);
 }
 
+export function reconcileFinding(id: string, expectedUpdatedAt: string): Promise<AdminFindingDetail> {
+  return apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/reconcile`, {
+    expected_updated_at: expectedUpdatedAt,
+  });
+}
+
 export function suppressFinding(
   id: string,
   status: FindingSuppression,

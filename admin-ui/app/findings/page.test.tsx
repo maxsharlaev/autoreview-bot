@@ -63,6 +63,14 @@ function mockApi(role: AdminMe["role"] = "admin", count = 1, stale = false) {
       });
     }
     if (url.pathname === endpoint) return Response.json(current);
+    if (url.pathname === `${endpoint}/reconcile`) {
+      expect(init?.method).toBe("POST");
+      const { expected_updated_at } = JSON.parse(String(init?.body));
+      if (current.updated_at === expected_updated_at) {
+        current = { ...current, updated_at: "2026-01-01T00:00:02.123456Z" };
+      }
+      return Response.json(current);
+    }
     if (url.pathname === `${endpoint}/suppress`) {
       expect(init?.method).toBe("POST");
       const { status, reason, expected_updated_at } = JSON.parse(String(init?.body));
@@ -276,6 +284,38 @@ describe("Findings", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("The save could not be confirmed.");
     expect(screen.getByRole("button", { name: "Reopen finding" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Accept risk" })).toBeNull();
+    expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
+    expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
+  });
+
+  it("keeps the old controls locked and refreshes the list after a timed-out write commits", async () => {
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    let lateWrite: RequestInit | undefined;
+    let release!: () => void;
+    const waitingForCommit = new Promise<void>((resolve) => { release = resolve; });
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === `${endpoint}/suppress`) {
+        lateWrite = init;
+        return Response.json({ detail: "Gateway timeout" }, { status: 504 });
+      }
+      if (path === `${endpoint}/reconcile`) {
+        await waitingForCommit;
+        await request(`${endpoint}/suppress`, lateWrite);
+      }
+      return request(path, init);
+    });
+    render(<FindingsPage />);
+    expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
+    const button = await screen.findByRole<HTMLButtonElement>("button", { name: "Accept risk" });
+    fireEvent.click(button);
+
+    await waitFor(() => expect(fetcher.mock.calls.some(([path]) => path === `${endpoint}/reconcile`)).toBe(true));
+    expect(button.disabled).toBe(true);
+    expect(screen.getByRole("link", { name: "Hidden finding" })).toBeTruthy();
+    release();
+
+    expect(await screen.findByRole("button", { name: "Reopen finding" })).toBeTruthy();
     expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
   });

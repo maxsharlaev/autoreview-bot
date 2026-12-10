@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -197,6 +198,12 @@ async def test_suppress_reappear_unsuppress_flow(factory) -> None:  # noqa: ANN0
                 assert (
                     await viewer.post(f"/api/v1/admin/findings/{fid}/suppress", json={"status": "accepted"})
                 ).status_code == 403
+                assert (
+                    await viewer.post(
+                        f"/api/v1/admin/findings/{fid}/reconcile", json={"expected_updated_at": initial["updated_at"]}
+                    )
+                ).status_code == 403
+                assert (await root.post(f"/api/v1/admin/findings/{fid}/reconcile", json={})).status_code == 422
 
                 r = await root.post(
                     f"/api/v1/admin/findings/{fid}/suppress",
@@ -265,6 +272,57 @@ async def test_suppress_reappear_unsuppress_flow(factory) -> None:  # noqa: ANN0
                 assert latest["status_reason"] == "later decision"
     finally:
         clear_root_credentials()
+
+
+async def test_reconciliation_fences_a_late_save_and_observes_a_committed_save(factory) -> None:  # noqa: ANN001
+    from app.api.admin_auth import AdminPrincipal
+    from app.api.v1.admin import get_finding, reconcile_finding, suppress_finding
+    from app.api.v1.admin_schemas import AdminFindingReconcileRequest, AdminFindingSuppressRequest
+    from app.models import Finding
+    from fastapi import HTTPException
+
+    _, _, fid = await _seed(factory)
+    admin = AdminPrincipal(kind="root", role="admin", login=ROOT_LOGIN, user_id=None, session_token="test")
+    async with factory() as session:
+        initial = await get_finding(fid, session, admin)
+        retired = AdminFindingReconcileRequest(expected_updated_at=initial.updated_at)
+        fenced = await reconcile_finding(fid, session, None, admin, retired)
+        assert fenced.updated_at > initial.updated_at
+        assert fenced.current_status == "open"
+        assert fenced.status_changed_at is None
+        assert fenced.status_changed_by is None
+        assert (await reconcile_finding(fid, session, None, admin, retired)).updated_at == fenced.updated_at
+        with pytest.raises(HTTPException) as late:
+            await suppress_finding(
+                fid,
+                session,
+                None,
+                admin,
+                AdminFindingSuppressRequest(status="accepted", expected_updated_at=initial.updated_at),
+            )
+        assert late.value.status_code == 409
+
+    started = asyncio.Event()
+
+    async def read_after_save():
+        async with factory() as session:
+            started.set()
+            return await reconcile_finding(
+                fid, session, None, admin, AdminFindingReconcileRequest(expected_updated_at=fenced.updated_at)
+            )
+
+    async with factory() as writer:
+        await writer.execute(
+            update(Finding)
+            .where(Finding.id == fid, Finding.updated_at == fenced.updated_at)
+            .values(current_status="accepted", status_reason="decision from the original save")
+        )
+        pending = asyncio.create_task(read_after_save())
+        await started.wait()
+        await writer.commit()
+    current = await pending
+    assert current.current_status == "accepted"
+    assert current.status_reason == "decision from the original save"
 
 
 async def test_finding_cursor_survives_triage_on_the_previous_page(factory) -> None:  # noqa: ANN001

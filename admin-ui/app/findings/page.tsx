@@ -9,6 +9,7 @@ import {
   getFinding,
   getFindings,
   getMe,
+  reconcileFinding,
   suppressFinding,
   unsuppressFinding,
   type AdminFindingDetail,
@@ -34,7 +35,28 @@ const STATUS_FILTERS = ["open", "all", "accepted", "false_positive", "resolved",
 const SEVERITIES = ["P0", "P1", "P2", "P3"];
 const FINDING_ID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 const pendingFindingSaves = new Map<string, Promise<void>>();
+const findingSaveVersions = new Map<string, string>();
 const findingStatusChanges = new EventTarget();
+
+function rememberFindingVersion(id: string, version: string | null) {
+  const key = `finding-save:${id}`;
+  if (version) findingSaveVersions.set(id, version);
+  else findingSaveVersions.delete(id);
+  try {
+    if (version) sessionStorage.setItem(key, version);
+    else sessionStorage.removeItem(key);
+  } catch {
+    // The in-memory version still protects navigation when browser storage is unavailable.
+  }
+}
+
+function findingSaveVersion(id: string): string | null {
+  try {
+    return findingSaveVersions.get(id) ?? sessionStorage.getItem(`finding-save:${id}`);
+  } catch {
+    return findingSaveVersions.get(id) ?? null;
+  }
+}
 
 function isSessionExpired(error: unknown): boolean {
   return error instanceof AdminApiError && error.status === 401;
@@ -101,7 +123,13 @@ function FindingDetails({
     }
     loadDetails()
       .then((detail) => {
-        if (detail && !controller.signal.aborted) setFinding(detail);
+        if (detail && !controller.signal.aborted) {
+          setFinding(detail);
+          if (canEdit && findingSaveVersion(id)) {
+            setStale("unconfirmed");
+            setActionError("The save could not be confirmed. Reload its details before trying again.");
+          }
+        }
       })
       .catch((error: Error) => {
         if (controller.signal.aborted) return;
@@ -109,54 +137,65 @@ function FindingDetails({
         else setLoadError(error.message);
       });
     return () => controller.abort();
-  }, [id, ownerId, onSessionExpired, loadRevision]);
+  }, [id, ownerId, canEdit, onSessionExpired, loadRevision]);
 
   async function refreshStatus(outcome: "conflict" | "unconfirmed") {
-    setBusy(true);
     setStale(outcome);
-    findingStatusChanges.dispatchEvent(new Event("change"));
     const message = outcome === "conflict" ? "This finding changed." : "The save could not be confirmed.";
     try {
-      setFinding(await getFinding(id, ownerId));
+      const version = outcome === "unconfirmed" ? findingSaveVersion(id) : null;
+      const current = version ? await reconcileFinding(id, version) : await getFinding(id, ownerId);
+      if (version) rememberFindingVersion(id, null);
+      setFinding(current);
       setStale(null);
       setActionError(`${message} Review its current status before trying again.`);
+      findingStatusChanges.dispatchEvent(new Event("change"));
     } catch (error) {
       if (isSessionExpired(error)) onSessionExpired();
       else setActionError(`${message} Reload its details before trying again.`);
-    } finally {
-      setBusy(false);
     }
   }
 
-  function updateStatus(action: FindingSuppression | "reopen") {
-    if (!finding || stale || busy || pendingFindingSaves.has(id)) return;
+  function runFindingOperation(operation: () => Promise<void>) {
+    if (busy || pendingFindingSaves.has(id)) return;
     setBusy(true);
-    setActionError("");
-    setConfirmation("");
-    const save = saveStatus(action, finding.updated_at).finally(() => {
+    const pending = operation().finally(() => {
       pendingFindingSaves.delete(id);
       setBusy(false);
     });
-    pendingFindingSaves.set(id, save);
+    pendingFindingSaves.set(id, pending);
+  }
+
+  function updateStatus(action: FindingSuppression | "reopen") {
+    if (!finding || stale || findingSaveVersion(id)) return;
+    runFindingOperation(() => saveStatus(action, finding.updated_at));
   }
 
   async function saveStatus(action: FindingSuppression | "reopen", expectedUpdatedAt: string) {
+    rememberFindingVersion(id, expectedUpdatedAt);
+    setActionError("");
+    setConfirmation("");
     try {
       const updated = action === "reopen"
         ? await unsuppressFinding(id, expectedUpdatedAt)
         : await suppressFinding(id, action, reason.trim(), expectedUpdatedAt);
+      const label = statusLabel(updated.current_status);
+      rememberFindingVersion(id, null);
       setFinding(updated);
       setReason("");
-      setConfirmation(`Status updated to ${statusLabel(updated.current_status)}.`);
+      setConfirmation(`Status updated to ${label}.`);
       findingStatusChanges.dispatchEvent(new Event("change"));
     } catch (error) {
       if (isSessionExpired(error)) {
+        rememberFindingVersion(id, null);
         onSessionExpired();
       } else if (error instanceof AdminApiError && error.status === 409) {
+        rememberFindingVersion(id, null);
         await refreshStatus("conflict");
       } else if (!(error instanceof AdminApiError) || error.status >= 500 || error.status === 408) {
         await refreshStatus("unconfirmed");
       } else {
+        rememberFindingVersion(id, null);
         setActionError(error instanceof Error ? error.message : "Could not update finding status.");
       }
     }
@@ -223,7 +262,7 @@ function FindingDetails({
                 </button>
               )}
               {stale && (
-                <button type="button" className="secondary" disabled={busy} onClick={() => refreshStatus(stale)}>
+                <button type="button" className="secondary" disabled={busy} onClick={() => runFindingOperation(() => refreshStatus(stale))}>
                   Reload details
                 </button>
               )}
