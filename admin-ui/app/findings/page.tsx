@@ -52,7 +52,7 @@ const pendingFindingSaves = new Map<string, {
   result: Promise<FindingOperationFeedback | null>;
 }>();
 const completedFindingFeedback = new Map<string, { sessionRef: string; feedback: FindingOperationFeedback }>();
-type FindingSave = { version: string; checkUntil: number };
+type FindingSave = { version: string; checkUntil: number; observed: boolean };
 const findingSaveVersions = new Map<string, FindingSave>();
 const unconfirmedSaveVersions = new Map<string, FindingSave>();
 const findingStatusChanges = new EventTarget();
@@ -61,7 +61,7 @@ let restoredSaveVersions = false;
 function rememberFindingVersion(id: string, version: string | null) {
   const key = `${SAVE_VERSION_KEY_PREFIX}${id}`;
   const checkKey = `${SAVE_CHECK_KEY_PREFIX}${id}`;
-  const save = version ? { version, checkUntil: Date.now() + SAVE_CHECK_WINDOW_MS } : null;
+  const save = version ? { version, checkUntil: Date.now() + SAVE_CHECK_WINDOW_MS, observed: false } : null;
   if (save) findingSaveVersions.set(id, save);
   else {
     findingSaveVersions.delete(id);
@@ -88,7 +88,12 @@ function findingSave(id: string): FindingSave | undefined {
     if (!version) return undefined;
     const checkKey = `${SAVE_CHECK_KEY_PREFIX}${id}`;
     const deadline = sessionStorage.getItem(checkKey);
-    const save = { version, checkUntil: deadline === null ? Date.now() + SAVE_CHECK_WINDOW_MS : Number(deadline) };
+    const observed = deadline === "observed";
+    const save = {
+      version,
+      checkUntil: observed ? 0 : Number(deadline ?? Date.now() + SAVE_CHECK_WINDOW_MS),
+      observed,
+    };
     findingSaveVersions.set(id, save);
     if (deadline === null) sessionStorage.setItem(checkKey, String(save.checkUntil));
     return save;
@@ -111,10 +116,20 @@ function restoreUnconfirmedSaveVersions() {
       const id = key.slice(SAVE_VERSION_KEY_PREFIX.length);
       if (!FINDING_ID.test(id)) continue;
       const save = findingSave(id);
-      if (save) unconfirmedSaveVersions.set(id, save);
+      if (save && !save.observed) unconfirmedSaveVersions.set(id, save);
     }
   } catch {
     // A fresh page cannot recover earlier saves if browser storage is unavailable.
+  }
+}
+
+function finishSaveCheck(id: string, save: FindingSave) {
+  save.observed = true;
+  unconfirmedSaveVersions.delete(id);
+  try {
+    sessionStorage.setItem(`${SAVE_CHECK_KEY_PREFIX}${id}`, "observed");
+  } catch {
+    // The check stays complete until the page reloads.
   }
 }
 
@@ -181,6 +196,7 @@ function FindingDetails({
   statusFilter,
   onListStale,
   refreshRevision,
+  backgroundStatus,
   onSessionExpired,
   onSessionChanged,
 }: {
@@ -193,6 +209,7 @@ function FindingDetails({
   statusFilter: (typeof STATUS_FILTERS)[number];
   onListStale: () => void;
   refreshRevision: number;
+  backgroundStatus: string | undefined;
   onSessionExpired: () => void;
   onSessionChanged: () => void;
 }) {
@@ -221,7 +238,7 @@ function FindingDetails({
   useEffect(() => {
     const pending = pendingFindingSaves.get(id);
     let controller = new AbortController();
-    function loadDetails(readOnly: boolean, outcome?: FindingOperationFeedback | null) {
+    function loadDetails(readOnly: boolean, outcome?: FindingOperationFeedback | null, refreshedStatus = backgroundStatus) {
       const signal = controller.signal;
       setLoadError("");
       setLoadingDetails(true);
@@ -237,8 +254,9 @@ function FindingDetails({
           if (displayedFeedback) {
             completedFindingFeedback.delete(id);
             setFeedback(displayedFeedback);
-            setObservedStatus(displayedFeedback.observedStatus);
           }
+          const status = refreshedStatus ?? displayedFeedback?.observedStatus;
+          if (status !== undefined) setObservedStatus(status);
           const unconfirmed = canEdit && findingSaveVersion(id);
           setWaitingForSave(false);
           setStale(unconfirmed ? "unconfirmed" : null);
@@ -262,13 +280,13 @@ function FindingDetails({
         controller.abort();
         controller = new AbortController();
         setObservedStatus(outcome?.observedStatus);
-        loadDetails(false, pending?.sessionRef === sessionRef ? outcome : null);
+        loadDetails(false, pending?.sessionRef === sessionRef ? outcome : null, outcome?.observedStatus);
       }
       void pending.result.then(reloadAfterSave, () => reloadAfterSave(null));
     }
     loadDetails(Boolean(pending));
     return () => controller.abort();
-  }, [id, ownerId, canEdit, sessionRef, onSessionExpired, loadRevision, refreshRevision]);
+  }, [id, ownerId, canEdit, sessionRef, onSessionExpired, loadRevision, refreshRevision, backgroundStatus]);
 
   useEffect(() => {
     if (listedVersion === undefined || !finding || controlsDisabled || listedVersion === finding.updated_at) return;
@@ -328,7 +346,7 @@ function FindingDetails({
           : `${message} Reload its details before trying again.`,
       };
     } finally {
-      if (save && findingSave(id) === save) unconfirmedSaveVersions.set(id, save);
+      if (save && !save.observed && findingSave(id) === save) unconfirmedSaveVersions.set(id, save);
       findingStatusChanges.dispatchEvent(new Event("change"));
     }
   }
@@ -511,11 +529,14 @@ function FindingsPageContent() {
     setSessionRevision((previous) => previous + 1);
     refreshList();
   }, [refreshList]);
-  const [detailRefreshRevision, setDetailRefreshRevision] = useState(0);
+  const [detailRefresh, setDetailRefresh] = useState<{
+    revision: number;
+    statuses?: ReadonlyMap<string, string | undefined>;
+  }>({ revision: 0 });
   const [saveCheckTime, setSaveCheckTime] = useState(0);
-  const refreshFindings = useCallback(() => {
+  const refreshFindings = useCallback((statuses?: ReadonlyMap<string, string | undefined>) => {
     refreshList();
-    setDetailRefreshRevision((previous) => previous + 1);
+    setDetailRefresh((previous) => ({ revision: previous.revision + 1, statuses }));
   }, [refreshList]);
   const [result, setResult] = useState<({ key: string } & (
     { page: AdminFindingList } | { error: Error }
@@ -618,27 +639,30 @@ function FindingsPageContent() {
     async function checkVersions(saves: [string, FindingSave][]) {
       const results = await Promise.all(saves.map(async ([id, save]) => {
         let changed: boolean;
+        let status: string | undefined;
         try {
           const current = await getFinding(id, "", controller.signal);
           changed = current.updated_at !== save.version;
+          status = current.current_status;
         } catch (error) {
           changed = isFindingMissing(error);
         }
-        if (controller.signal.aborted || !changed || unconfirmedSaveVersions.get(id) !== save) return false;
+        if (controller.signal.aborted || !changed || unconfirmedSaveVersions.get(id) !== save) return null;
         // Seeing a different version refreshes the page. Only reconciliation can unlock triage.
-        unconfirmedSaveVersions.delete(id);
-        return true;
+        finishSaveCheck(id, save);
+        return [id, status] as const;
       }));
-      return results.some(Boolean);
+      const observations = results.filter((entry) => entry !== null);
+      return observations.length ? new Map(observations) : null;
     }
 
     async function checkSaves() {
       const now = Date.now();
       const active = Array.from(unconfirmedSaveVersions).filter(([, save]) => save.checkUntil > now);
-      const changed = await checkVersions(active);
+      const observations = await checkVersions(active);
       if (controller.signal.aborted) return;
       timer = undefined;
-      if (changed) refreshFindings();
+      if (observations) refreshFindings(observations);
       interval = active.some(([id]) => unconfirmedSaveVersions.has(id))
         ? Math.min(interval * 2, MAX_SAVE_CHECK_INTERVAL_MS) : SAVE_CHECK_INTERVAL_MS;
       scheduleCheck();
@@ -650,9 +674,9 @@ function FindingsPageContent() {
       const expired = Array.from(unconfirmedSaveVersions).filter(([, save]) => save.checkUntil <= now);
       if (!expired.length) return;
       checkingExpired = true;
-      const changed = await checkVersions(expired);
+      const observations = await checkVersions(expired);
       checkingExpired = false;
-      if (!controller.signal.aborted && changed) refreshFindings();
+      if (!controller.signal.aborted && observations) refreshFindings(observations);
     }
 
     findingStatusChanges.addEventListener("change", scheduleCheck);
@@ -791,7 +815,8 @@ function FindingsPageContent() {
           listedVersion={listedVersion}
           statusFilter={status}
           onListStale={refreshList}
-          refreshRevision={detailRefreshRevision}
+          refreshRevision={detailRefresh.revision}
+          backgroundStatus={detailRefresh.statuses?.get(findingId)}
           onSessionExpired={expireSession}
           onSessionChanged={reloadSession}
         />

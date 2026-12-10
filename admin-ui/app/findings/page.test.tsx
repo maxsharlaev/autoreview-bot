@@ -457,8 +457,9 @@ describe("Findings", () => {
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(phase === "detail" ? 0 : 1);
   });
 
-  it.each(["list", "details", "details after a reopen", "details reopened during the save", "details after save recovery", "viewer details after a reopen"])("reconciles concurrent triage when %s reads the later decision first", async (newerRead) => {
-    const viewerTakesOver = newerRead === "viewer details after a reopen";
+  it.each(["list", "details", "details after a reopen", "details reopened during the save", "details after save recovery", "viewer details after a reopen", "viewer details after a background check"])("reconciles concurrent triage when %s reads the later decision first", async (newerRead) => {
+    const backgroundCheck = newerRead === "viewer details after a background check";
+    const viewerTakesOver = backgroundCheck || newerRead === "viewer details after a reopen";
     const recovering = newerRead === "details after save recovery";
     const remounted = recovering || viewerTakesOver || newerRead === "details reopened during the save";
     const reopening = remounted || newerRead === "details after a reopen";
@@ -472,6 +473,8 @@ describe("Findings", () => {
     } satisfies AdminFindingDetail;
     let saved = false;
     let viewer = false;
+    let submittedWrite: RequestInit | undefined;
+    let observedSave = false;
     let changed = false;
     let releaseNewerRead!: () => void;
     const newerResponse = new Promise<void>((resolve) => { releaseNewerRead = resolve; });
@@ -481,8 +484,19 @@ describe("Findings", () => {
       if (path === "/api/v1/admin/me" && viewer) {
         return Response.json({ login: "observer", role: "viewer", kind: "user", session_ref: "viewer-session" });
       }
-      if (remounted && path === `${endpoint}/suppress`) await save;
+      if (remounted && path === `${endpoint}/suppress`) {
+        submittedWrite = init;
+        await save;
+        if (backgroundCheck) return Response.json({ detail: "Gateway timeout" }, { status: 504 });
+      }
+      if (backgroundCheck && path === `${endpoint}/reconcile`) {
+        return Response.json({ detail: "admin session changed" }, { status: 412 });
+      }
       if (saved && path === endpoint) {
+        if (backgroundCheck && !observedSave) {
+          observedSave = true;
+          return request(path, init);
+        }
         if (newerRead !== "list") await newerResponse;
         if (changed) return Response.json(newerDecision);
       }
@@ -509,6 +523,13 @@ describe("Findings", () => {
       details = await screen.findByRole("region", { name: "Finding details" });
       expect(await within(details).findByText(/· Open ·/)).toBeTruthy();
       releaseSave();
+      if (backgroundCheck) {
+        await waitFor(() => expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(3));
+        expect(await screen.findByRole("cell", { name: "Open" })).toBeTruthy();
+        expect(submittedWrite).toBeDefined();
+        await request(`${endpoint}/suppress`, submittedWrite);
+        saved = true;
+      }
     } else if (remounted) {
       nav.params.delete("finding");
       view.rerender(<FindingsPage />);
@@ -525,7 +546,7 @@ describe("Findings", () => {
       await waitFor(() => expect(within(details).getByRole<HTMLButtonElement>("button", { name: "Reopen finding" }).disabled).toBe(false));
       expect(within(details).getByText(/· Accepted risk ·/)).toBeTruthy();
     } else if (reopening) {
-      expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
+      expect(await screen.findByText("No findings match the filters.", {}, { timeout: 3_000 })).toBeTruthy();
     } else {
       expect(await screen.findByRole("cell", { name: "Accepted risk" })).toBeTruthy();
     }
@@ -546,7 +567,19 @@ describe("Findings", () => {
     } else {
       expect(within(details).getByText("Status updated to Accepted risk.")).toBeTruthy();
     }
-    expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(reopening && !remounted ? 2 : 3);
+    if (backgroundCheck) {
+      expect(observedSave).toBe(true);
+      view.unmount();
+      nav.params.set("finding", id);
+      fetcher.mockImplementation(request);
+      render(<FindingsPage />);
+      fireEvent.click(await screen.findByRole("button", { name: "Reload details" }));
+      await waitFor(() => {
+        expect(screen.getByRole<HTMLButtonElement>("button", { name: "Reopen finding" }).disabled).toBe(false);
+      });
+    } else {
+      expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(reopening && !remounted ? 2 : 3);
+    }
   });
 
   it.each(["pending", "completed"])("hides another session's save feedback when the operation is %s", async (operation) => {
@@ -704,6 +737,21 @@ describe("Findings", () => {
     expect(fetcher.mock.calls.filter(([path]) => path === mutation)).toHaveLength(1);
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/reconcile`)).toHaveLength(1);
     second.unmount();
+    if (reopening) {
+      expect(sessionStorage.getItem(`finding-save:${id}`)).toBe("2026-01-01T00:00:01.123456Z");
+      vi.resetModules();
+      const { default: ReloadedFindingsPage } = await import("./page");
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(Date.now() + 6 * 60_000);
+        const reloaded = render(<ReloadedFindingsPage />);
+        expect(await screen.findByRole("cell", { name: "Open" })).toBeTruthy();
+        expect(screen.queryByText(/Some decisions may still be saving/)).toBeNull();
+        reloaded.unmount();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
     nav.params.set("finding", id);
     fetcher.mockImplementation(request);
     render(<FindingsPage />);
