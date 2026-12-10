@@ -84,6 +84,8 @@ export type AdminFindingList = {
   limit: number;
   offset: number;
   count: number;
+  previous_cursor?: string | null;
+  next_cursor?: string | null;
 };
 
 export type FindingSuppression = "accepted" | "false_positive";

@@ -24,6 +24,7 @@ import LoginPage from "../login/page";
 
 const id = "2c924d56-d44e-4333-9cb3-acff1f7d88f1";
 const endpoint = `/api/v1/admin/findings/${id}`;
+const nextCursor = `next|2026-01-01T00:00:00+00:00|${id}`;
 const finding: AdminFindingDetail = {
   id,
   stable_id: "hidden-p2",
@@ -56,7 +57,10 @@ function mockApi(role: AdminMe["role"] = "admin", count = 1, stale = false) {
       const visible = !statuses.length || statuses.includes(current.current_status);
       const offset = Number(url.searchParams.get("offset"));
       const { scenario: _scenario, evidence: _evidence, recommendation: _recommendation, ...summary } = current;
-      return Response.json({ items: visible ? [summary] : [], limit: 50, offset, count: visible ? count : 0 });
+      return Response.json({
+        items: visible ? [summary] : [], limit: 50, offset, count: visible ? count : 0,
+        next_cursor: visible && count > 50 ? nextCursor : null,
+      });
     }
     if (url.pathname === endpoint) return Response.json(current);
     if (url.pathname === `${endpoint}/suppress`) {
@@ -158,7 +162,8 @@ describe("Findings", () => {
     render(<FindingsPage />);
 
     fireEvent.click(await screen.findByRole("button", { name: "Next" }));
-    expect(nav.router.push).toHaveBeenCalledWith("/findings/?repo=acme%2Frepo&severity=P2&status=all&offset=50");
+    const expected = new URLSearchParams({ repo: "acme/repo", severity: "P2", status: "all", cursor: nextCursor });
+    expect(nav.router.push).toHaveBeenCalledWith(`/findings/?${expected}`);
   });
 
   it("distinguishes findings with the same title and PR by owner", async () => {
@@ -256,6 +261,38 @@ describe("Findings", () => {
     expect(reason.disabled).toBe(true);
     release();
     expect(await screen.findByText("Reason: Submitted reason")).toBeTruthy();
+  });
+
+  it("waits for an in-flight save before loading reopened details", async () => {
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => { release = resolve; });
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === `${endpoint}/suppress`) await wait;
+      return request(path, init);
+    });
+    const view = render(<FindingsPage />);
+    const details = await screen.findByRole("region", { name: "Finding details" });
+    fireEvent.change(await within(details).findByLabelText("Reason (optional)"), { target: { value: "Reviewed" } });
+    fireEvent.click(within(details).getByRole("button", { name: "Accept risk" }));
+
+    const original = nav.params;
+    nav.params = new URLSearchParams({ repo: "acme/repo", pr: "53" });
+    view.rerender(<FindingsPage />);
+    expect(screen.queryByRole("region", { name: "Finding details" })).toBeNull();
+    nav.params = original;
+    view.rerender(<FindingsPage />);
+
+    const reopened = screen.getByRole("region", { name: "Finding details" });
+    expect(within(reopened).queryByRole("button", { name: "Accept risk" })).toBeNull();
+    expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(1);
+    release();
+
+    expect(await within(reopened).findByRole("button", { name: "Reopen finding" })).toBeTruthy();
+    expect(within(reopened).getByText("Reason: Reviewed")).toBeTruthy();
+    expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
+    expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
   });
 
   it("flags an out-of-range PR filter rather than loading a wider list", async () => {

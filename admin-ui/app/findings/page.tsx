@@ -70,6 +70,7 @@ function FindingDetails({
   ownerId,
   canEdit,
   closeHref,
+  pendingSaves,
   onStatusChange,
   onSessionExpired,
 }: {
@@ -77,6 +78,7 @@ function FindingDetails({
   ownerId: string;
   canEdit: boolean;
   closeHref: string;
+  pendingSaves: Map<string, Promise<void>>;
   onStatusChange: () => void;
   onSessionExpired: () => void;
 }) {
@@ -93,9 +95,15 @@ function FindingDetails({
   useEffect(() => {
     heading.current?.focus();
     const controller = new AbortController();
-    getFinding(id, ownerId, controller.signal)
+    const pending = pendingSaves.get(id);
+    async function loadDetails() {
+      await pending;
+      if (controller.signal.aborted) return;
+      return getFinding(id, ownerId, controller.signal);
+    }
+    loadDetails()
       .then((detail) => {
-        if (!controller.signal.aborted) setFinding(detail);
+        if (detail && !controller.signal.aborted) setFinding(detail);
       })
       .catch((error: Error) => {
         if (controller.signal.aborted) return;
@@ -103,7 +111,7 @@ function FindingDetails({
         else setLoadError(error.message);
       });
     return () => controller.abort();
-  }, [id, ownerId, onSessionExpired, loadRevision]);
+  }, [id, ownerId, onSessionExpired, loadRevision, pendingSaves]);
 
   async function reloadAfterConflict() {
     setBusy(true);
@@ -120,15 +128,23 @@ function FindingDetails({
     }
   }
 
-  async function updateStatus(action: FindingSuppression | "reopen") {
-    if (!finding || stale) return;
+  function updateStatus(action: FindingSuppression | "reopen") {
+    if (!finding || stale || busy || pendingSaves.has(id)) return;
     setBusy(true);
     setActionError("");
     setConfirmation("");
+    const save = saveStatus(action, finding.updated_at).finally(() => {
+      pendingSaves.delete(id);
+      setBusy(false);
+    });
+    pendingSaves.set(id, save);
+  }
+
+  async function saveStatus(action: FindingSuppression | "reopen", expectedUpdatedAt: string) {
     try {
       const updated = action === "reopen"
-        ? await unsuppressFinding(id, finding.updated_at)
-        : await suppressFinding(id, action, reason.trim(), finding.updated_at);
+        ? await unsuppressFinding(id, expectedUpdatedAt)
+        : await suppressFinding(id, action, reason.trim(), expectedUpdatedAt);
       setFinding(updated);
       setReason("");
       setConfirmation(`Status updated to ${statusLabel(updated.current_status)}.`);
@@ -142,8 +158,6 @@ function FindingDetails({
       } else {
         setActionError(error instanceof Error ? error.message : "Could not update finding status.");
       }
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -231,6 +245,7 @@ function FindingsPageContent() {
   const [sessionRevision, setSessionRevision] = useState(0);
   const expireSession = useCallback(() => setSessionExpired(true), []);
   const [revision, setRevision] = useState(0);
+  const [pendingSaves] = useState(() => new Map<string, Promise<void>>());
   const [result, setResult] = useState<({ key: string } & (
     { page: AdminFindingList } | { error: string }
   )) | null>(null);
@@ -242,10 +257,11 @@ function FindingsPageContent() {
   const invalidPr = Boolean(rawPr && !pr);
   const severity = SEVERITIES.find((value) => value === search.get("severity")) ?? "";
   const status = STATUS_FILTERS.find((value) => value === search.get("status")) ?? "open";
+  const cursor = search.get("cursor") ?? "";
   const rawOffset = search.get("offset") ?? "";
-  const offset = Number(positiveInteger(rawOffset));
-  const invalidOffset = Boolean(rawOffset && rawOffset !== "0" && offset === 0);
-  const findingId = search.get("finding") ?? "";
+  const offset = cursor ? 0 : Number(positiveInteger(rawOffset));
+  const invalidOffset = Boolean(!cursor && rawOffset && rawOffset !== "0" && offset === 0);
+  const findingId = search.get("finding")?.toLowerCase() ?? "";
   const validFindingId = FINDING_ID.test(findingId);
   const urlFilters = new URLSearchParams();
   if (repo) urlFilters.set("repo", repo);
@@ -255,13 +271,15 @@ function FindingsPageContent() {
   if (status !== "open") urlFilters.set("status", status);
   const filterKey = urlFilters.toString();
   const pageParams = new URLSearchParams(filterKey);
-  if (offset) pageParams.set("offset", String(offset));
+  if (cursor) pageParams.set("cursor", cursor);
+  else if (offset) pageParams.set("offset", String(offset));
   const query = new URLSearchParams(pageParams);
   query.delete("status");
   if (status !== "all") {
     for (const value of status === "open" ? OPEN_STATUSES : [status]) query.append("status", value);
   }
   query.set("limit", String(PAGE_SIZE));
+  query.set("cursor", cursor);
   query.set("offset", String(offset));
   const queryString = query.toString();
   const loadKey = `${revision}:${queryString}`;
@@ -322,9 +340,9 @@ function FindingsPageContent() {
     router.push(findingsHref(params));
   }
 
-  function goToPage(nextOffset: number) {
+  function goToPage(pageCursor: string | null) {
     const params = new URLSearchParams(filterKey);
-    if (nextOffset) params.set("offset", String(nextOffset));
+    if (pageCursor) params.set("cursor", pageCursor);
     router.push(findingsHref(params));
   }
 
@@ -387,6 +405,7 @@ function FindingsPageContent() {
           ownerId={ownerId}
           canEdit={me.role === "admin"}
           closeHref={findingsHref(pageParams)}
+          pendingSaves={pendingSaves}
           onStatusChange={() => setRevision((previous) => previous + 1)}
           onSessionExpired={expireSession}
         />
@@ -433,17 +452,17 @@ function FindingsPageContent() {
           ) : (
             <p className="muted" role="status">{page.count ? "No findings on this page." : "No findings match the filters."}</p>
           )}
-          {(offset > 0 || page.count > page.limit) && (
+          {(page.previous_cursor || page.next_cursor || ((cursor || offset > 0) && !page.items.length)) && (
             <div className="pagination">
-              <button type="button" className="secondary" disabled={offset === 0} onClick={() => goToPage(Math.max(0, offset - page.limit))}>
-                Previous
-              </button>
-              <span className="pagination-info">
-                {page.items.length ? `${offset + 1}–${offset + page.items.length} of ` : ""}{page.count} findings
-              </span>
-              <button type="button" className="secondary" disabled={offset + page.limit >= page.count || offset + page.limit > MAX_FILTER_INTEGER} onClick={() => goToPage(offset + page.limit)}>
-                Next
-              </button>
+              {(cursor || offset > 0) && !page.items.length ? (
+                <button type="button" className="secondary" onClick={() => goToPage(null)}>First page</button>
+              ) : (
+                <button type="button" className="secondary" disabled={!page.previous_cursor} onClick={() => goToPage(page.previous_cursor ?? null)}>
+                  Previous
+                </button>
+              )}
+              <span className="pagination-info">{page.count} findings</span>
+              <button type="button" className="secondary" disabled={!page.next_cursor} onClick={() => goToPage(page.next_cursor ?? null)}>Next</button>
             </div>
           )}
         </>

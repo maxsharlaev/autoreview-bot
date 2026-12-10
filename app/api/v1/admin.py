@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, tuple_, update
 from sqlalchemy.orm import selectinload
 
 from app.adapters.github import GitHubAppClient, GitHubError
@@ -530,7 +530,11 @@ async def _load_finding(session: Any, finding_id: uuid.UUID) -> Finding | None:
     ).scalar_one_or_none()
 
 
-@router.get("/findings", response_model=AdminFindingListResponse)
+def _finding_page_cursor(finding: Finding, direction: str) -> str:
+    return f"{direction}|{finding.created_at.isoformat()}|{finding.id}"
+
+
+@router.get("/findings", response_model=AdminFindingListResponse, response_model_exclude_unset=True)
 async def list_findings(
     session: SessionDep,
     _: AdminPrincipalDep,
@@ -541,7 +545,21 @@ async def list_findings(
     severity: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=_MAX_LIMIT)] = _DEFAULT_LIMIT,
     offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
+    cursor: Annotated[str | None, Query(max_length=96, description="Empty to start cursor pagination")] = None,
 ) -> AdminFindingListResponse:
+    backward = False
+    boundary = None
+    if cursor:
+        try:
+            direction, created_at, finding_id = cursor.split("|")
+            timestamp = datetime.fromisoformat(created_at)
+            if direction not in ("next", "previous") or timestamp.tzinfo is None or offset:
+                raise ValueError
+            boundary = (timestamp.astimezone(UTC), uuid.UUID(finding_id))
+            backward = direction == "previous"
+        except (ValueError, OverflowError):
+            raise HTTPException(status_code=422, detail="invalid finding cursor") from None
+
     filters: list[Any] = []
     if (owner_id or "").strip():
         filters.append(Finding.owner_id == owner_id.strip())
@@ -570,20 +588,38 @@ async def list_findings(
         joined = joined.where(*filters)
         count_q = count_q.where(*filters)
     total = int((await session.execute(count_q)).scalar_one())
-    rows = (
-        (
-            await session.execute(
-                joined.options(selectinload(Finding.pull_request).selectinload(PullRequest.repository))
-                .order_by(Finding.updated_at.desc(), Finding.id)
-                .limit(limit)
-                .offset(offset)
-            )
+    joined = joined.options(selectinload(Finding.pull_request).selectinload(PullRequest.repository))
+    if cursor is None:
+        rows = (
+            (await session.execute(joined.order_by(Finding.updated_at.desc(), Finding.id).limit(limit).offset(offset)))
+            .scalars()
+            .all()
         )
-        .scalars()
-        .all()
-    )
+        return AdminFindingListResponse(
+            items=[AdminFindingItem(**_finding_fields(f)) for f in rows], limit=limit, offset=offset, count=total
+        )
+
+    if boundary is not None:
+        sort_key = tuple_(Finding.created_at, Finding.id)
+        joined = joined.where(sort_key > boundary if backward else sort_key < boundary)
+    if backward:
+        joined = joined.order_by(Finding.created_at, Finding.id)
+    else:
+        joined = joined.order_by(Finding.created_at.desc(), Finding.id.desc())
+    rows = (await session.execute(joined.limit(limit + 1).offset(offset))).scalars().all()
+    has_more = len(rows) > limit
+    page = list(rows[:limit])
+    if backward:
+        page.reverse()
+    has_previous = has_more if backward else boundary is not None or offset > 0
+    has_next = boundary is not None if backward else has_more
     return AdminFindingListResponse(
-        items=[AdminFindingItem(**_finding_fields(f)) for f in rows], limit=limit, offset=offset, count=total
+        items=[AdminFindingItem(**_finding_fields(f)) for f in page],
+        limit=limit,
+        offset=offset,
+        count=total,
+        previous_cursor=_finding_page_cursor(page[0], "previous") if page and has_previous else None,
+        next_cursor=_finding_page_cursor(page[-1], "next") if page and has_next else None,
     )
 
 

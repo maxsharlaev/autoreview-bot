@@ -145,6 +145,8 @@ class AdminFindingListResponse(BaseModel):
     limit: int
     offset: int
     count: int
+    previous_cursor: str | None = None
+    next_cursor: str | None = None
 
 
 class AdminFindingSuppressRequest(BaseModel):

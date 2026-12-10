@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import delete, inspect, select, update
@@ -182,6 +183,14 @@ async def test_suppress_reappear_unsuppress_flow(factory) -> None:  # noqa: ANN0
                 assert (await viewer.get("/api/v1/admin/findings", params={"pr": 2_147_483_648})).status_code == 422
                 assert (await viewer.get("/api/v1/admin/findings", params={"offset": 2_147_483_648})).status_code == 422
                 assert listed["count"] == 1 and listed["items"][0]["id"] == str(fid)
+                assert "next_cursor" not in listed
+                cursor_page = await viewer.get(
+                    "/api/v1/admin/findings", params={"repo": "acme/findings-api", "cursor": ""}
+                )
+                assert cursor_page.status_code == 200
+                assert cursor_page.json()["next_cursor"] is None
+                invalid = await viewer.get("/api/v1/admin/findings", params={"cursor": "invalid"})
+                assert invalid.status_code == 422
                 assert "evidence" not in listed["items"][0]
                 initial = (await viewer.get(f"/api/v1/admin/findings/{fid}")).json()
                 assert initial["evidence"] == "evidence"
@@ -256,6 +265,58 @@ async def test_suppress_reappear_unsuppress_flow(factory) -> None:  # noqa: ANN0
                 assert latest["status_reason"] == "later decision"
     finally:
         clear_root_credentials()
+
+
+async def test_finding_cursor_survives_triage_on_the_previous_page(factory) -> None:  # noqa: ANN001
+    from app.api.admin_auth import AdminPrincipal
+    from app.api.v1.admin import list_findings
+    from app.models import Finding
+
+    pr_id, run_ids, finding_id = await _seed(factory)
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    other_ids = [uuid.uuid4() for _ in range(3)]
+    async with factory() as session:
+        await session.execute(update(Finding).where(Finding.id == finding_id).values(created_at=timestamp))
+        session.add_all(
+            Finding(
+                id=row_id,
+                pull_request_id=pr_id,
+                first_seen_run_id=run_ids[0],
+                last_seen_run_id=run_ids[0],
+                stable_id=f"cursor-{row_id}",
+                severity="P2",
+                created_at=timestamp,
+            )
+            for row_id in other_ids
+        )
+        await session.commit()
+
+    expected = sorted([finding_id, *other_ids], reverse=True)
+    viewer = AdminPrincipal(kind="user", role="viewer", login="test", user_id=None, session_token="test")
+
+    async def fetch(cursor: str):
+        async with factory() as session:
+            return await list_findings(
+                session, viewer, repo="acme/findings-api", status=["open"], limit=2, cursor=cursor
+            )
+
+    first = await fetch("")
+    assert [item.id for item in first.items] == expected[:2]
+    assert first.next_cursor is not None
+    assert first.previous_cursor is None
+
+    async with factory() as writer:
+        await writer.execute(update(Finding).where(Finding.id == expected[0]).values(current_status="accepted"))
+        await writer.commit()
+
+    second = await fetch(first.next_cursor)
+    assert [item.id for item in second.items] == expected[2:]
+    assert second.count == 3
+    assert second.next_cursor is None
+    assert second.previous_cursor is not None
+    previous = await fetch(second.previous_cursor)
+    assert [item.id for item in previous.items] == [expected[1]]
+    assert previous.previous_cursor is None
 
 
 async def test_migration_010_up_down(factory) -> None:  # noqa: ANN001
