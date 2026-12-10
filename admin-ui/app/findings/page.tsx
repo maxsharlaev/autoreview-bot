@@ -186,6 +186,7 @@ function FindingDetails({
       const current = version ? await reconcileFinding(id, version) : await getFinding(id, ownerId);
       if (version) rememberFindingVersion(id, null);
       setFinding(current);
+      setLoadError("");
       setStale(null);
       setActionError(`${message} Review its current status before trying again.`);
       findingStatusChanges.dispatchEvent(new Event("change"));
@@ -384,8 +385,14 @@ function FindingsPageContent() {
   const loadKey = `${revision}:${queryString}`;
   const page = result?.key === loadKey && "page" in result ? result.page : null;
   const error = result?.key === loadKey && "error" in result ? result.error : null;
-  const invalidCursor = Boolean(cursor && error instanceof AdminApiError && error.status === 422);
-  const canReturnToStart = page && !page.items.length && !page.previous_cursor && !page.next_cursor && (cursor || offset > 0);
+  const usesCursor = page && (Object.hasOwn(page, "previous_cursor") || Object.hasOwn(page, "next_cursor"));
+  const incompatibleCursor = Boolean(page && cursor && !usesCursor);
+  const invalidCursor = cursor && error instanceof AdminApiError && error.status === 422;
+  const previousOffset = page && !usesCursor ? Math.max(0, page.offset - page.limit) : 0;
+  const nextOffset = page && !usesCursor ? page.offset + page.limit : 0;
+  const hasPrevious = page && (usesCursor ? Boolean(page.previous_cursor) : page.offset > 0);
+  const hasNext = page && (usesCursor ? Boolean(page.next_cursor) : nextOffset < page.count && nextOffset <= MAX_FILTER_INTEGER);
+  const canReturnToStart = page && !page.items.length && !hasPrevious && !hasNext && (cursor || offset > 0);
   const returnQuery = search.toString();
 
   useEffect(() => {
@@ -447,9 +454,10 @@ function FindingsPageContent() {
     router.push(findingsHref(params));
   }
 
-  function goToPage(pageCursor: string | null) {
+  function goToPage(pageCursor: string | null, pageOffset = 0) {
     const params = new URLSearchParams(filterKey);
     if (pageCursor) params.set("cursor", pageCursor);
+    else if (pageOffset) params.set("offset", String(pageOffset));
     router.push(findingsHref(params));
   }
 
@@ -526,16 +534,20 @@ function FindingsPageContent() {
       )}
       {invalidPr && <p className="error" role="alert">PR number must be an integer from 1 to {MAX_FILTER_INTEGER}.</p>}
       {invalidOffset && <p className="muted" role="status">Invalid page offset. Showing the first page.</p>}
-      {!invalidPr && error && (
+      {!invalidPr && (error || incompatibleCursor) && (
         <div className="card">
-          {invalidCursor ? (
+          {invalidCursor || incompatibleCursor ? (
             <>
-              <p role="alert" className="error">This page link is invalid. Open the first page to continue.</p>
+              <p role="alert" className="error">
+                {incompatibleCursor
+                  ? "This page link is unavailable with the current API. Open the first page to continue."
+                  : "This page link is invalid. Open the first page to continue."}
+              </p>
               <button type="button" className="secondary" onClick={() => goToPage(null)}>First page</button>
             </>
           ) : (
             <>
-              <p role="alert" className="error">Could not load findings: {error.message || "Request failed."}</p>
+              <p role="alert" className="error">Could not load findings: {error?.message || "Request failed."}</p>
               <button type="button" className="secondary" onClick={() => setRevision((previous) => previous + 1)}>
                 Retry
               </button>
@@ -544,7 +556,7 @@ function FindingsPageContent() {
         </div>
       )}
       {!invalidPr && !page && !error && <p role="status" className="muted">Loading findings…</p>}
-      {!invalidPr && page && (
+      {!invalidPr && page && !incompatibleCursor && (
         <>
           {page.items.length ? (
             <div className="table-container findings-table">
@@ -575,17 +587,17 @@ function FindingsPageContent() {
           ) : (
             <p className="muted" role="status">{page.count ? "No findings on this page." : "No findings match the filters."}</p>
           )}
-          {(page.previous_cursor || page.next_cursor || canReturnToStart) && (
+          {(hasPrevious || hasNext || canReturnToStart) && (
             <div className="pagination">
               {canReturnToStart ? (
                 <button type="button" className="secondary" onClick={() => goToPage(null)}>First page</button>
               ) : (
-                <button type="button" className="secondary" disabled={!page.previous_cursor} onClick={() => goToPage(page.previous_cursor ?? null)}>
+                <button type="button" className="secondary" disabled={!hasPrevious} onClick={() => goToPage(page.previous_cursor ?? null, previousOffset)}>
                   Previous
                 </button>
               )}
               <span className="pagination-info">{page.count} findings</span>
-              <button type="button" className="secondary" disabled={!page.next_cursor} onClick={() => goToPage(page.next_cursor ?? null)}>Next</button>
+              <button type="button" className="secondary" disabled={!hasNext} onClick={() => goToPage(page.next_cursor ?? null, nextOffset)}>Next</button>
             </div>
           )}
         </>

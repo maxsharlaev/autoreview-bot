@@ -296,6 +296,28 @@ describe("Findings", () => {
     expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
   });
 
+  it("offers offset pagination after leaving an incompatible cursor on an older API", async () => {
+    nav.params = new URLSearchParams({ repo: "acme/repo", cursor: nextCursor });
+    const fetcher = mockApi("viewer");
+    const request = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (path, init) => {
+      if (path.startsWith("/api/v1/admin/findings?")) {
+        return Response.json({ items: [finding], limit: 50, offset: 0, count: 52 });
+      }
+      return request(path, init);
+    });
+    const view = render(<FindingsPage />);
+    expect((await screen.findByRole("alert")).textContent).toContain("unavailable with the current API");
+    expect(screen.queryByRole("table")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "First page" }));
+    expect(nav.router.push).toHaveBeenCalledWith("/findings/?repo=acme%2Frepo");
+
+    nav.params.delete("cursor");
+    view.rerender(<FindingsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Next" }));
+    expect(nav.router.push).toHaveBeenCalledWith("/findings/?repo=acme%2Frepo&offset=50");
+  });
+
   it("distinguishes findings with the same title and PR by owner", async () => {
     const otherId = "6c0551b2-4ff5-4a17-bb4a-83f3f40494c8";
     const fetcher = mockApi();
@@ -401,10 +423,14 @@ describe("Findings", () => {
     const fetcher = mockApi();
     const request = fetcher.getMockImplementation()!;
     let olderApi = true;
+    let refreshUnavailable = false;
     fetcher.mockImplementation(async (path, init) => {
       if (path === `${endpoint}/suppress`) throw new TypeError("Connection lost");
       if (olderApi && path === `${endpoint}/reconcile`) {
         return Response.json({ detail: "Not Found" }, { status: 404 });
+      }
+      if (refreshUnavailable && path === endpoint) {
+        return Response.json({ detail: "Temporary detail failure" }, { status: 503 });
       }
       return request(path, init);
     });
@@ -415,9 +441,16 @@ describe("Findings", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("The current API cannot confirm");
     expect(screen.getByText("Private evidence")).toBeTruthy();
     expect(accept.disabled).toBe(true);
+
+    refreshUnavailable = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh findings" }));
+    expect(await screen.findByText("Could not load finding: Temporary detail failure")).toBeTruthy();
+
     olderApi = false;
+    refreshUnavailable = false;
     fireEvent.click(screen.getByRole("button", { name: "Reload details" }));
     await waitFor(() => expect(accept.disabled).toBe(false));
+    expect(screen.queryByText("Could not load finding: Temporary detail failure")).toBeNull();
     const attempts = fetcher.mock.calls.filter(([path]) => path === `${endpoint}/reconcile`);
     expect(attempts).toHaveLength(2);
     expect(JSON.parse(String(attempts[1][1]?.body))).toEqual({ expected_updated_at: finding.updated_at });
@@ -689,6 +722,42 @@ describe("Findings", () => {
     expect(await screen.findByText("Private evidence")).toBeTruthy();
     expect(fetcher.mock.calls.filter(([path]) => path === "/api/v1/admin/me")).toHaveLength(2);
     expect(nav.router.replace).not.toHaveBeenCalled();
+  });
+
+  it("times out an unanswered list request and retries it with the same filters", async () => {
+    nav.params = new URLSearchParams({ repo: "acme/repo", severity: "P2" });
+    const fetcher = mockApi("viewer");
+    const request = fetcher.getMockImplementation()!;
+    let failurePending = true;
+    let stalledSignal: AbortSignal | undefined;
+    fetcher.mockImplementation(async (path, init) => {
+      if (failurePending && path.startsWith("/api/v1/admin/findings?")) {
+        failurePending = false;
+        const signal = init?.signal;
+        if (!signal) throw new Error("Expected an abort signal for the findings list");
+        stalledSignal = signal;
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      }
+      return request(path, init);
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      render(<FindingsPage />);
+      await act(async () => {});
+      expect(screen.getByText("Loading findings…")).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(stalledSignal?.aborted).toBe(true);
+    expect(screen.getByRole("alert").textContent).toContain("Could not load findings: Request timed out.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
+    const urls = fetcher.mock.calls.map(([path]) => path).filter((path) => path.startsWith("/api/v1/admin/findings?"));
+    expect(urls).toHaveLength(2);
+    expect(urls[0]).toBe(urls[1]);
   });
 
   it("clears a previous failure when returning to the same list query succeeds", async () => {

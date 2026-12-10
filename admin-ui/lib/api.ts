@@ -163,7 +163,7 @@ export function logout(): Promise<void> {
 }
 
 export function getFindings(query: string, signal?: AbortSignal): Promise<AdminFindingList> {
-  return apiGet<AdminFindingList>(`/findings?${query}`, signal);
+  return withRequestDeadline((deadline) => apiGet<AdminFindingList>(`/findings?${query}`, deadline), signal);
 }
 
 async function withRequestDeadline<T>(request: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
