@@ -190,6 +190,11 @@ async def test_suppress_reappear_unsuppress_flow(factory) -> None:  # noqa: ANN0
                 )
                 assert cursor_page.status_code == 200
                 assert cursor_page.json()["next_cursor"] is None
+                for cursor in ("", f"next|2026-01-01T00:00:00+00:00|{fid}"):
+                    invalid_offset = await viewer.get(
+                        "/api/v1/admin/findings", params={"cursor": cursor, "offset": 1}
+                    )
+                    assert invalid_offset.status_code == 422
                 invalid = await viewer.get("/api/v1/admin/findings", params={"cursor": "invalid"})
                 assert invalid.status_code == 422
                 assert "evidence" not in listed["items"][0]

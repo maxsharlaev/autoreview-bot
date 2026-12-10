@@ -4,6 +4,7 @@ export type AdminMe = {
   login: string;
   role: "admin" | "viewer";
   kind: string;
+  session_ref?: string;
 };
 
 export type LoginResponse = {

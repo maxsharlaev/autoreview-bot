@@ -163,7 +163,7 @@ CSRF: cookie `SameSite=Strict`, мутирующие методы принима
 
 **Находки (findings):**
 - `GET /findings` (viewer+): фильтры `owner_id`, `repo`, `pr` (номер), `status` (можно несколько), `severity`, `limit`, `offset`; сначала недавно изменённые. В элементах списка нет текстов (`scenario`/`evidence`/`recommendation`); `GET /findings/{id}` (опциональный `owner_id`) отдаёт их независимо от `details_visibility`.
-- Для пагинации по курсору начните с `cursor=`. Список упорядочен по времени создания и ID, сначала новые. Для перехода передайте `next_cursor` или `previous_cursor` из ответа как `cursor` с теми же фильтрами. Значение null означает конец списка в этом направлении.
+- Для пагинации по курсору начните с `cursor=`. Список упорядочен по времени создания и ID, сначала новые. Для перехода передайте `next_cursor` или `previous_cursor` из ответа как `cursor` с теми же фильтрами. Значение null означает конец списка в этом направлении. Любой запрос с параметром `cursor` и ненулевым `offset` возвращает 422.
 - `POST /findings/{id}/suppress` (роль admin, JSON) `{"status": "accepted" | "false_positive", "reason": "…"}` (`reason` опционален, ≤ 1000 символов). Повтор обновляет статус/причину. `POST /findings/{id}/unsuppress` (роль admin, JSON `{}`) ставит `open`; `409`, если находка не подавлена; `404` для неизвестного id.
 - Каждое изменение пишет `status_changed_by` (login админа), `status_changed_at` и `status_reason` (очищается при unsuppress). Хранится только последнее изменение.
 - В оба запроса можно передать `expected_updated_at` со значением `updated_at` из карточки находки. Если запись изменилась после чтения карточки, API вернёт `409`.

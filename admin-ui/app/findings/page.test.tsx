@@ -47,10 +47,11 @@ const finding: AdminFindingDetail = {
 
 function mockApi(role: AdminMe["role"] = "admin", count = 1, stale = false) {
   let current = { ...finding };
+  const sessionRef = crypto.randomUUID();
   const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
     const url = new URL(path, "http://localhost");
     if (url.pathname === "/api/v1/admin/me") {
-      return Response.json({ login: "operator", role, kind: "db" });
+      return Response.json({ login: "operator", role, kind: "db", session_ref: sessionRef });
     }
     if (url.pathname === "/api/v1/admin/findings") {
       const statuses = url.searchParams.getAll("status");
@@ -430,8 +431,9 @@ describe("Findings", () => {
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(phase === "detail" ? 0 : 1);
   });
 
-  it.each(["list", "details", "details after a reopen", "details reopened during the save"])("reconciles concurrent triage when %s reads the later decision first", async (newerRead) => {
-    const remounted = newerRead === "details reopened during the save";
+  it.each(["list", "details", "details after a reopen", "details reopened during the save", "details after save recovery"])("reconciles concurrent triage when %s reads the later decision first", async (newerRead) => {
+    const recovering = newerRead === "details after save recovery";
+    const remounted = recovering || newerRead === "details reopened during the save";
     const reopening = remounted || newerRead === "details after a reopen";
     if (!reopening) nav.params.set("status", "all");
     const fetcher = mockApi();
@@ -458,7 +460,11 @@ describe("Findings", () => {
         if (changed) return Response.json({ items: [newerDecision], limit: 50, offset: 0, count: 1 });
       }
       const response = await request(path, init);
-      if (path === `${endpoint}/suppress`) saved = true;
+      if (path === `${endpoint}/suppress`) {
+        if (recovering) return Response.json({ detail: "Gateway timeout" }, { status: 504 });
+        saved = true;
+      }
+      if (path === `${endpoint}/reconcile`) saved = true;
       return response;
     });
     const view = render(<FindingsPage />);
@@ -492,8 +498,41 @@ describe("Findings", () => {
     expect(await screen.findByRole("cell", { name: label })).toBeTruthy();
     expect(await within(details).findByText(new RegExp(`· ${label} ·`))).toBeTruthy();
     if (!reopening) expect(within(details).getByText("Reason: Already tracked elsewhere")).toBeTruthy();
-    expect(within(details).getByText("Status updated to Accepted risk.")).toBeTruthy();
+    if (recovering) {
+      expect(within(details).getByRole("alert").textContent).toContain("The save could not be confirmed.");
+    } else {
+      expect(within(details).getByText("Status updated to Accepted risk.")).toBeTruthy();
+    }
     expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(reopening && !remounted ? 2 : 3);
+  });
+
+  it.each(["pending", "completed"])("hides another session's save feedback when the operation is %s", async (operation) => {
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    let sessionRef = "first-session";
+    let releaseSave!: () => void;
+    const save = new Promise<void>((resolve) => { releaseSave = resolve; });
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === "/api/v1/admin/me") {
+        return Response.json({ login: "operator", role: "admin", kind: "user", session_ref: sessionRef });
+      }
+      if (path === `${endpoint}/suppress`) await save;
+      return request(path, init);
+    });
+    const first = render(<FindingsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Accept risk" }));
+    first.unmount();
+    sessionRef = "second-session";
+    if (operation === "completed") await act(async () => { releaseSave(); });
+    render(<FindingsPage />);
+    const details = await screen.findByRole("region", { name: "Finding details" });
+    if (operation === "pending") {
+      expect(await within(details).findByText("Waiting for the current decision…")).toBeTruthy();
+      releaseSave();
+    }
+
+    expect(await within(details).findByText(/· Accepted risk ·/)).toBeTruthy();
+    expect(within(details).queryByText("Status updated to Accepted risk.")).toBeNull();
   });
 
   it("reloads the current decision after a stale mutation without retrying it", async () => {
@@ -862,6 +901,28 @@ describe("Findings", () => {
     fireEvent.change(await screen.findByLabelText("PR number"), { target: { value: "53.0" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
     expect(nav.router.push).toHaveBeenCalledWith("/findings/?pr=53");
+  });
+
+  it("offers the first page directly from an empty offset page and keeps the selected finding", async () => {
+    nav.params.set("offset", "150");
+    const fetcher = mockApi("viewer");
+    const request = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation((path, init) => {
+      const url = new URL(path, "http://localhost");
+      if (url.pathname === "/api/v1/admin/findings" && url.searchParams.get("offset") === "150") {
+        return Promise.resolve(Response.json({ items: [], count: 1, limit: 50, offset: 150 }));
+      }
+      return request(path, init);
+    });
+    const view = render(<FindingsPage />);
+    const details = await screen.findByRole("region", { name: "Finding details" });
+    fireEvent.click(await screen.findByRole("button", { name: "First page" }));
+    const target = `/findings/?repo=acme%2Frepo&pr=53&offset=0&finding=${id}`;
+    expect(nav.router.push).toHaveBeenCalledWith(target);
+    nav.params = new URL(target, "http://localhost").searchParams;
+    view.rerender(<FindingsPage />);
+    expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Finding details" })).toBe(details);
   });
 
   it("resets an out-of-range offset to the first page", async () => {

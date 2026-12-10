@@ -24,6 +24,7 @@ class AdminMeResponse(BaseModel):
     login: str
     role: Literal["admin", "viewer"]
     kind: Literal["root", "user"]
+    session_ref: str
 
 
 class AdminUserPublic(BaseModel):

@@ -37,11 +37,16 @@ const FINDING_ID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 const decisionTimeFormat = new Intl.DateTimeFormat("en-GB", {
   dateStyle: "medium", timeStyle: "medium", timeZone: "UTC",
 });
-type FindingOperationFeedback =
-  | { kind: "success"; message: string; savedStatus: string }
-  | { kind: "error" | "incompatible"; message: string };
-const pendingFindingSaves = new Map<string, Promise<FindingOperationFeedback | null>>();
-const completedFindingFeedback = new Map<string, FindingOperationFeedback>();
+type FindingOperationFeedback = {
+  kind: "success" | "error" | "incompatible";
+  message: string;
+  observedStatus?: string;
+};
+const pendingFindingSaves = new Map<string, {
+  sessionRef: string | undefined;
+  result: Promise<FindingOperationFeedback | null>;
+}>();
+const completedFindingFeedback = new Map<string, { sessionRef: string; feedback: FindingOperationFeedback }>();
 const findingSaveVersions = new Map<string, string>();
 const findingStatusChanges = new EventTarget();
 
@@ -117,8 +122,10 @@ function FindingDetails({
   id,
   ownerId,
   canEdit,
+  sessionRef,
   closeHref,
   listedVersion,
+  statusFilter,
   onListStale,
   refreshRevision,
   onSessionExpired,
@@ -126,8 +133,10 @@ function FindingDetails({
   id: string;
   ownerId: string;
   canEdit: boolean;
+  sessionRef: string | undefined;
   closeHref: string;
   listedVersion: string | null | undefined;
+  statusFilter: (typeof STATUS_FILTERS)[number];
   onListStale: () => void;
   refreshRevision: number;
   onSessionExpired: () => void;
@@ -144,7 +153,7 @@ function FindingDetails({
   const heading = useRef<HTMLHeadingElement>(null);
   const mounted = useRef(false);
   const checkedVersionPair = useRef<string | undefined>(undefined);
-  const savedStatus = feedback?.kind === "success" ? feedback.savedStatus : undefined;
+  const observedStatus = feedback?.observedStatus;
   const controlsDisabled = busy || waitingForSave || loadingDetails || Boolean(loadError || stale) ||
     feedback?.kind === "incompatible";
 
@@ -166,7 +175,10 @@ function FindingDetails({
           if (signal.aborted) return;
           setFinding(detail);
           if (readOnly) return;
-          const displayedFeedback = canEdit ? outcome ?? completedFindingFeedback.get(id) : null;
+          const completed = completedFindingFeedback.get(id);
+          const displayedFeedback = canEdit && sessionRef
+            ? outcome ?? (completed?.sessionRef === sessionRef ? completed.feedback : null)
+            : null;
           if (displayedFeedback) {
             completedFindingFeedback.delete(id);
             setFeedback(displayedFeedback);
@@ -193,24 +205,28 @@ function FindingDetails({
         if (controller.signal.aborted) return;
         controller.abort();
         controller = new AbortController();
-        loadDetails(false, outcome);
+        loadDetails(false, pending?.sessionRef === sessionRef ? outcome : null);
       }
-      void pending.then(reloadAfterSave, () => reloadAfterSave(null));
+      void pending.result.then(reloadAfterSave, () => reloadAfterSave(null));
     }
     loadDetails(Boolean(pending));
     return () => controller.abort();
-  }, [id, ownerId, canEdit, onSessionExpired, loadRevision, refreshRevision]);
+  }, [id, ownerId, canEdit, sessionRef, onSessionExpired, loadRevision, refreshRevision]);
 
   useEffect(() => {
     if (listedVersion === undefined || !finding || controlsDisabled || listedVersion === finding.updated_at) return;
-    if (listedVersion === null && (!savedStatus || savedStatus === finding.current_status)) return;
+    if (listedVersion === null) {
+      const matchesStatus = (status: string) => statusFilter === "all" ||
+        (statusFilter === "open" ? OPEN_STATUSES.includes(status) : statusFilter === status);
+      if (!observedStatus || matchesStatus(observedStatus) || !matchesStatus(finding.current_status)) return;
+    }
     const pair = `${listedVersion}/${finding.updated_at}`;
     if (pair === checkedVersionPair.current) return;
     checkedVersionPair.current = pair;
     // Versions are opaque. Either request may have read before the last write.
     if (listedVersion !== null) setLoadRevision((previous) => previous + 1);
     onListStale();
-  }, [listedVersion, finding, controlsDisabled, onListStale, savedStatus]);
+  }, [listedVersion, finding, controlsDisabled, onListStale, observedStatus, statusFilter]);
 
   function showMissingFinding() {
     rememberFindingVersion(id, null);
@@ -231,7 +247,10 @@ function FindingDetails({
       setLoadError("");
       setStale(null);
       findingStatusChanges.dispatchEvent(new Event("change"));
-      return { kind: "error", message: `${message} Review its current status before trying again.` };
+      return {
+        kind: "error", message: `${message} Review its current status before trying again.`,
+        observedStatus: current.current_status,
+      };
     } catch (error) {
       if (isSessionExpired(error)) {
         onSessionExpired();
@@ -256,6 +275,7 @@ function FindingDetails({
     if (busy || pendingFindingSaves.has(id)) return;
     setBusy(true);
     setFeedback(null);
+    checkedVersionPair.current = undefined;
     const pending = operation()
       .finally(() => {
         pendingFindingSaves.delete(id);
@@ -265,12 +285,12 @@ function FindingDetails({
         if (mounted.current) {
           setFeedback(outcome);
           if (outcome?.kind === "success") setLoadRevision((previous) => previous + 1);
-        } else if (outcome) {
-          completedFindingFeedback.set(id, outcome);
+        } else if (outcome && sessionRef) {
+          completedFindingFeedback.set(id, { sessionRef, feedback: outcome });
         }
         return outcome;
       });
-    pendingFindingSaves.set(id, pending);
+    pendingFindingSaves.set(id, { sessionRef, result: pending });
   }
 
   function updateStatus(action: FindingSuppression | "reopen") {
@@ -286,11 +306,10 @@ function FindingDetails({
         : await suppressFinding(id, action, reason.trim(), expectedUpdatedAt);
       const label = statusLabel(updated.current_status);
       rememberFindingVersion(id, null);
-      checkedVersionPair.current = undefined;
       setFinding(updated);
       setReason("");
       findingStatusChanges.dispatchEvent(new Event("change"));
-      return { kind: "success", message: `Status updated to ${label}.`, savedStatus: updated.current_status };
+      return { kind: "success", message: `Status updated to ${label}.`, observedStatus: updated.current_status };
     } catch (error) {
       if (isSessionExpired(error)) {
         rememberFindingVersion(id, null);
@@ -464,7 +483,10 @@ function FindingsPageContent() {
   const nextOffset = page && !usesCursor ? page.offset + page.limit : 0;
   const hasPrevious = page && (usesCursor ? Boolean(page.previous_cursor) : page.offset > 0);
   const hasNext = page && (usesCursor ? Boolean(page.next_cursor) : nextOffset < page.count && nextOffset <= MAX_FILTER_INTEGER);
-  const canReturnToStart = page && !page.items.length && !hasPrevious && !hasNext && (cursor || offset > 0);
+  const canReturnToStart = page && !page.items.length && (
+    (!usesCursor && page.offset > 0 && page.offset >= page.count) ||
+    (!hasPrevious && !hasNext && Boolean(cursor || offset))
+  );
   const returnQuery = search.toString();
 
   useEffect(() => {
@@ -608,12 +630,14 @@ function FindingsPageContent() {
       {findingId && !validFindingId && <p className="error" role="alert">Invalid finding link.</p>}
       {validFindingId && (
         <FindingDetails
-          key={`${ownerId}:${findingId}`}
+          key={`${me.session_ref ?? ""}:${ownerId}:${findingId}`}
           id={findingId}
           ownerId={ownerId}
           canEdit={me.role === "admin"}
+          sessionRef={me.session_ref}
           closeHref={findingsHref(pageParams)}
           listedVersion={listedVersion}
+          statusFilter={status}
           onListStale={refreshList}
           refreshRevision={detailRefreshRevision}
           onSessionExpired={expireSession}

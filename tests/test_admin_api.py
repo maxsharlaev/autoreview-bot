@@ -365,6 +365,14 @@ def test_root_login_and_me() -> None:
         me = client.get("/api/v1/admin/me")
         assert me.status_code == 200
         assert me.json()["kind"] == "root"
+        session_ref = me.json()["session_ref"]
+        assert client.get("/api/v1/admin/me").json()["session_ref"] == session_ref
+        assert session_ref not in ok.headers["set-cookie"]
+        assert client.post("/api/v1/admin/logout", json={}).status_code == 200
+        assert client.post(
+            "/api/v1/admin/login", json={"login": ROOT_LOGIN, "password": ROOT_PASSWORD}
+        ).status_code == 200
+        assert client.get("/api/v1/admin/me").json()["session_ref"] != session_ref
 
 
 def test_root_session_rejected_after_password_change() -> None:

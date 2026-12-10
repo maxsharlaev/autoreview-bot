@@ -9,6 +9,7 @@ import secrets
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
@@ -273,7 +274,8 @@ async def logout(
 
 @router.get("/me", response_model=AdminMeResponse)
 async def me(principal: AdminPrincipalDep) -> AdminMeResponse:
-    return AdminMeResponse(login=principal.login, role=principal.role, kind=principal.kind)
+    session_ref = sha256(f"admin-ui:{principal.session_token}".encode()).hexdigest()
+    return AdminMeResponse(login=principal.login, role=principal.role, kind=principal.kind, session_ref=session_ref)
 
 
 def _admin_only(principal: AdminPrincipal) -> AdminPrincipal:
@@ -551,13 +553,15 @@ async def list_findings(
     backward = False
     inclusive = False
     boundary = None
+    if cursor is not None and offset:
+        raise HTTPException(status_code=422, detail="invalid finding cursor")
     if cursor:
         try:
             direction, created_at, finding_id = cursor.split("|")
             timestamp = datetime.fromisoformat(created_at)
             if direction not in ("next", "previous", "next_inclusive", "previous_inclusive"):
                 raise ValueError
-            if timestamp.tzinfo is None or offset:
+            if timestamp.tzinfo is None:
                 raise ValueError
             boundary = (timestamp.astimezone(UTC), uuid.UUID(finding_id))
             backward = direction.startswith("previous")
