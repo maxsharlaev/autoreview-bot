@@ -337,7 +337,7 @@ function FindingDetails({
           <p className="finding-text">{finding.recommendation || "—"}</p>
           {(finding.status_changed_by || finding.status_changed_at) && (
             <p className="muted">
-              {finding.status_changed_by ? `Status changed by ${finding.status_changed_by}` : "Status changed"}
+              {finding.status_changed_by ? `Last admin action by ${finding.status_changed_by}` : "Last admin action"}
               {finding.status_changed_at && (
                 <> · <time dateTime={finding.status_changed_at}>{decisionTimeFormat.format(new Date(finding.status_changed_at))} UTC</time></>
               )}
@@ -517,6 +517,13 @@ function FindingsPageContent() {
     router.push(findingsHref(params));
   }
 
+  function recoverFirstPage(useOffset: boolean) {
+    const params = new URLSearchParams(filterKey);
+    if (useOffset) params.set("offset", "0");
+    if (validFindingId) params.set("finding", findingId);
+    router.push(findingsHref(params));
+  }
+
   function refreshFindings() {
     setRevision((previous) => previous + 1);
     setDetailRefreshRevision((previous) => previous + 1);
@@ -599,7 +606,7 @@ function FindingsPageContent() {
                   ? "This page link is unavailable with the current API. Open the first page to continue."
                   : "This page link is invalid. Open the first page to continue."}
               </p>
-              <button type="button" className="secondary" onClick={() => goToPage(null, incompatibleCursor ? 0 : undefined)}>First page</button>
+              <button type="button" className="secondary" onClick={() => recoverFirstPage(incompatibleCursor)}>First page</button>
             </>
           ) : (
             <>
@@ -646,7 +653,7 @@ function FindingsPageContent() {
           {(hasPrevious || hasNext || canReturnToStart) && (
             <div className="pagination">
               {canReturnToStart ? (
-                <button type="button" className="secondary" onClick={() => goToPage(null, usesCursor ? undefined : 0)}>First page</button>
+                <button type="button" className="secondary" onClick={() => recoverFirstPage(!usesCursor)}>First page</button>
               ) : (
                 <button type="button" className="secondary" disabled={!hasPrevious} onClick={() => goToPage(page.previous_cursor ?? null, usesCursor ? undefined : previousOffset)}>
                   Previous

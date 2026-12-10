@@ -296,6 +296,44 @@ describe("Findings", () => {
     expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
   });
 
+  it.each(["a rejected cursor", "an API rollback"])("keeps the bookmarked finding open when recovering from %s", async (failure) => {
+    nav.params = new URLSearchParams({ repo: "acme/repo", cursor: nextCursor, finding: id });
+    const fetcher = mockApi("viewer");
+    const request = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === endpoint) {
+        return Response.json({ ...finding, current_status: "accepted", status_reason: "Earlier decision" });
+      }
+      if (path.startsWith("/api/v1/admin/findings?")) {
+        const cursor = new URL(path, "http://localhost").searchParams.get("cursor");
+        if (cursor && failure === "a rejected cursor") {
+          return Response.json({ detail: "invalid finding cursor" }, { status: 422 });
+        }
+        const page = { items: [], limit: 50, offset: 0, count: 0 };
+        return Response.json(failure === "an API rollback" ? page : {
+          ...page, previous_cursor: null, next_cursor: null,
+        });
+      }
+      return request(path, init);
+    });
+    const view = render(<FindingsPage />);
+    const panel = await screen.findByRole("region", { name: "Finding details" });
+    expect(await within(panel).findByText("Reason: Earlier decision")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "First page" }));
+
+    const target = new URLSearchParams({ repo: "acme/repo" });
+    if (failure === "an API rollback") target.set("offset", "0");
+    target.set("finding", id);
+    expect(nav.router.push).toHaveBeenCalledWith(`/findings/?${target}`);
+    nav.params = target;
+    view.rerender(<FindingsPage />);
+
+    expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Finding details" })).toBe(panel);
+    expect(within(panel).getByText("Reason: Earlier decision")).toBeTruthy();
+    expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(1);
+  });
+
   it.each(["an incompatible cursor", "a default page"])("preserves offset history after opening %s on an older API", async (entry) => {
     nav.params = new URLSearchParams({ repo: "acme/repo" });
     if (entry === "an incompatible cursor") nav.params.set("cursor", nextCursor);
@@ -724,14 +762,14 @@ describe("Findings", () => {
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
   });
 
-  it("shows the recorded decision time in UTC", async () => {
+  it("separates the last admin action in UTC from a later automated resolution", async () => {
     const fetcher = mockApi("viewer");
     const request = fetcher.getMockImplementation()!;
     const decidedAt = "2026-01-02T04:05:06+03:00";
     fetcher.mockImplementation(async (path, init) => path === endpoint
       ? Response.json({
         ...finding,
-        current_status: "accepted",
+        current_status: "resolved",
         status_changed_by: "operator",
         status_changed_at: decidedAt,
       })
@@ -739,7 +777,8 @@ describe("Findings", () => {
     render(<FindingsPage />);
     const time = await screen.findByText("2 Jan 2026, 01:05:06 UTC");
     expect(time.getAttribute("datetime")).toBe(decidedAt);
-    expect(time.parentElement?.textContent).toContain("Status changed by operator");
+    expect(time.parentElement?.textContent).toContain("Last admin action by operator");
+    expect(screen.getByRole("region", { name: "Finding details" }).textContent).toContain("Resolved");
   });
 
   it("flags an out-of-range PR filter rather than loading a wider list", async () => {
