@@ -227,6 +227,34 @@ describe("Findings", () => {
     expect(accept.disabled).toBe(false);
   });
 
+  it("keeps the save outcome visible after a refresh requested during that save", async () => {
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    let release!: () => void;
+    const write = new Promise<void>((resolve) => { release = resolve; });
+    let reconciled = false;
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === `${endpoint}/suppress`) {
+        await write;
+        return Response.json({ detail: "Gateway timeout" }, { status: 504 });
+      }
+      if (path === `${endpoint}/reconcile`) reconciled = true;
+      const response = await request(path, init);
+      if (path === endpoint && reconciled) {
+        return Response.json({ ...await response.json(), evidence: "Evidence after reconciliation" });
+      }
+      return response;
+    });
+    render(<FindingsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Accept risk" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh findings" }));
+    release();
+
+    expect(await screen.findByText("Evidence after reconciliation")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("The save could not be confirmed.");
+    expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
+  });
+
   it("offers the previous cursor when triage leaves the last page empty", async () => {
     nav.params = new URLSearchParams({ cursor: nextCursor });
     const previousCursor = nextCursor.replace("next|", "previous_inclusive|");
@@ -367,6 +395,32 @@ describe("Findings", () => {
     expect(screen.queryByRole("button", { name: "Mark false positive" })).toBeNull();
     expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
+  });
+
+  it("keeps the finding and saved version when an older API has no reconciliation route", async () => {
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    let olderApi = true;
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === `${endpoint}/suppress`) throw new TypeError("Connection lost");
+      if (olderApi && path === `${endpoint}/reconcile`) {
+        return Response.json({ detail: "Not Found" }, { status: 404 });
+      }
+      return request(path, init);
+    });
+    render(<FindingsPage />);
+    const accept = await screen.findByRole<HTMLButtonElement>("button", { name: "Accept risk" });
+    fireEvent.click(accept);
+
+    expect((await screen.findByRole("alert")).textContent).toContain("The current API cannot confirm");
+    expect(screen.getByText("Private evidence")).toBeTruthy();
+    expect(accept.disabled).toBe(true);
+    olderApi = false;
+    fireEvent.click(screen.getByRole("button", { name: "Reload details" }));
+    await waitFor(() => expect(accept.disabled).toBe(false));
+    const attempts = fetcher.mock.calls.filter(([path]) => path === `${endpoint}/reconcile`);
+    expect(attempts).toHaveLength(2);
+    expect(JSON.parse(String(attempts[1][1]?.body))).toEqual({ expected_updated_at: finding.updated_at });
   });
 
   it("keeps the old controls locked and refreshes the list after a timed-out write commits", async () => {

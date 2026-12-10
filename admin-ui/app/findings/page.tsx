@@ -66,7 +66,7 @@ function isSessionExpired(error: unknown): boolean {
 }
 
 function isFindingMissing(error: unknown): boolean {
-  return error instanceof AdminApiError && error.status === 404;
+  return error instanceof AdminApiError && error.status === 404 && error.message === "finding not found";
 }
 
 function statusLabel(status: string): string {
@@ -143,7 +143,6 @@ function FindingDetails({
           const unconfirmed = canEdit && findingSaveVersion(id);
           setWaitingForSave(false);
           setStale(unconfirmed ? "unconfirmed" : null);
-          setActionError(unconfirmed ? "The save could not be confirmed. Reload its details before trying again." : "");
         })
         .catch((error: Error) => {
           if (signal.aborted) return;
@@ -194,7 +193,10 @@ function FindingDetails({
       if (isSessionExpired(error)) onSessionExpired();
       else if (isFindingMissing(error)) showMissingFinding();
       else {
-        setActionError(`${message} Reload its details before trying again.`);
+        const reconciliationUnavailable = outcome === "unconfirmed" && error instanceof AdminApiError && error.status === 404;
+        setActionError(reconciliationUnavailable
+          ? "The current API cannot confirm whether the save completed."
+          : `${message} Reload its details before trying again.`);
         findingStatusChanges.dispatchEvent(new Event("change"));
       }
     }
@@ -248,6 +250,9 @@ function FindingDetails({
   }
 
   const suppressed = finding?.current_status === "accepted" || finding?.current_status === "false_positive";
+  const actionFeedback = actionError || (stale === "unconfirmed" && !busy && !waitingForSave
+    ? "The save could not be confirmed. Reload its details before trying again."
+    : "");
 
   return (
     <section className="card finding-detail" aria-label="Finding details">
@@ -323,7 +328,7 @@ function FindingDetails({
             </div>
           )}
           {confirmation && <p role="status">{confirmation}</p>}
-          {actionError && <p className="error" role="alert">{actionError}</p>}
+          {actionFeedback && <p className="error" role="alert">{actionFeedback}</p>}
         </>
       )}
     </section>
