@@ -21,6 +21,9 @@ import {
 
 const PAGE_SIZE = 50;
 const MAX_FILTER_INTEGER = 2_147_483_647;
+const SAVE_CHECK_INTERVAL_MS = 1_000;
+const MAX_SAVE_CHECK_INTERVAL_MS = 30_000;
+const SAVE_VERSION_KEY_PREFIX = "finding-save:";
 const OPEN_STATUSES = ["open", "needs_human", "still_open"];
 const STATUSES = {
   open: "Open",
@@ -31,7 +34,7 @@ const STATUSES = {
   resolved: "Resolved",
   obsolete: "Obsolete",
 };
-const STATUS_FILTERS = ["open", "all", "accepted", "false_positive", "resolved", "obsolete"] as const;
+const STATUS_FILTERS = ["open", "all", "needs_human", "still_open", "accepted", "false_positive", "resolved", "obsolete"] as const;
 const SEVERITIES = ["P0", "P1", "P2", "P3"];
 const FINDING_ID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 const decisionTimeFormat = new Intl.DateTimeFormat("en-GB", {
@@ -48,12 +51,17 @@ const pendingFindingSaves = new Map<string, {
 }>();
 const completedFindingFeedback = new Map<string, { sessionRef: string; feedback: FindingOperationFeedback }>();
 const findingSaveVersions = new Map<string, string>();
+const unconfirmedSaveVersions = new Map<string, string>();
 const findingStatusChanges = new EventTarget();
+let restoredSaveVersions = false;
 
 function rememberFindingVersion(id: string, version: string | null) {
-  const key = `finding-save:${id}`;
+  const key = `${SAVE_VERSION_KEY_PREFIX}${id}`;
   if (version) findingSaveVersions.set(id, version);
-  else findingSaveVersions.delete(id);
+  else {
+    findingSaveVersions.delete(id);
+    unconfirmedSaveVersions.delete(id);
+  }
   try {
     if (version) sessionStorage.setItem(key, version);
     else sessionStorage.removeItem(key);
@@ -64,9 +72,25 @@ function rememberFindingVersion(id: string, version: string | null) {
 
 function findingSaveVersion(id: string): string | null {
   try {
-    return findingSaveVersions.get(id) ?? sessionStorage.getItem(`finding-save:${id}`);
+    return findingSaveVersions.get(id) ?? sessionStorage.getItem(`${SAVE_VERSION_KEY_PREFIX}${id}`);
   } catch {
     return findingSaveVersions.get(id) ?? null;
+  }
+}
+
+function restoreUnconfirmedSaveVersions() {
+  if (restoredSaveVersions) return;
+  restoredSaveVersions = true;
+  try {
+    for (let index = 0; index < sessionStorage.length; index += 1) {
+      const key = sessionStorage.key(index);
+      if (!key?.startsWith(SAVE_VERSION_KEY_PREFIX)) continue;
+      const id = key.slice(SAVE_VERSION_KEY_PREFIX.length);
+      const version = sessionStorage.getItem(key);
+      if (version && FINDING_ID.test(id)) unconfirmedSaveVersions.set(id, version);
+    }
+  } catch {
+    // A fresh page cannot recover earlier saves if browser storage is unavailable.
   }
 }
 
@@ -246,8 +270,8 @@ function FindingDetails({
     if (!sessionRef) return null;
     setStale(outcome);
     const message = outcome === "conflict" ? "This finding changed." : "The save could not be confirmed.";
+    const version = outcome === "unconfirmed" ? findingSaveVersion(id) : null;
     try {
-      const version = outcome === "unconfirmed" ? findingSaveVersion(id) : null;
       const current = version ? await reconcileFinding(id, version, sessionRef) : await getFinding(id, ownerId);
       if (version) rememberFindingVersion(id, null);
       setFinding(current);
@@ -278,6 +302,7 @@ function FindingDetails({
           : `${message} Reload its details before trying again.`,
       };
     } finally {
+      if (version && findingSaveVersion(id) === version) unconfirmedSaveVersions.set(id, version);
       findingStatusChanges.dispatchEvent(new Event("change"));
     }
   }
@@ -459,6 +484,10 @@ function FindingsPageContent() {
     refreshList();
   }, [refreshList]);
   const [detailRefreshRevision, setDetailRefreshRevision] = useState(0);
+  const refreshFindings = useCallback(() => {
+    refreshList();
+    setDetailRefreshRevision((previous) => previous + 1);
+  }, [refreshList]);
   const [result, setResult] = useState<({ key: string } & (
     { page: AdminFindingList } | { error: Error }
   )) | null>(null);
@@ -541,6 +570,49 @@ function FindingsPageContent() {
   }, [refreshList]);
 
   useEffect(() => {
+    if (!me || sessionExpired) return;
+    restoreUnconfirmedSaveVersions();
+    const controller = new AbortController();
+    let interval = SAVE_CHECK_INTERVAL_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    function scheduleCheck() {
+      if (!controller.signal.aborted && timer === undefined && unconfirmedSaveVersions.size) {
+        timer = setTimeout(checkSaves, interval);
+      }
+    }
+
+    async function checkSaves() {
+      const results = await Promise.all(Array.from(unconfirmedSaveVersions, async ([id, version]) => {
+        let changed: boolean;
+        try {
+          const current = await getFinding(id, "", controller.signal);
+          changed = current.updated_at !== version;
+        } catch (error) {
+          changed = isFindingMissing(error);
+        }
+        if (controller.signal.aborted || !changed || unconfirmedSaveVersions.get(id) !== version) return false;
+        // Seeing a different version refreshes the page. Only reconciliation can unlock triage.
+        unconfirmedSaveVersions.delete(id);
+        return true;
+      }));
+      if (controller.signal.aborted) return;
+      timer = undefined;
+      if (results.some(Boolean)) refreshFindings();
+      interval = unconfirmedSaveVersions.size ? Math.min(interval * 2, MAX_SAVE_CHECK_INTERVAL_MS) : SAVE_CHECK_INTERVAL_MS;
+      scheduleCheck();
+    }
+
+    findingStatusChanges.addEventListener("change", scheduleCheck);
+    scheduleCheck();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+      findingStatusChanges.removeEventListener("change", scheduleCheck);
+    };
+  }, [me, sessionExpired, refreshFindings]);
+
+  useEffect(() => {
     if (!unmarkedLegacyPage) return;
     const params = new URLSearchParams(returnQuery);
     params.set("offset", "0");
@@ -591,11 +663,6 @@ function FindingsPageContent() {
     if (useOffset) params.set("offset", "0");
     if (validFindingId) params.set("finding", findingId);
     router.push(findingsHref(params));
-  }
-
-  function refreshFindings() {
-    setRevision((previous) => previous + 1);
-    setDetailRefreshRevision((previous) => previous + 1);
   }
 
   if (!me || sessionExpired) {

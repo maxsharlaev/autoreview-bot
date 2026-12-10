@@ -175,6 +175,29 @@ describe("Findings", () => {
     expect(nav.router.push).toHaveBeenCalledWith(`/findings/?${expected}`);
   });
 
+  it.each([["needs_human", "Needs human review"], ["still_open", "Still open"]])(
+    "selects and requests only the %s status",
+    async (status, label) => {
+      const fetcher = mockApi("viewer");
+      const view = render(<FindingsPage />);
+      const select = await screen.findByLabelText<HTMLSelectElement>("Status");
+      expect(within(select).getByRole<HTMLOptionElement>("option", { name: label }).value).toBe(status);
+      fireEvent.change(select, { target: { value: status } });
+      fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+      const href = `/findings/?repo=acme%2Frepo&pr=53&status=${status}`;
+      expect(nav.router.push).toHaveBeenCalledWith(href);
+
+      nav.params = new URL(href, "http://localhost").searchParams;
+      view.rerender(<FindingsPage />);
+      expect(screen.getByLabelText<HTMLSelectElement>("Status").value).toBe(status);
+      const listStatuses = () => fetcher.mock.calls
+        .map(([path]) => new URL(path, "http://localhost"))
+        .filter((url) => url.pathname === "/api/v1/admin/findings")
+        .map((url) => url.searchParams.getAll("status"));
+      await waitFor(() => expect(listStatuses()).toContainEqual([status]));
+    },
+  );
+
   it("refreshes the open detail as well as the list for a viewer", async () => {
     nav.params.set("status", "all");
     const fetcher = mockApi("viewer");
@@ -591,25 +614,31 @@ describe("Findings", () => {
     expect(within(details).queryByText("Status updated to Accepted risk.")).toBeNull();
   });
 
-  it.each([401, 412])("refreshes the viewer's list if save recovery returns %s after sign-in changes", async (status) => {
+  it.each([401, 412])("refreshes the viewer's list after a commit that follows the post-%s list read", async (status) => {
     const fetcher = mockApi();
     const request = fetcher.getMockImplementation()!;
     let viewer = false;
-    let releaseSave!: () => void;
-    const save = new Promise<void>((resolve) => { releaseSave = resolve; });
+    let submittedWrite: RequestInit | undefined;
+    let recoveryRejected = false;
+    let postRecoveryReads = 0;
+    let releaseTimeout!: () => void;
+    const timedOut = new Promise<void>((resolve) => { releaseTimeout = resolve; });
     fetcher.mockImplementation(async (path, init) => {
       if (path === "/api/v1/admin/me" && viewer) {
         return Response.json({ login: "observer", role: "viewer", kind: "user", session_ref: "viewer-session" });
       }
       if (path === `${endpoint}/suppress`) {
-        await save;
-        await request(path, init);
+        submittedWrite = init;
+        await timedOut;
         return Response.json({ detail: "Gateway timeout" }, { status: 504 });
       }
       if (path === `${endpoint}/reconcile`) {
+        recoveryRejected = true;
         return Response.json({ detail: status === 412 ? "admin session changed" : "Session required" }, { status });
       }
-      return request(path, init);
+      const response = await request(path, init);
+      if (recoveryRejected && path.startsWith("/api/v1/admin/findings?")) postRecoveryReads += 1;
+      return response;
     });
     const first = render(<FindingsPage />);
     fireEvent.click(await screen.findByRole("button", { name: "Accept risk" }));
@@ -621,9 +650,15 @@ describe("Findings", () => {
     nav.params.delete("finding");
     second.rerender(<FindingsPage />);
     expect(screen.queryByRole("region", { name: "Finding details" })).toBeNull();
-    releaseSave();
+    releaseTimeout();
+    await waitFor(() => expect(postRecoveryReads).toBe(1));
+    expect(await screen.findByRole("cell", { name: "Open" })).toBeTruthy();
+    expect(submittedWrite).toBeDefined();
+    await request(`${endpoint}/suppress`, submittedWrite);
 
-    expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
+    expect(await screen.findByText("No findings match the filters.", {}, { timeout: 3_000 })).toBeTruthy();
+    expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
+    expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/reconcile`)).toHaveLength(1);
     second.unmount();
     nav.params.set("finding", id);
     fetcher.mockImplementation(request);
