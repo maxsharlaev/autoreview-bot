@@ -40,10 +40,10 @@ function openPrLabel(repo: RepoItem): string {
   return "—";
 }
 
-function pickSpace(items: SpaceItem[], spaceIdParam: string | null): SpaceItem | null {
-  if (items.length === 0) return null;
+function pickSpace(items: SpaceItem[], spaceIdParam: string | null, isRepoLink: boolean): SpaceItem | null {
   if (spaceIdParam) return items.find((space) => String(space.id) === spaceIdParam) ?? null;
-  return items[0];
+  // Links created before PAT support referred to the default App space.
+  return (isRepoLink ? items.find((space) => space.type !== "PAT") : items[0]) ?? null;
 }
 
 function SpacesNotice({
@@ -107,7 +107,6 @@ function RepositoriesContent() {
   const [spacesError, setSpacesError] = useState<string | null>(null);
   const [spacesWarning, setSpacesWarning] = useState<string | null>(null);
 
-  const [selectedSpace, setSelectedSpace] = useState<SpaceItem | null>(null);
   const [repos, setRepos] = useState<RepoItem[]>([]);
   const [reposState, setReposState] = useState<LoadState>("idle");
   const [reposError, setReposError] = useState<string | null>(null);
@@ -157,11 +156,8 @@ function RepositoriesContent() {
   }, [router]);
 
   const spaceParam = searchParams.get("space");
-  const spaceMissing =
-    spacesState === "loaded" &&
-    spaceParam !== null &&
-    spaceParam !== "" &&
-    !spaces.some((space) => String(space.id) === spaceParam);
+  const selectedSpace = pickSpace(spaces, spaceParam, Boolean(selectedRepo));
+  const spaceMissing = spacesState === "loaded" && Boolean(spaceParam || selectedRepo) && !selectedSpace;
 
   useEffect(() => {
     if (!me) return;
@@ -184,12 +180,6 @@ function RepositoriesContent() {
       cancelled = true;
     };
   }, [me]);
-
-  useEffect(() => {
-    if (spacesState !== "loaded") return;
-    const next = pickSpace(spaces, spaceParam);
-    setSelectedSpace((prev) => (prev?.id === next?.id ? prev : next));
-  }, [spaces, spacesState, spaceParam]);
 
   useEffect(() => {
     if (!selectedSpace || selectedRepo) return;
@@ -425,7 +415,6 @@ function RepositoriesContent() {
     const space = spaces.find((s) => String(s.id) === event.target.value);
     if (space) {
       setReposOffset(0);
-      setSelectedSpace(space);
       const params = new URLSearchParams();
       params.set("space", String(space.id));
       router.replace(`?${params.toString()}`);
@@ -459,7 +448,9 @@ function RepositoriesContent() {
   }
 
   function handleRepoClick(fullName: string) {
+    if (!selectedSpace) return;
     const params = new URLSearchParams(searchParams.toString());
+    params.set("space", String(selectedSpace.id));
     params.set("repo", fullName);
     router.push(`?${params.toString()}`);
   }

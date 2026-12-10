@@ -298,6 +298,29 @@ def test_mixed_spaces_keep_pat_available(app_available: bool) -> None:
         assert response.json() == {"items": [pat_item], "warning": "GitHub App spaces are temporarily unavailable."}
 
 
+def test_mixed_spaces_keep_pat_available_with_a_malformed_app_key() -> None:
+    settings = _settings()
+    pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
+    registry = FakeOwnerRegistry({"personal": pat, "app-owner": FakeOwnerContext("app-owner")})
+
+    with (
+        patch("app.api.admin_auth.get_settings", return_value=settings),
+        patch.object(admin_api, "get_settings", return_value=settings),
+        patch.object(admin_api, "get_owner_registry", return_value=registry),
+        patch.object(admin_api.GitHubAppClient, "_request", AsyncMock()) as github_request,
+    ):
+        client = _client(FakeSession(), FakeRedis(), settings)
+        _login_as_root(client)
+        response = client.get("/api/v1/admin/spaces")
+
+    github_request.assert_not_awaited()
+    assert response.status_code == 200
+    assert response.json() == {
+        "items": [{"id": "pat:personal", "login": "personal", "type": "PAT"}],
+        "warning": "GitHub App spaces are temporarily unavailable.",
+    }
+
+
 def test_space_repos_not_found() -> None:
     session = FakeSession()
     redis = FakeRedis()

@@ -12,6 +12,9 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 import jwt
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from app.config import Settings, get_settings
 from app.services.visibility import Visibility, repository_visibility
@@ -169,7 +172,13 @@ class GitHubAppClient:
     def _jwt(self) -> str:
         now = int(time.time())
         payload = {"iat": now - 60, "exp": now + 540, "iss": str(self._app_id())}
-        return jwt.encode(payload, self._private_key_pem(), algorithm="RS256")
+        try:
+            key = load_pem_private_key(self._private_key_pem().encode(), password=None)
+            if not isinstance(key, RSAPrivateKey):
+                raise ValueError("Expected an RSA private key")
+            return jwt.encode(payload, key, algorithm="RS256")
+        except (jwt.InvalidKeyError, TypeError, ValueError, UnsupportedAlgorithm):
+            raise GitHubError("Invalid GitHub App private key") from None
 
     async def _request(
         self,

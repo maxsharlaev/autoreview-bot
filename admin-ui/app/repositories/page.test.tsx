@@ -6,6 +6,7 @@ import type { RepoDetailResponse, RepoFindingItem } from "@/lib/api";
 
 const nav = vi.hoisted(() => ({
   params: new URLSearchParams("space=1&repo=acme/repo&finding=find-9"),
+  router: { replace: vi.fn(), push: vi.fn(), prefetch: vi.fn() },
 }));
 
 const api = vi.hoisted(() => ({
@@ -21,7 +22,7 @@ vi.mock("next/link", () => ({
 }));
 
 vi.mock("next/navigation", () => ({
-  useRouter: () => ({ replace: vi.fn(), push: vi.fn(), prefetch: vi.fn() }),
+  useRouter: () => nav.router,
   usePathname: () => "/repositories/",
   useSearchParams: () => nav.params,
 }));
@@ -440,8 +441,37 @@ describe("repository list loads", () => {
 });
 
 describe("repository detail follows the space", () => {
-  it("does not open an App link under a PAT when the App spaces are unavailable", async () => {
-    nav.params = new URLSearchParams("space=1&repo=acme/repo");
+  it("pins a bookmark opened from the default space to that space", async () => {
+    nav.params = new URLSearchParams();
+    api.getSpaces.mockResolvedValue({ items: [
+      { id: 1, login: "acme", type: "Organization" },
+      { id: "pat:personal", login: "personal", type: "PAT" },
+    ] });
+    api.getSpaceRepos.mockResolvedValue({
+      items: [{
+        full_name: "acme/repo", open_pr_count: 1, has_open_prs: true,
+        open_findings: { P0: 0, P1: 0, P2: 0, P3: 0 }, last_run_at: null,
+      }],
+      limit: 50, offset: 0, has_next: false, total_count: 1,
+    });
+    const view = render(<RepositoriesPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "acme/repo" }));
+    const bookmark = nav.router.push.mock.lastCall?.[0];
+    expect(new URLSearchParams(bookmark).get("space")).toBe("1");
+
+    view.unmount();
+    nav.params = new URLSearchParams(bookmark);
+    api.getSpaces.mockResolvedValue({
+      items: [{ id: "pat:personal", login: "personal", type: "PAT" }],
+      warning: "GitHub App spaces are temporarily unavailable.",
+    });
+    render(<RepositoriesPage />);
+    expect((await screen.findByRole("alert")).textContent).toBe("The selected space is unavailable.");
+    expect(api.getRepoDetail).not.toHaveBeenCalled();
+  });
+
+  it.each(["space=1&repo=acme/repo", "repo=acme/repo"])("does not switch an App link to a PAT when App spaces are unavailable (%s)", async (params) => {
+    nav.params = new URLSearchParams(params);
     api.getSpaces.mockResolvedValue({
       items: [{ id: "pat:personal", login: "personal", type: "PAT" }],
       warning: "GitHub App spaces are temporarily unavailable.",
