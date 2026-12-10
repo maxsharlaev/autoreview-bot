@@ -414,6 +414,68 @@ code {
   margin: 0;
 }
 
+.findings-filters {
+  align-items: end;
+  justify-content: flex-start;
+}
+
+.field-label {
+  display: grid;
+  gap: 0.375rem;
+  min-width: 0;
+  margin: 0;
+}
+
+.findings-filters input[name="pr"] {
+  width: 7rem;
+}
+
+.findings-table {
+  overflow-x: auto;
+}
+
+.finding-detail {
+  margin-bottom: 1rem;
+}
+
+.finding-detail-heading,
+.findings-buttons {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.finding-detail-heading {
+  justify-content: space-between;
+}
+
+.finding-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.finding-actions {
+  display: grid;
+  justify-items: start;
+  gap: 0.75rem;
+}
+
+.finding-actions label {
+  width: min(100%, 36rem);
+}
+
+.finding-actions textarea {
+  min-height: 4.5rem;
+  padding: 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  resize: vertical;
+}
+
 .select {
   padding: 0.5rem 2rem 0.5rem 0.75rem;
   font-size: 0.875rem;

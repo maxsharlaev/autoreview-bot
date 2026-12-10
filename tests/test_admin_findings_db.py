@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import delete, inspect, select
+from sqlalchemy import delete, func, inspect, select, update
 from tests.test_admin_api import FakeRedis
 from tests.test_admin_guards_db import _asyncpg_url, _skip_reason, _upgrade_head
 from tests.test_finding_suppression import _view
@@ -133,9 +135,24 @@ async def test_suppress_reappear_unsuppress_flow(factory) -> None:  # noqa: ANN0
         await s.commit()
 
     app = _app(None, FakeRedis())  # type: ignore[arg-type]
+    write_after_commit = False
 
     async def real_session() -> AsyncIterator:
         async with factory() as s:
+            if write_after_commit:
+                commit = s.commit
+
+                async def commit_then_write_again():
+                    await commit()
+                    async with factory() as writer:
+                        await writer.execute(
+                            update(Finding)
+                            .where(Finding.id == fid)
+                            .values(current_status="false_positive", status_reason="later decision")
+                        )
+                        await writer.commit()
+
+                s.commit = commit_then_write_again
             yield s
 
     app.dependency_overrides[get_session] = real_session
@@ -164,21 +181,70 @@ async def test_suppress_reappear_unsuppress_flow(factory) -> None:  # noqa: ANN0
                 listed = (
                     await viewer.get("/api/v1/admin/findings", params={"repo": "acme/findings-api", "pr": 7})
                 ).json()
+                assert (await viewer.get("/api/v1/admin/findings", params={"pr": 2_147_483_648})).status_code == 422
+                assert (await viewer.get("/api/v1/admin/findings", params={"offset": 2_147_483_648})).status_code == 422
                 assert listed["count"] == 1 and listed["items"][0]["id"] == str(fid)
+                assert "next_cursor" not in listed
+                cursor_page = await viewer.get(
+                    "/api/v1/admin/findings", params={"repo": "acme/findings-api", "cursor": ""}
+                )
+                assert cursor_page.status_code == 200
+                assert cursor_page.json()["next_cursor"] is None
+                for cursor in ("", f"next|2026-01-01T00:00:00+00:00|{fid}"):
+                    invalid_offset = await viewer.get("/api/v1/admin/findings", params={"cursor": cursor, "offset": 1})
+                    assert invalid_offset.status_code == 422
+                invalid = await viewer.get("/api/v1/admin/findings", params={"cursor": "invalid"})
+                assert invalid.status_code == 422
                 assert "evidence" not in listed["items"][0]
-                assert (await viewer.get(f"/api/v1/admin/findings/{fid}")).json()["evidence"] == "evidence"
+                initial = (await viewer.get(f"/api/v1/admin/findings/{fid}")).json()
+                assert initial["evidence"] == "evidence"
+                root_ref = (await root.get("/api/v1/admin/me")).json()["session_ref"]
+                viewer_ref = (await viewer.get("/api/v1/admin/me")).json()["session_ref"]
+                for action, fields in (("suppress", {"status": "accepted"}), ("reconcile", {}), ("unsuppress", {})):
+                    rejected = await root.post(
+                        f"/api/v1/admin/findings/{fid}/{action}",
+                        json={
+                            **fields,
+                            "expected_updated_at": initial["updated_at"],
+                            "expected_session_ref": viewer_ref,
+                        },
+                    )
+                    assert rejected.status_code == 412
+                    assert rejected.json() == {"detail": "admin session changed"}
+                assert (await viewer.get(f"/api/v1/admin/findings/{fid}")).json() == initial
                 assert (
                     await viewer.post(f"/api/v1/admin/findings/{fid}/suppress", json={"status": "accepted"})
                 ).status_code == 403
+                assert (
+                    await viewer.post(
+                        f"/api/v1/admin/findings/{fid}/reconcile", json={"expected_updated_at": initial["updated_at"]}
+                    )
+                ).status_code == 403
+                assert (await root.post(f"/api/v1/admin/findings/{fid}/reconcile", json={})).status_code == 422
 
                 r = await root.post(
-                    f"/api/v1/admin/findings/{fid}/suppress", json={"status": "false_positive", "reason": " noise "}
+                    f"/api/v1/admin/findings/{fid}/suppress",
+                    json={
+                        "status": "false_positive",
+                        "expected_session_ref": root_ref,
+                        "reason": " noise ",
+                        "expected_updated_at": initial["updated_at"],
+                    },
                 )
                 assert r.status_code == 200
                 body = r.json()
                 assert body["current_status"] == "false_positive"
                 assert body["status_changed_by"] == ROOT_LOGIN and body["status_reason"] == "noise"
                 assert body["status_changed_at"]
+                stale_payload = {"expected_updated_at": initial["updated_at"]}
+                assert (
+                    await root.post(
+                        f"/api/v1/admin/findings/{fid}/suppress", json={"status": "accepted", **stale_payload}
+                    )
+                ).status_code == 409
+                assert (
+                    await root.post(f"/api/v1/admin/findings/{fid}/unsuppress", json=stale_payload)
+                ).status_code == 409
                 filtered = (
                     await viewer.get(
                         "/api/v1/admin/findings", params=[("status", "accepted"), ("status", "false_positive")]
@@ -194,7 +260,10 @@ async def test_suppress_reappear_unsuppress_flow(factory) -> None:  # noqa: ANN0
                     assert row.last_seen_run_id == run_ids[1]
                     assert row.status_reason == "noise"
 
-                r = await root.post(f"/api/v1/admin/findings/{fid}/unsuppress", json={})
+                current = (await root.get(f"/api/v1/admin/findings/{fid}")).json()
+                r = await root.post(
+                    f"/api/v1/admin/findings/{fid}/unsuppress", json={"expected_updated_at": current["updated_at"]}
+                )
                 assert r.status_code == 200
                 assert r.json()["current_status"] == "open" and r.json()["status_reason"] is None
                 assert (await root.post(f"/api/v1/admin/findings/{fid}/unsuppress", json={})).status_code == 409
@@ -204,8 +273,147 @@ async def test_suppress_reappear_unsuppress_flow(factory) -> None:  # noqa: ANN0
                     row = (await s.execute(select(Finding).where(Finding.id == fid))).scalar_one()
                     assert row.current_status == "open"
                     assert row.last_seen_run_id == run_ids[2]
+
+                # A separate writer can commit before the HTTP response is built only
+                # after the original row lock is released. The response stays tied to our write.
+                write_after_commit = True
+                response = await root.post(
+                    f"/api/v1/admin/findings/{fid}/suppress",
+                    json={"status": "accepted", "reason": "original decision"},
+                )
+                write_after_commit = False
+                assert response.status_code == 200
+                assert response.json()["current_status"] == "accepted"
+                assert response.json()["status_reason"] == "original decision"
+                latest = (await root.get(f"/api/v1/admin/findings/{fid}")).json()
+                assert latest["current_status"] == "false_positive"
+                assert latest["status_reason"] == "later decision"
     finally:
         clear_root_credentials()
+
+
+async def test_reconciliation_fences_a_late_save_and_observes_a_committed_save(factory) -> None:  # noqa: ANN001
+    from app.api.admin_auth import AdminPrincipal
+    from app.api.v1.admin import get_finding, reconcile_finding, suppress_finding
+    from app.api.v1.admin_schemas import AdminFindingReconcileRequest, AdminFindingSuppressRequest
+    from app.models import Finding
+    from fastapi import HTTPException
+
+    _, _, fid = await _seed(factory)
+    admin = AdminPrincipal(kind="root", role="admin", login=ROOT_LOGIN, user_id=None, session_token="test")
+    async with factory() as session:
+        initial = await get_finding(fid, session, admin)
+        retired = AdminFindingReconcileRequest(expected_updated_at=initial.updated_at)
+        fenced = await reconcile_finding(fid, session, None, admin, retired)
+        assert fenced.updated_at > initial.updated_at
+        assert fenced.current_status == "open"
+        assert fenced.status_changed_at is None
+        assert fenced.status_changed_by is None
+        assert (await reconcile_finding(fid, session, None, admin, retired)).updated_at == fenced.updated_at
+        with pytest.raises(HTTPException) as late:
+            await suppress_finding(
+                fid,
+                session,
+                None,
+                admin,
+                AdminFindingSuppressRequest(status="accepted", expected_updated_at=initial.updated_at),
+            )
+        assert late.value.status_code == 409
+
+    async with factory() as writer, factory() as recovery:
+        writer_pid = await writer.scalar(select(func.pg_backend_pid()))
+        recovery_pid = await recovery.scalar(select(func.pg_backend_pid()))
+        await writer.execute(
+            update(Finding)
+            .where(Finding.id == fid, Finding.updated_at == fenced.updated_at)
+            .values(current_status="accepted", status_reason="decision from the original save")
+        )
+        pending = asyncio.create_task(
+            reconcile_finding(
+                fid, recovery, None, admin, AdminFindingReconcileRequest(expected_updated_at=fenced.updated_at)
+            )
+        )
+        try:
+            async with asyncio.timeout(5):
+                while writer_pid not in await writer.scalar(select(func.pg_blocking_pids(recovery_pid))):
+                    if pending.done():
+                        pending.result()
+                        pytest.fail("reconciliation finished without waiting on the original write")
+                    await asyncio.sleep(0.01)
+            await writer.commit()
+            current = await pending
+        finally:
+            if not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+    assert current.current_status == "accepted"
+    assert current.status_reason == "decision from the original save"
+
+
+async def test_finding_cursor_survives_triage_on_the_previous_page(factory) -> None:  # noqa: ANN001
+    from app.api.admin_auth import AdminPrincipal
+    from app.api.v1.admin import list_findings
+    from app.models import Finding
+
+    pr_id, run_ids, finding_id = await _seed(factory)
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    other_ids = [uuid.uuid4() for _ in range(3)]
+    async with factory() as session:
+        await session.execute(update(Finding).where(Finding.id == finding_id).values(created_at=timestamp))
+        session.add_all(
+            Finding(
+                id=row_id,
+                pull_request_id=pr_id,
+                first_seen_run_id=run_ids[0],
+                last_seen_run_id=run_ids[0],
+                stable_id=f"cursor-{row_id}",
+                severity="P2",
+                created_at=timestamp,
+            )
+            for row_id in other_ids
+        )
+        await session.commit()
+
+    expected = sorted([finding_id, *other_ids], reverse=True)
+    viewer = AdminPrincipal(kind="user", role="viewer", login="test", user_id=None, session_token="test")
+
+    async def fetch(cursor: str):
+        async with factory() as session:
+            return await list_findings(
+                session, viewer, repo="acme/findings-api", status=["open"], limit=2, cursor=cursor
+            )
+
+    first = await fetch("")
+    assert [item.id for item in first.items] == expected[:2]
+    assert first.next_cursor is not None
+    assert first.previous_cursor is None
+
+    async with factory() as writer:
+        await writer.execute(update(Finding).where(Finding.id == expected[0]).values(current_status="accepted"))
+        await writer.commit()
+
+    second = await fetch(first.next_cursor)
+    assert [item.id for item in second.items] == expected[2:]
+    assert second.count == 3
+    assert second.next_cursor is None
+    assert second.previous_cursor is not None
+    previous = await fetch(second.previous_cursor)
+    assert [item.id for item in previous.items] == [expected[1]]
+    assert previous.previous_cursor is None
+
+    # Triage removes the remaining rows after the saved boundary. The recovery cursor must
+    # include the original boundary row because that finding is still open.
+    for row_id in expected[2:]:
+        async with factory() as writer:
+            await writer.execute(update(Finding).where(Finding.id == row_id).values(current_status="accepted"))
+            await writer.commit()
+    empty = await fetch(first.next_cursor)
+    assert not empty.items
+    assert empty.previous_cursor is not None
+    nearby = await fetch(empty.previous_cursor)
+    assert [item.id for item in nearby.items] == [expected[1]]
+    assert nearby.previous_cursor is None
+    assert nearby.next_cursor is None
 
 
 async def test_migration_010_up_down(factory) -> None:  # noqa: ANN001

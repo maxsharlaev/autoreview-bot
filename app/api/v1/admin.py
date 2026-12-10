@@ -8,13 +8,14 @@ import re
 import secrets
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, tuple_, update
 from sqlalchemy.orm import selectinload
 
 from app.adapters.github import GitHubAppClient, GitHubError
@@ -25,6 +26,7 @@ from app.api.v1.admin_schemas import (
     AdminFindingDetail,
     AdminFindingItem,
     AdminFindingListResponse,
+    AdminFindingReconcileRequest,
     AdminFindingSuppressRequest,
     AdminFindingUnsuppressRequest,
     AdminLoginRequest,
@@ -272,7 +274,13 @@ async def logout(
 
 @router.get("/me", response_model=AdminMeResponse)
 async def me(principal: AdminPrincipalDep) -> AdminMeResponse:
-    return AdminMeResponse(login=principal.login, role=principal.role, kind=principal.kind)
+    return AdminMeResponse(
+        login=principal.login, role=principal.role, kind=principal.kind, session_ref=_admin_session_ref(principal)
+    )
+
+
+def _admin_session_ref(principal: AdminPrincipal) -> str:
+    return sha256(f"admin-ui:{principal.session_token}".encode()).hexdigest()
 
 
 def _admin_only(principal: AdminPrincipal) -> AdminPrincipal:
@@ -530,18 +538,42 @@ async def _load_finding(session: Any, finding_id: uuid.UUID) -> Finding | None:
     ).scalar_one_or_none()
 
 
-@router.get("/findings", response_model=AdminFindingListResponse)
+def _finding_page_cursor(direction: str, created_at: datetime, finding_id: uuid.UUID) -> str:
+    return f"{direction}|{created_at.isoformat()}|{finding_id}"
+
+
+@router.get("/findings", response_model=AdminFindingListResponse, response_model_exclude_unset=True)
 async def list_findings(
     session: SessionDep,
     _: AdminPrincipalDep,
     owner_id: Annotated[str | None, Query()] = None,
     repo: Annotated[str | None, Query(description="Repository full_name")] = None,
-    pr: Annotated[int | None, Query(ge=1, description="Pull request number")] = None,
+    pr: Annotated[int | None, Query(ge=1, le=2_147_483_647, description="Pull request number")] = None,
     status: Annotated[list[str] | None, Query()] = None,
     severity: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=_MAX_LIMIT)] = _DEFAULT_LIMIT,
-    offset: Annotated[int, Query(ge=0)] = 0,
+    offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
+    cursor: Annotated[str | None, Query(max_length=96, description="Empty to start cursor pagination")] = None,
 ) -> AdminFindingListResponse:
+    backward = False
+    inclusive = False
+    boundary = None
+    if cursor is not None and offset:
+        raise HTTPException(status_code=422, detail="invalid finding cursor")
+    if cursor:
+        try:
+            direction, created_at, finding_id = cursor.split("|")
+            timestamp = datetime.fromisoformat(created_at)
+            if direction not in ("next", "previous", "next_inclusive", "previous_inclusive"):
+                raise ValueError
+            if timestamp.tzinfo is None:
+                raise ValueError
+            boundary = (timestamp.astimezone(UTC), uuid.UUID(finding_id))
+            backward = direction.startswith("previous")
+            inclusive = direction.endswith("_inclusive")
+        except (ValueError, OverflowError):
+            raise HTTPException(status_code=422, detail="invalid finding cursor") from None
+
     filters: list[Any] = []
     if (owner_id or "").strip():
         filters.append(Finding.owner_id == owner_id.strip())
@@ -570,20 +602,62 @@ async def list_findings(
         joined = joined.where(*filters)
         count_q = count_q.where(*filters)
     total = int((await session.execute(count_q)).scalar_one())
-    rows = (
-        (
-            await session.execute(
-                joined.options(selectinload(Finding.pull_request).selectinload(PullRequest.repository))
-                .order_by(Finding.updated_at.desc(), Finding.id)
-                .limit(limit)
-                .offset(offset)
-            )
+    matching = joined
+    joined = joined.options(selectinload(Finding.pull_request).selectinload(PullRequest.repository))
+    if cursor is None:
+        rows = (
+            (await session.execute(joined.order_by(Finding.updated_at.desc(), Finding.id).limit(limit).offset(offset)))
+            .scalars()
+            .all()
         )
-        .scalars()
-        .all()
-    )
+        return AdminFindingListResponse(
+            items=[AdminFindingItem(**_finding_fields(f)) for f in rows], limit=limit, offset=offset, count=total
+        )
+
+    sort_key = tuple_(Finding.created_at, Finding.id)
+    if boundary is not None:
+        if backward:
+            joined = joined.where(sort_key >= boundary if inclusive else sort_key > boundary)
+        else:
+            joined = joined.where(sort_key <= boundary if inclusive else sort_key < boundary)
+    if backward:
+        joined = joined.order_by(Finding.created_at, Finding.id)
+    else:
+        joined = joined.order_by(Finding.created_at.desc(), Finding.id.desc())
+    rows = (await session.execute(joined.limit(limit + 1).offset(offset))).scalars().all()
+    has_more = len(rows) > limit
+    page = list(rows[:limit])
+    if backward:
+        page.reverse()
+    previous_cursor = None
+    next_cursor = None
+    if page:
+        first, last = page[0], page[-1]
+        first_key = (first.created_at, first.id)
+        last_key = (last.created_at, last.id)
+        has_previous = has_more if backward else False
+        has_next = has_more if not backward else False
+        if backward:
+            has_next = bool(await session.scalar(select(matching.where(sort_key < last_key).exists())))
+        elif boundary is not None or offset > 0:
+            has_previous = bool(await session.scalar(select(matching.where(sort_key > first_key).exists())))
+        if has_previous:
+            previous_cursor = _finding_page_cursor("previous", *first_key)
+        if has_next:
+            next_cursor = _finding_page_cursor("next", *last_key)
+    elif boundary is not None and total:
+        # An empty traversal can return across its original edge even if that row still exists.
+        if backward:
+            next_cursor = _finding_page_cursor("next_inclusive", *boundary)
+        else:
+            previous_cursor = _finding_page_cursor("previous_inclusive", *boundary)
     return AdminFindingListResponse(
-        items=[AdminFindingItem(**_finding_fields(f)) for f in rows], limit=limit, offset=offset, count=total
+        items=[AdminFindingItem(**_finding_fields(f)) for f in page],
+        limit=limit,
+        offset=offset,
+        count=total,
+        previous_cursor=previous_cursor,
+        next_cursor=next_cursor,
     )
 
 
@@ -601,6 +675,42 @@ async def get_finding(
     return _finding_detail(finding)
 
 
+async def _finish_finding_update(session: Any, finding_id: uuid.UUID) -> AdminFindingDetail:
+    # Read the response while the update still holds the row lock.
+    finding = await _load_finding(session, finding_id)
+    if finding is None:
+        await session.rollback()
+        raise HTTPException(status_code=404, detail=_FINDING_NOT_FOUND)
+    detail = _finding_detail(finding)
+    await session.commit()
+    return detail
+
+
+def _require_finding_editor(principal: AdminPrincipal, expected_session_ref: str | None) -> None:
+    if expected_session_ref is not None and not _secure_eq(expected_session_ref, _admin_session_ref(principal)):
+        raise HTTPException(status_code=412, detail="admin session changed")
+    _admin_only(principal)
+
+
+@router.post("/findings/{finding_id}/reconcile", response_model=AdminFindingDetail)
+async def reconcile_finding(
+    finding_id: uuid.UUID,
+    session: SessionDep,
+    _: JsonContentType,
+    principal: AdminPrincipalDep,
+    body: AdminFindingReconcileRequest,
+) -> AdminFindingDetail:
+    _require_finding_editor(principal, body.expected_session_ref)
+    # A delayed save and reconciliation compete for the same version. If reconciliation
+    # wins, it retires that version without changing the decision or its audit fields.
+    await session.execute(
+        update(Finding)
+        .where(Finding.id == finding_id, Finding.updated_at == body.expected_updated_at)
+        .values(updated_at=func.greatest(func.clock_timestamp(), Finding.updated_at + timedelta(microseconds=1)))
+    )
+    return await _finish_finding_update(session, finding_id)
+
+
 @router.post("/findings/{finding_id}/suppress", response_model=AdminFindingDetail)
 async def suppress_finding(
     finding_id: uuid.UUID,
@@ -609,29 +719,27 @@ async def suppress_finding(
     principal: AdminPrincipalDep,
     body: AdminFindingSuppressRequest,
 ) -> AdminFindingDetail:
-    _admin_only(principal)
+    _require_finding_editor(principal, body.expected_session_ref)
     # Single UPDATE; a review run already in flight may still overwrite it (documented residual risk).
+    stmt = update(Finding).where(Finding.id == finding_id)
+    if body.expected_updated_at is not None:
+        stmt = stmt.where(Finding.updated_at == body.expected_updated_at)
     changed = (
         await session.execute(
-            update(Finding)
-            .where(Finding.id == finding_id)
-            .values(
+            stmt.values(
                 current_status=body.status,
                 status_changed_by=principal.login,
                 status_changed_at=func.now(),
                 status_reason=(body.reason or "").strip() or None,
-            )
-            .returning(Finding.id)
+            ).returning(Finding.id)
         )
     ).scalar_one_or_none()
     if changed is None:
         await session.rollback()
-        raise HTTPException(status_code=404, detail=_FINDING_NOT_FOUND)
-    await session.commit()
-    finding = await _load_finding(session, finding_id)
-    if finding is None:
-        raise HTTPException(status_code=404, detail=_FINDING_NOT_FOUND)
-    return _finding_detail(finding)
+        if await _load_finding(session, finding_id) is None:
+            raise HTTPException(status_code=404, detail=_FINDING_NOT_FOUND)
+        raise HTTPException(status_code=409, detail="finding changed")
+    return await _finish_finding_update(session, finding_id)
 
 
 @router.post("/findings/{finding_id}/unsuppress", response_model=AdminFindingDetail)
@@ -642,18 +750,20 @@ async def unsuppress_finding(
     principal: AdminPrincipalDep,
     body: AdminFindingUnsuppressRequest,
 ) -> AdminFindingDetail:
-    _admin_only(principal)
+    _require_finding_editor(principal, body.expected_session_ref)
+    stmt = update(Finding).where(
+        Finding.id == finding_id, Finding.current_status.in_(sorted(SUPPRESSED_FINDING_STATUSES))
+    )
+    if body.expected_updated_at is not None:
+        stmt = stmt.where(Finding.updated_at == body.expected_updated_at)
     changed = (
         await session.execute(
-            update(Finding)
-            .where(Finding.id == finding_id, Finding.current_status.in_(sorted(SUPPRESSED_FINDING_STATUSES)))
-            .values(
+            stmt.values(
                 current_status=FINDING_STATUS_OPEN,
                 status_changed_by=principal.login,
                 status_changed_at=func.now(),
                 status_reason=None,
-            )
-            .returning(Finding.id)
+            ).returning(Finding.id)
         )
     ).scalar_one_or_none()
     if changed is None:
@@ -661,12 +771,10 @@ async def unsuppress_finding(
         exists = await _load_finding(session, finding_id)
         if exists is None:
             raise HTTPException(status_code=404, detail=_FINDING_NOT_FOUND)
+        if body.expected_updated_at is not None and exists.updated_at != body.expected_updated_at:
+            raise HTTPException(status_code=409, detail="finding changed")
         raise HTTPException(status_code=409, detail="finding is not suppressed")
-    await session.commit()
-    finding = await _load_finding(session, finding_id)
-    if finding is None:
-        raise HTTPException(status_code=404, detail=_FINDING_NOT_FOUND)
-    return _finding_detail(finding)
+    return await _finish_finding_update(session, finding_id)
 
 
 _COMMENT_PATH_RE = re.compile(r"/([^/]+)/([^/]+)/(?:pull|issues)/(\d+)")
@@ -1314,6 +1422,7 @@ async def get_repo_detail(
         open_findings.append(
             AdminRepoFindingItem(
                 id=finding.id,
+                owner_id=finding.owner_id,
                 stable_id=finding.stable_id,
                 severity=finding.severity,
                 title=finding.title,

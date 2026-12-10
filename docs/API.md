@@ -163,8 +163,12 @@ CSRF: cookie is `SameSite=Strict` and mutating endpoints accept JSON bodies only
 
 **Findings:**
 - `GET /findings` (viewer+): filters `owner_id`, `repo`, `pr` (number), `status` (repeatable), `severity`, `limit`, `offset`; most recently updated first. Items carry no texts (`scenario`/`evidence`/`recommendation`); `GET /findings/{id}` (optional `owner_id`) adds them regardless of `details_visibility`.
+- Use `cursor=` for cursor pagination, ordered by creation time and ID, newest first. Pass `next_cursor` or `previous_cursor` from the response as the next `cursor` with the same filters. A null cursor indicates the end in that direction. A request with any `cursor` parameter and a nonzero `offset` returns 422.
 - `POST /findings/{id}/suppress` (admin role, JSON) `{"status": "accepted" | "false_positive", "reason": "…"}` (`reason` optional, ≤ 1000 chars). Repeating it updates status/reason. `POST /findings/{id}/unsuppress` (admin role, JSON `{}`) sets `open`; `409` if the finding is not suppressed; `404` for an unknown id.
 - Each change records `status_changed_by` (admin login), `status_changed_at` and `status_reason` (cleared on unsuppress). Only the latest change is kept.
+- Both mutations accept `expected_updated_at` from the finding detail's `updated_at`. When supplied, a change to the finding since it was read returns `409`.
+- Suppress, unsuppress, and reconcile accept `expected_session_ref` from `GET /me`. The admin UI supplies it so a change of session returns `412` before any write.
+- If a versioned save loses its response, `POST /findings/{id}/reconcile` (admin role) accepts the same `expected_updated_at` and returns the current detail. If that version is still current, reconciliation advances it so a delayed save using that version is rejected. The decision and its audit fields stay as recorded.
 - A suppressed finding is left out of the model's previous context, carry-forward, sticky comment and digest. If a later run reports it again it stays suppressed; only `last_seen_run_id` moves. After unsuppress the next run treats it as open again.
 - Residual risk: a change is a single `UPDATE`; a review run already in flight for that PR may still overwrite it when it stores findings. Repeat the action after the run finishes if needed.
 
