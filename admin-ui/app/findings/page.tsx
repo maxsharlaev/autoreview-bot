@@ -37,7 +37,11 @@ const FINDING_ID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 const decisionTimeFormat = new Intl.DateTimeFormat("en-GB", {
   dateStyle: "medium", timeStyle: "medium", timeZone: "UTC",
 });
-const pendingFindingSaves = new Map<string, Promise<void>>();
+type FindingOperationFeedback = {
+  kind: "success" | "error" | "incompatible";
+  message: string;
+};
+const pendingFindingSaves = new Map<string, Promise<FindingOperationFeedback | null>>();
 const findingSaveVersions = new Map<string, string>();
 const findingStatusChanges = new EventTarget();
 
@@ -67,6 +71,19 @@ function isSessionExpired(error: unknown): boolean {
 
 function isFindingMissing(error: unknown): boolean {
   return error instanceof AdminApiError && error.status === 404 && error.message === "finding not found";
+}
+
+function rejectsVersionedTriage(error: unknown): boolean {
+  if (!(error instanceof AdminApiError) || error.status !== 422) return false;
+  try {
+    const issues: unknown = JSON.parse(error.message);
+    return Array.isArray(issues) && issues.some((issue) =>
+      issue?.type === "extra_forbidden" && Array.isArray(issue.loc) &&
+      issue.loc.length === 2 && issue.loc[0] === "body" && issue.loc[1] === "expected_updated_at"
+    );
+  } catch {
+    return false;
+  }
 }
 
 function statusLabel(status: string): string {
@@ -115,14 +132,14 @@ function FindingDetails({
   const [loadError, setLoadError] = useState("");
   const [loadRevision, setLoadRevision] = useState(0);
   const [loadingDetails, setLoadingDetails] = useState(true);
-  const [actionError, setActionError] = useState("");
+  const [feedback, setFeedback] = useState<FindingOperationFeedback | null>(null);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [waitingForSave, setWaitingForSave] = useState(false);
   const [stale, setStale] = useState<"conflict" | "unconfirmed" | null>(null);
-  const [confirmation, setConfirmation] = useState("");
   const heading = useRef<HTMLHeadingElement>(null);
-  const controlsDisabled = busy || waitingForSave || loadingDetails || Boolean(loadError || stale);
+  const controlsDisabled = busy || waitingForSave || loadingDetails || Boolean(loadError || stale) ||
+    feedback?.kind === "incompatible";
 
   useEffect(() => {
     heading.current?.focus();
@@ -158,13 +175,14 @@ function FindingDetails({
     }
     if (pending) {
       setWaitingForSave(true);
-      function reloadAfterSave() {
+      function reloadAfterSave(outcome: FindingOperationFeedback | null) {
         if (controller.signal.aborted) return;
+        setFeedback(outcome);
         controller.abort();
         controller = new AbortController();
         loadDetails(false);
       }
-      void pending.then(reloadAfterSave, reloadAfterSave);
+      void pending.then(reloadAfterSave, () => reloadAfterSave(null));
     }
     loadDetails(Boolean(pending));
     return () => controller.abort();
@@ -178,7 +196,7 @@ function FindingDetails({
     findingStatusChanges.dispatchEvent(new Event("change"));
   }
 
-  async function refreshStatus(outcome: "conflict" | "unconfirmed") {
+  async function refreshStatus(outcome: "conflict" | "unconfirmed"): Promise<FindingOperationFeedback | null> {
     setStale(outcome);
     const message = outcome === "conflict" ? "This finding changed." : "The save could not be confirmed.";
     try {
@@ -188,28 +206,41 @@ function FindingDetails({
       setFinding(current);
       setLoadError("");
       setStale(null);
-      setActionError(`${message} Review its current status before trying again.`);
       findingStatusChanges.dispatchEvent(new Event("change"));
+      return { kind: "error", message: `${message} Review its current status before trying again.` };
     } catch (error) {
-      if (isSessionExpired(error)) onSessionExpired();
-      else if (isFindingMissing(error)) showMissingFinding();
-      else {
-        const reconciliationUnavailable = outcome === "unconfirmed" && error instanceof AdminApiError && error.status === 404;
-        setActionError(reconciliationUnavailable
-          ? "The current API cannot confirm whether the save completed."
-          : `${message} Reload its details before trying again.`);
-        findingStatusChanges.dispatchEvent(new Event("change"));
+      if (isSessionExpired(error)) {
+        onSessionExpired();
+        return null;
       }
+      if (isFindingMissing(error)) {
+        showMissingFinding();
+        return null;
+      }
+      const reconciliationUnavailable = outcome === "unconfirmed" && error instanceof AdminApiError && error.status === 404;
+      findingStatusChanges.dispatchEvent(new Event("change"));
+      return {
+        kind: "error",
+        message: reconciliationUnavailable
+          ? "The current API cannot confirm whether the save completed."
+          : `${message} Reload its details before trying again.`,
+      };
     }
   }
 
-  function runFindingOperation(operation: () => Promise<void>) {
+  function runFindingOperation(operation: () => Promise<FindingOperationFeedback | null>) {
     if (busy || pendingFindingSaves.has(id)) return;
     setBusy(true);
-    const pending = operation().finally(() => {
-      pendingFindingSaves.delete(id);
-      setBusy(false);
-    });
+    setFeedback(null);
+    const pending = operation()
+      .then((outcome) => {
+        setFeedback(outcome);
+        return outcome;
+      })
+      .finally(() => {
+        pendingFindingSaves.delete(id);
+        setBusy(false);
+      });
     pendingFindingSaves.set(id, pending);
   }
 
@@ -218,10 +249,8 @@ function FindingDetails({
     runFindingOperation(() => saveStatus(action, finding.updated_at));
   }
 
-  async function saveStatus(action: FindingSuppression | "reopen", expectedUpdatedAt: string) {
+  async function saveStatus(action: FindingSuppression | "reopen", expectedUpdatedAt: string): Promise<FindingOperationFeedback | null> {
     rememberFindingVersion(id, expectedUpdatedAt);
-    setActionError("");
-    setConfirmation("");
     try {
       const updated = action === "reopen"
         ? await unsuppressFinding(id, expectedUpdatedAt)
@@ -230,30 +259,39 @@ function FindingDetails({
       rememberFindingVersion(id, null);
       setFinding(updated);
       setReason("");
-      setConfirmation(`Status updated to ${label}.`);
       findingStatusChanges.dispatchEvent(new Event("change"));
+      return { kind: "success", message: `Status updated to ${label}.` };
     } catch (error) {
       if (isSessionExpired(error)) {
         rememberFindingVersion(id, null);
         onSessionExpired();
+        return null;
       } else if (isFindingMissing(error)) {
         showMissingFinding();
+        return null;
       } else if (error instanceof AdminApiError && error.status === 409) {
         rememberFindingVersion(id, null);
-        await refreshStatus("conflict");
+        return refreshStatus("conflict");
       } else if (!(error instanceof AdminApiError) || error.status >= 500 || error.status === 408) {
-        await refreshStatus("unconfirmed");
+        return refreshStatus("unconfirmed");
       } else {
         rememberFindingVersion(id, null);
-        setActionError(error instanceof Error ? error.message : "Could not update finding status.");
+        if (rejectsVersionedTriage(error)) {
+          return {
+            kind: "incompatible",
+            message: "Changing finding status requires a compatible API. Reload the page after the API is updated.",
+          };
+        }
+        return { kind: "error", message: error.message || "Could not update finding status." };
       }
     }
   }
 
   const suppressed = finding?.current_status === "accepted" || finding?.current_status === "false_positive";
-  const actionFeedback = actionError || (stale === "unconfirmed" && !busy && !waitingForSave
+  const actionFeedback = feedback?.kind !== "success" ? feedback?.message : "";
+  const unconfirmedFeedback = stale === "unconfirmed" && !busy && !waitingForSave
     ? "The save could not be confirmed. Reload its details before trying again."
-    : "");
+    : "";
 
   return (
     <section className="card finding-detail" aria-label="Finding details">
@@ -328,8 +366,8 @@ function FindingDetails({
               )}
             </div>
           )}
-          {confirmation && <p role="status">{confirmation}</p>}
-          {actionFeedback && <p className="error" role="alert">{actionFeedback}</p>}
+          {feedback?.kind === "success" && <p role="status">{feedback.message}</p>}
+          {(actionFeedback || unconfirmedFeedback) && <p className="error" role="alert">{actionFeedback || unconfirmedFeedback}</p>}
         </>
       )}
     </section>
@@ -359,6 +397,7 @@ function FindingsPageContent() {
   const status = STATUS_FILTERS.find((value) => value === search.get("status")) ?? "open";
   const cursor = search.get("cursor") ?? "";
   const rawOffset = search.get("offset") ?? "";
+  const explicitOffset = !cursor && search.has("offset");
   const offset = cursor ? 0 : Number(positiveInteger(rawOffset));
   const invalidOffset = Boolean(!cursor && rawOffset && rawOffset !== "0" && offset === 0);
   const findingId = search.get("finding")?.toLowerCase() ?? "";
@@ -372,20 +411,20 @@ function FindingsPageContent() {
   const filterKey = urlFilters.toString();
   const pageParams = new URLSearchParams(filterKey);
   if (cursor) pageParams.set("cursor", cursor);
-  else if (offset) pageParams.set("offset", String(offset));
+  else if (explicitOffset) pageParams.set("offset", String(offset));
   const query = new URLSearchParams(pageParams);
   query.delete("status");
   if (status !== "all") {
     for (const value of status === "open" ? OPEN_STATUSES : [status]) query.append("status", value);
   }
   query.set("limit", String(PAGE_SIZE));
-  query.set("cursor", cursor);
+  if (!explicitOffset) query.set("cursor", cursor);
   query.set("offset", String(offset));
   const queryString = query.toString();
   const loadKey = `${revision}:${queryString}`;
   const page = result?.key === loadKey && "page" in result ? result.page : null;
   const error = result?.key === loadKey && "error" in result ? result.error : null;
-  const usesCursor = page && (Object.hasOwn(page, "previous_cursor") || Object.hasOwn(page, "next_cursor"));
+  const usesCursor = page && !explicitOffset && (Object.hasOwn(page, "previous_cursor") || Object.hasOwn(page, "next_cursor"));
   const incompatibleCursor = Boolean(page && cursor && !usesCursor);
   const invalidCursor = cursor && error instanceof AdminApiError && error.status === 422;
   const previousOffset = page && !usesCursor ? Math.max(0, page.offset - page.limit) : 0;
@@ -454,10 +493,10 @@ function FindingsPageContent() {
     router.push(findingsHref(params));
   }
 
-  function goToPage(pageCursor: string | null, pageOffset = 0) {
+  function goToPage(pageCursor: string | null, pageOffset?: number) {
     const params = new URLSearchParams(filterKey);
     if (pageCursor) params.set("cursor", pageCursor);
-    else if (pageOffset) params.set("offset", String(pageOffset));
+    else if (pageOffset !== undefined) params.set("offset", String(pageOffset));
     router.push(findingsHref(params));
   }
 
@@ -543,7 +582,7 @@ function FindingsPageContent() {
                   ? "This page link is unavailable with the current API. Open the first page to continue."
                   : "This page link is invalid. Open the first page to continue."}
               </p>
-              <button type="button" className="secondary" onClick={() => goToPage(null)}>First page</button>
+              <button type="button" className="secondary" onClick={() => goToPage(null, incompatibleCursor ? 0 : undefined)}>First page</button>
             </>
           ) : (
             <>
@@ -590,14 +629,14 @@ function FindingsPageContent() {
           {(hasPrevious || hasNext || canReturnToStart) && (
             <div className="pagination">
               {canReturnToStart ? (
-                <button type="button" className="secondary" onClick={() => goToPage(null)}>First page</button>
+                <button type="button" className="secondary" onClick={() => goToPage(null, usesCursor ? undefined : 0)}>First page</button>
               ) : (
-                <button type="button" className="secondary" disabled={!hasPrevious} onClick={() => goToPage(page.previous_cursor ?? null, previousOffset)}>
+                <button type="button" className="secondary" disabled={!hasPrevious} onClick={() => goToPage(page.previous_cursor ?? null, usesCursor ? undefined : previousOffset)}>
                   Previous
                 </button>
               )}
               <span className="pagination-info">{page.count} findings</span>
-              <button type="button" className="secondary" disabled={!hasNext} onClick={() => goToPage(page.next_cursor ?? null, nextOffset)}>Next</button>
+              <button type="button" className="secondary" disabled={!hasNext} onClick={() => goToPage(page.next_cursor ?? null, usesCursor ? undefined : nextOffset)}>Next</button>
             </div>
           )}
         </>
