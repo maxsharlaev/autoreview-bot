@@ -856,26 +856,33 @@ def _has_app_backed_owners() -> bool:
     return False
 
 
-@router.get("/spaces", response_model=AdminSpaceListResponse)
+@router.get("/spaces", response_model=AdminSpaceListResponse, response_model_exclude_none=True)
 async def list_spaces(
     _: AdminPrincipalDep,
 ) -> AdminSpaceListResponse:
-    """List GitHub installations (spaces) accessible to the bot across all App-backed owners."""
+    """List GitHub installations and configured PAT owners."""
     registry = get_owner_registry()
     if not registry.owners:
         raise HTTPException(status_code=503, detail="no owner configured")
 
+    pat_spaces = [
+        AdminSpaceItem(id=f"pat:{owner_id}", login=owner_id, type="PAT")
+        for owner_id, ctx in registry.owners.items()
+        if ctx.github.kind == "pat"
+    ]
     if not _has_app_backed_owners():
-        raise HTTPException(status_code=503, detail="no app-backed owners configured")
+        return AdminSpaceListResponse(items=pat_spaces)
 
     try:
         installations, _ = await _enumerate_all_installations()
     except _EnumerationError as exc:
         logger.warning("Failed to enumerate installations: %s", exc)
+        if pat_spaces:
+            return AdminSpaceListResponse(items=pat_spaces, warning="GitHub App spaces are temporarily unavailable.")
         raise HTTPException(status_code=502, detail="github api error") from None
 
     items = [AdminSpaceItem(id=inst.id, login=inst.login, type=inst.acc_type) for inst in installations]
-    return AdminSpaceListResponse(items=items)
+    return AdminSpaceListResponse(items=items + pat_spaces)
 
 
 def _owner_id_filter_set(owner_id: str) -> set[str]:
@@ -977,9 +984,9 @@ async def _open_pull_counts(client: GitHubAppClient, full_names: list[str]) -> d
     return counts
 
 
-@router.get("/spaces/{installation_id}/repos", response_model=AdminRepoListResponse)
+@router.get("/spaces/{space_id}/repos", response_model=AdminRepoListResponse)
 async def list_space_repos(
-    installation_id: int,
+    space_id: str,
     session: SessionDep,
     _: AdminPrincipalDep,
     hide_empty_prs: Annotated[bool, Query()] = True,
@@ -993,38 +1000,40 @@ async def list_space_repos(
     The pull-request list is loaded, one page at a time, from the repository detail.
 
     Args:
-        installation_id: The GitHub App installation ID (unique per space)
+        space_id: A numeric GitHub installation ID or a PAT space such as pat:example
         hide_empty_prs: If True (default), drop repos in this response that have no open PRs
-        limit: Installation repositories per page. Also the maximum number of presence probes.
-        offset: Must be a multiple of limit. Selects that page of the installation list.
+        limit: GitHub repositories per page. Also the maximum number of presence probes.
+        offset: Must be a multiple of limit. Selects that page of the GitHub list.
     """
     registry = get_owner_registry()
     if not registry.owners:
         raise HTTPException(status_code=503, detail="no owner configured")
 
-    if not _has_app_backed_owners():
-        raise HTTPException(status_code=503, detail="no app-backed owners configured")
-
-    try:
-        installations, installation_to_owner = await _enumerate_all_installations()
-    except _EnumerationError as exc:
-        logger.warning("Failed to enumerate installations: %s", exc)
-        raise HTTPException(status_code=502, detail="github api error") from None
-
-    target_installation: _InstallationInfo | None = None
-    for inst in installations:
-        if inst.id == installation_id:
-            target_installation = inst
-            break
-
-    if target_installation is None:
-        raise HTTPException(status_code=404, detail="space not found")
-
-    registry = get_owner_registry()
-    space_owner_id = target_installation.owner_id
-    space_owner_ctx = registry.get(space_owner_id)
-    if space_owner_ctx is None:
-        raise HTTPException(status_code=503, detail="owner not configured")
+    installation_id = None
+    pat_owner_id = None
+    if space_id.startswith("pat:"):
+        pat_owner_id = space_id.removeprefix("pat:")
+        space_owner_id = pat_owner_id
+        space_owner_ctx = registry.get(space_owner_id)
+        if space_owner_ctx is None or space_owner_ctx.github.kind != "pat":
+            raise HTTPException(status_code=404, detail="space not found")
+    else:
+        if len(space_id) > 20 or not space_id.isascii() or not space_id.isdecimal():
+            raise HTTPException(status_code=422, detail="invalid space ID")
+        installation_id = int(space_id)
+        if not _has_app_backed_owners():
+            raise HTTPException(status_code=503, detail="no app-backed owners configured")
+        try:
+            _, installation_to_owner = await _enumerate_all_installations()
+        except _EnumerationError as exc:
+            logger.warning("Failed to enumerate installations: %s", exc)
+            raise HTTPException(status_code=502, detail="github api error") from None
+        space_owner_id = installation_to_owner.get(installation_id)
+        if space_owner_id is None:
+            raise HTTPException(status_code=404, detail="space not found")
+        space_owner_ctx = registry.get(space_owner_id)
+        if space_owner_ctx is None:
+            raise HTTPException(status_code=503, detail="owner not configured")
 
     gh_client = GitHubAppClient.from_credentials(
         space_owner_ctx.github, owner_id=space_owner_id, installation_id=installation_id
@@ -1039,19 +1048,26 @@ async def list_space_repos(
 
     try:
         if limit is None:
-            repos = await gh_client.list_installation_repos(installation_id)
+            if installation_id is None:
+                repos = await gh_client.list_pat_repos()
+            else:
+                repos = await gh_client.list_installation_repos(installation_id)
             has_next = False
             total_count: int | None = len(repos)
             response_limit = len(repos)
             response_offset = 0
         else:
-            repos, has_next, total_count = await gh_client.list_installation_repos_page(
-                installation_id, page=(offset // limit) + 1, per_page=limit
-            )
+            page = (offset // limit) + 1
+            if installation_id is None:
+                repos, has_next, total_count = await gh_client.list_pat_repos_page(page=page, per_page=limit)
+            else:
+                repos, has_next, total_count = await gh_client.list_installation_repos_page(
+                    installation_id, page=page, per_page=limit
+                )
             response_limit = limit
             response_offset = offset
     except GitHubError as exc:
-        logger.warning("Failed to list repos for installation %s: %s", installation_id, exc)
+        logger.warning("Failed to list repos for space %s: %s", space_id, exc)
         raise HTTPException(status_code=502, detail="github api error") from None
 
     candidates: list[tuple[str, str]] = []
@@ -1060,7 +1076,7 @@ async def list_space_repos(
         if not full_name or "/" not in full_name:
             continue
 
-        route = registry.resolve(full_name, installation_id=installation_id)
+        route = registry.resolve(full_name, installation_id=installation_id, explicit_owner=pat_owner_id)
         if route.rejected():
             continue
         candidates.append((full_name, route.owner_id))
@@ -1140,6 +1156,7 @@ async def get_repo_detail(
     session: SessionDep,
     _: AdminPrincipalDep,
     installation_id: Annotated[int | None, Query(description="GitHub installation ID for routing")] = None,
+    pat_owner_id: Annotated[str | None, Query(min_length=1, description="Configured PAT owner")] = None,
     limit: Annotated[int, Query(ge=1, le=_MAX_LIMIT)] = _DEFAULT_LIMIT,
     offset: Annotated[int, Query(ge=0)] = 0,
     finding_id: Annotated[uuid.UUID | None, Query(description="Open finding to locate; overrides offset")] = None,
@@ -1152,17 +1169,22 @@ async def get_repo_detail(
 
     Args:
         installation_id: Optional GitHub installation ID for routing repos via installation claims.
+        pat_owner_id: Optional configured PAT owner used to route the repository.
         finding_id: If set, return the page that contains this open finding (or offset 0 if absent).
     """
     full_name = f"{owner}/{repo}"
     registry = get_owner_registry()
-    route = registry.resolve(full_name, installation_id=installation_id)
+    if installation_id is not None and pat_owner_id is not None:
+        raise HTTPException(status_code=422, detail="choose one repository space")
+    route = registry.resolve(full_name, installation_id=installation_id, explicit_owner=pat_owner_id)
     if route.rejected():
         raise HTTPException(status_code=404, detail="repository not found or not accessible")
 
     owner_ctx = registry.get(route.owner_id)
     if owner_ctx is None:
         raise HTTPException(status_code=404, detail="owner not configured")
+    if pat_owner_id is not None and owner_ctx.github.kind != "pat":
+        raise HTTPException(status_code=404, detail="space not found")
 
     if installation_id is not None:
         try:

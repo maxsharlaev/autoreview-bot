@@ -41,6 +41,8 @@ Repository permissions:
 
 Leave the App fields (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`) empty; with a PAT the App JWT is not used. PR comments appear under the token owner's account. Test on one repository first and verify both clone and comment.
 
+With the admin UI enabled, **Repositories** shows each configured PAT owner as a space. It lists repositories returned by GitHub for that token and permitted by the owner's `allowed_repos`. Clear **Hide repos without open PRs on this page** to see repositories with no open pull requests.
+
 <!-- section: option-b-github-app -->
 ## Option B: GitHub App
 

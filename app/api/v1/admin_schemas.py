@@ -165,19 +165,20 @@ class AdminCommentCleanupRequest(BaseModel):
 
 
 class AdminSpaceItem(BaseModel):
-    """A GitHub installation (space) accessible to the bot."""
+    """A GitHub installation or a configured PAT owner."""
 
     model_config = ConfigDict(extra="forbid")
 
-    id: int
+    id: int | str
     login: str
-    type: Literal["User", "Organization"]
+    type: Literal["User", "Organization", "PAT"]
 
 
 class AdminSpaceListResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     items: list[AdminSpaceItem]
+    warning: str | None = None
 
 
 class AdminOpenFindings(BaseModel):

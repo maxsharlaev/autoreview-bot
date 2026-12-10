@@ -11,7 +11,10 @@ from uuid import uuid4
 import pytest
 from app.api.v1 import admin as admin_api
 from app.api.v1.admin import _InstallationInfo
-from app.config import Settings, get_settings
+from app.api.v1.admin_schemas import AdminOpenFindings
+from app.config import AppConfig, RoutingYaml, Settings, get_settings
+from app.owners.context import GitHubCredentials, OwnerContext
+from app.owners.registry import OwnerRegistry
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from tests.test_admin_api import (
@@ -191,36 +194,108 @@ def test_spaces_no_owner_configured() -> None:
         assert "no owner configured" in resp.json()["detail"]
 
 
-def test_spaces_no_app_backed_owners() -> None:
-    """Test when owners exist but none have App credentials."""
+def test_pat_space_lists_allowed_repos_and_opens_details() -> None:
     session = FakeSession()
     redis = FakeRedis()
     settings = _settings()
 
-    class NonAppOwnerContext:
-        def __init__(self, owner_id: str = "default") -> None:
-            self.id = owner_id
-            self.github = SimpleNamespace(
-                kind="pat",
-                app_id=None,
-                private_key_pem=None,
-                installation_id=0,
-                token="ghp_test",
-            )
-            self.is_default = True
+    config = AppConfig()
+    config.github.allowed_repos = ["acme/*"]
+    pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), config)
+    other = OwnerContext("other", False, GitHubCredentials(kind="pat", token="another-pat"), AppConfig())
+    registry = OwnerRegistry(
+        owners={pat.id: pat, other.id: other},
+        aliases={},
+        default_owner_id=pat.id,
+        routing=RoutingYaml(),
+        warnings=[],
+        exact_claims={"acme/claimed": other.id},
+    )
 
-    registry = FakeOwnerRegistry(owners={"default": NonAppOwnerContext()})
+    gh = SimpleNamespace(
+        list_pat_repos_page=AsyncMock(
+            return_value=(
+                [{"full_name": name} for name in ("acme/allowed", "acme/claimed", "outside/repo")],
+                True,
+                None,
+            )
+        ),
+        has_open_pull=AsyncMock(return_value=True),
+        list_open_pulls_page=AsyncMock(return_value=([], False)),
+    )
 
     with (
         patch("app.api.admin_auth.get_settings", return_value=settings),
-        patch("app.api.v1.admin.get_settings", return_value=settings),
-        patch("app.api.v1.admin.get_owner_registry", return_value=registry),
+        patch.object(admin_api, "get_settings", return_value=settings),
+        patch.object(admin_api, "get_owner_registry", return_value=registry),
+        patch.object(admin_api, "_enumerate_all_installations", AsyncMock()) as enumerate_installations,
+        patch.object(admin_api.GitHubAppClient, "from_credentials", return_value=gh) as from_credentials,
+        patch.object(
+            admin_api, "_get_open_findings_by_severity", AsyncMock(return_value=AdminOpenFindings())
+        ) as get_findings,
+        patch.object(admin_api, "_get_last_run_at", AsyncMock(return_value=None)),
     ):
         client = _client(session, redis, settings)
         _login_as_root(client)
-        resp = client.get("/api/v1/admin/spaces")
-        assert resp.status_code == 503
-        assert "no app-backed owners configured" in resp.json()["detail"]
+        response = client.get("/api/v1/admin/spaces")
+        assert response.status_code == 200
+        assert response.json() == {
+            "items": [
+                {"id": "pat:personal", "login": "personal", "type": "PAT"},
+                {"id": "pat:other", "login": "other", "type": "PAT"},
+            ],
+        }
+
+        response = client.get("/api/v1/admin/spaces/pat%3Apersonal/repos?limit=50&offset=50")
+        assert response.status_code == 200
+        assert [item["full_name"] for item in response.json()["items"]] == ["acme/allowed"]
+        assert response.json()["has_next"] is True
+        gh.list_pat_repos_page.assert_awaited_once_with(page=2, per_page=50)
+        gh.has_open_pull.assert_awaited_once_with("acme", "allowed")
+        get_findings.assert_awaited_once_with(session, "acme/allowed", pat.id)
+        from_credentials.assert_called_once_with(pat.github, owner_id=pat.id, installation_id=None)
+
+        from_credentials.reset_mock()
+        with patch.object(session, "execute", AsyncMock(return_value=FakeResult(scalar=0))):
+            response = client.get("/api/v1/admin/repos/acme/allowed?pat_owner_id=personal&pr_limit=50")
+        assert response.status_code == 200
+        assert response.json()["full_name"] == "acme/allowed"
+        gh.list_open_pulls_page.assert_awaited_once_with("acme", "allowed", page=1, per_page=50)
+        from_credentials.assert_called_once_with(pat.github, owner_id=pat.id)
+
+        assert client.get("/api/v1/admin/repos/acme/claimed?pat_owner_id=personal").status_code == 404
+        assert client.get("/api/v1/admin/repos/outside/repo?pat_owner_id=personal").status_code == 404
+        assert client.get("/api/v1/admin/repos/acme/allowed?pat_owner_id=personal&installation_id=7").status_code == 422
+        assert client.get("/api/v1/admin/spaces/pat:missing/repos").status_code == 404
+        assert from_credentials.call_count == 1
+        enumerate_installations.assert_not_awaited()
+
+
+@pytest.mark.parametrize("app_available", [True, False])
+def test_mixed_spaces_keep_pat_available(app_available: bool) -> None:
+    settings = _settings()
+    pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
+    registry = FakeOwnerRegistry({"personal": pat, "app-owner": FakeOwnerContext("app-owner")})
+    installations = _make_installations([(7, "acme", "Organization", "app-owner")])
+    app_error = admin_api._EnumerationError(12345, "app-owner", admin_api.GitHubError("unavailable"))
+    enumerate_installations = AsyncMock(return_value=installations, side_effect=None if app_available else app_error)
+
+    with (
+        patch("app.api.admin_auth.get_settings", return_value=settings),
+        patch.object(admin_api, "get_settings", return_value=settings),
+        patch.object(admin_api, "get_owner_registry", return_value=registry),
+        patch.object(admin_api, "_enumerate_all_installations", enumerate_installations),
+    ):
+        client = _client(FakeSession(), FakeRedis(), settings)
+        _login_as_root(client)
+        response = client.get("/api/v1/admin/spaces")
+
+    assert response.status_code == 200
+    pat_item = {"id": "pat:personal", "login": "personal", "type": "PAT"}
+    if app_available:
+        assert response.json() == {"items": [{"id": 7, "login": "acme", "type": "Organization"}, pat_item]}
+    else:
+        assert response.json() == {"items": [pat_item], "warning": "GitHub App spaces are temporarily unavailable."}
 
 
 def test_space_repos_not_found() -> None:

@@ -712,6 +712,32 @@ class GitHubAppClient:
         _INSTALLATION_TOKEN_CACHE[cache_key] = (token, time.time() + 3500)
         return token
 
+    async def list_pat_repos_page(self, *, page: int, per_page: int) -> tuple[list[dict[str, Any]], bool, None]:
+        """List one page of repositories accessible to this personal token."""
+        token = self._personal_token()
+        if not token:
+            raise GitHubError("list_pat_repos_page requires personal token authentication")
+        response = await self._request(
+            "GET",
+            f"{API}/user/repos",
+            token=token,
+            params={"per_page": per_page, "page": page, "sort": "full_name", "direction": "asc"},
+        )
+        repos = response.json()
+        if not isinstance(repos, list) or any(not isinstance(repo, dict) for repo in repos):
+            raise GitHubError("GET user/repos -> unexpected body")
+        return repos, "next" in response.links, None
+
+    async def list_pat_repos(self) -> list[dict[str, Any]]:
+        repos: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            batch, has_next, _ = await self.list_pat_repos_page(page=page, per_page=100)
+            repos.extend(batch)
+            if not batch or not has_next:
+                return repos
+            page += 1
+
     async def list_installation_repos_page(
         self, installation_id: int, *, page: int, per_page: int
     ) -> tuple[list[dict[str, Any]], bool, int | None]:

@@ -440,6 +440,19 @@ describe("repository list loads", () => {
 });
 
 describe("repository detail follows the space", () => {
+  it("does not open an App link under a PAT when the App spaces are unavailable", async () => {
+    nav.params = new URLSearchParams("space=1&repo=acme/repo");
+    api.getSpaces.mockResolvedValue({
+      items: [{ id: "pat:personal", login: "personal", type: "PAT" }],
+      warning: "GitHub App spaces are temporarily unavailable.",
+    });
+
+    render(<RepositoriesPage />);
+
+    expect((await screen.findByRole("alert")).textContent).toBe("The selected space is unavailable.");
+    expect(api.getRepoDetail).not.toHaveBeenCalled();
+  });
+
   it("reloads the same repository when the space changes", async () => {
     nav.params = new URLSearchParams("space=1&repo=acme/repo");
     const view = render(<RepositoriesPage />);

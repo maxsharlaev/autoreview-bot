@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { getRepoDetail } from "./api";
+import { getRepoDetail, getSpaceRepos } from "./api";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -36,5 +36,18 @@ describe("getRepoDetail", () => {
     expect(url).toContain("pr_limit=50");
     expect(url).toContain("pr_offset=0");
     expect(init.signal).toBe(controller.signal);
+  });
+
+  it("uses the same PAT space for the repository list and detail", async () => {
+    const fetchMock = vi.fn(async (_url: string) => Response.json({}));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await getSpaceRepos("pat:personal", false, 50, 50);
+    await getRepoDetail("acme", "repo", "pat:personal");
+
+    const [[listUrl], [detailUrl]] = fetchMock.mock.calls;
+    expect(listUrl).toContain("/spaces/pat%3Apersonal/repos?hide_empty_prs=false&limit=50&offset=50");
+    expect(detailUrl).toContain("/repos/acme/repo?pat_owner_id=personal");
+    expect(detailUrl).not.toContain("installation_id");
   });
 });

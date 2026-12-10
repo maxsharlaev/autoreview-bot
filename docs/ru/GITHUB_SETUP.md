@@ -41,6 +41,8 @@ GITHUB_WEBHOOK_SECRET=<repository webhook secret, if you use a webhook>
 
 Оставьте поля App (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`) пустыми; с PAT JWT App не используется. Комментарии в PR появляются от аккаунта владельца токена. Сначала проверьте на одном репозитории и убедитесь, что работают и clone, и комментарий.
 
+В админке на странице **Repositories** каждый настроенный владелец с PAT виден как отдельное пространство. В список попадают репозитории, которые GitHub возвращает для токена и которые разрешены правилами `allowed_repos` владельца. Чтобы увидеть репозитории без открытых PR, снимите флажок **Hide repos without open PRs on this page**.
+
 <!-- section: option-b-github-app -->
 ## Вариант B: GitHub App
 
