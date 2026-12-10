@@ -201,6 +201,7 @@ function FindingDetails({
   const [loadRevision, setLoadRevision] = useState(0);
   const [loadingDetails, setLoadingDetails] = useState(true);
   const [feedback, setFeedback] = useState<FindingOperationFeedback | null>(null);
+  const [observedStatus, setObservedStatus] = useState<string>();
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [waitingForSave, setWaitingForSave] = useState(false);
@@ -208,7 +209,6 @@ function FindingDetails({
   const heading = useRef<HTMLHeadingElement>(null);
   const mounted = useRef(false);
   const checkedVersionPair = useRef<string | undefined>(undefined);
-  const observedStatus = feedback?.observedStatus;
   const controlsDisabled = busy || waitingForSave || loadingDetails || Boolean(loadError || stale) ||
     feedback?.kind === "incompatible" || (canEdit && !sessionRef);
 
@@ -237,6 +237,7 @@ function FindingDetails({
           if (displayedFeedback) {
             completedFindingFeedback.delete(id);
             setFeedback(displayedFeedback);
+            setObservedStatus(displayedFeedback.observedStatus);
           }
           const unconfirmed = canEdit && findingSaveVersion(id);
           setWaitingForSave(false);
@@ -260,6 +261,7 @@ function FindingDetails({
         if (controller.signal.aborted) return;
         controller.abort();
         controller = new AbortController();
+        setObservedStatus(outcome?.observedStatus);
         loadDetails(false, pending?.sessionRef === sessionRef ? outcome : null);
       }
       void pending.result.then(reloadAfterSave, () => reloadAfterSave(null));
@@ -335,6 +337,7 @@ function FindingDetails({
     if (busy || pendingFindingSaves.has(id)) return;
     setBusy(true);
     setFeedback(null);
+    setObservedStatus(undefined);
     checkedVersionPair.current = undefined;
     const pending = operation()
       .finally(() => {
@@ -344,6 +347,7 @@ function FindingDetails({
       .then((outcome) => {
         if (mounted.current) {
           setFeedback(outcome);
+          setObservedStatus(outcome?.observedStatus);
           if (outcome?.kind === "success") setLoadRevision((previous) => previous + 1);
         } else if (outcome && sessionRef) {
           completedFindingFeedback.set(id, { sessionRef, feedback: outcome });
@@ -552,10 +556,7 @@ function FindingsPageContent() {
   const queryString = query.toString();
   const loadKey = `${revision}:${queryString}`;
   const page = result?.key === loadKey && "page" in result ? result.page : null;
-  const hasUnconfirmedRows = page?.items.some((item) => {
-    const save = unconfirmedSaveVersions.get(item.id);
-    return save?.version === item.updated_at && save.checkUntil <= saveCheckTime;
-  });
+  const hasExpiredSaveChecks = Array.from(unconfirmedSaveVersions.values()).some((save) => save.checkUntil <= saveCheckTime);
   const listedVersion = page ? page.items.find((item) => item.id === findingId)?.updated_at ?? null : undefined;
   const error = result?.key === loadKey && "error" in result ? result.error : null;
   const usesCursor = page && !explicitOffset && (Object.hasOwn(page, "previous_cursor") || Object.hasOwn(page, "next_cursor"));
@@ -604,6 +605,7 @@ function FindingsPageContent() {
     const controller = new AbortController();
     let interval = SAVE_CHECK_INTERVAL_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let checkingExpired = false;
 
     function scheduleCheck() {
       if (controller.signal.aborted || timer !== undefined) return;
@@ -613,9 +615,8 @@ function FindingsPageContent() {
       if (deadlines.length) timer = setTimeout(checkSaves, Math.min(interval, Math.min(...deadlines) - now));
     }
 
-    async function checkSaves() {
-      const results = await Promise.all(Array.from(unconfirmedSaveVersions, async ([id, save]) => {
-        if (save.checkUntil <= Date.now()) return false;
+    async function checkVersions(saves: [string, FindingSave][]) {
+      const results = await Promise.all(saves.map(async ([id, save]) => {
         let changed: boolean;
         try {
           const current = await getFinding(id, "", controller.signal);
@@ -628,19 +629,40 @@ function FindingsPageContent() {
         unconfirmedSaveVersions.delete(id);
         return true;
       }));
+      return results.some(Boolean);
+    }
+
+    async function checkSaves() {
+      const now = Date.now();
+      const active = Array.from(unconfirmedSaveVersions).filter(([, save]) => save.checkUntil > now);
+      const changed = await checkVersions(active);
       if (controller.signal.aborted) return;
       timer = undefined;
-      if (results.some(Boolean)) refreshFindings();
-      interval = unconfirmedSaveVersions.size ? Math.min(interval * 2, MAX_SAVE_CHECK_INTERVAL_MS) : SAVE_CHECK_INTERVAL_MS;
+      if (changed) refreshFindings();
+      interval = active.some(([id]) => unconfirmedSaveVersions.has(id))
+        ? Math.min(interval * 2, MAX_SAVE_CHECK_INTERVAL_MS) : SAVE_CHECK_INTERVAL_MS;
       scheduleCheck();
     }
 
+    async function checkExpiredSaves() {
+      if (checkingExpired) return;
+      const now = Date.now();
+      const expired = Array.from(unconfirmedSaveVersions).filter(([, save]) => save.checkUntil <= now);
+      if (!expired.length) return;
+      checkingExpired = true;
+      const changed = await checkVersions(expired);
+      checkingExpired = false;
+      if (!controller.signal.aborted && changed) refreshFindings();
+    }
+
     findingStatusChanges.addEventListener("change", scheduleCheck);
+    findingStatusChanges.addEventListener("check-expired", checkExpiredSaves);
     scheduleCheck();
     return () => {
       controller.abort();
       clearTimeout(timer);
       findingStatusChanges.removeEventListener("change", scheduleCheck);
+      findingStatusChanges.removeEventListener("check-expired", checkExpiredSaves);
     };
   }, [me, sessionExpired, refreshFindings]);
 
@@ -747,12 +769,15 @@ function FindingsPageContent() {
           </select>
         </label>
         <button className="primary" type="submit">Apply filters</button>
-        <button className="secondary" type="button" onClick={refreshFindings}>
+        <button className="secondary" type="button" onClick={() => {
+          refreshFindings();
+          findingStatusChanges.dispatchEvent(new Event("check-expired"));
+        }}>
           Refresh findings
         </button>
       </form>
 
-      {hasUnconfirmedRows && <p role="status">Some decisions may still be saving. Use Refresh findings to check their current status.</p>}
+      {hasExpiredSaveChecks && <p role="status">Some decisions may still be saving. Use Refresh findings to check their current status.</p>}
 
       {findingId && !validFindingId && <p className="error" role="alert">Invalid finding link.</p>}
       {validFindingId && (

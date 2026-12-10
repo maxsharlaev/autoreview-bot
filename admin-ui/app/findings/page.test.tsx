@@ -92,7 +92,10 @@ function mockApi(role: AdminMe["role"] = "admin", count = 1, stale = false) {
     if (url.pathname === `${endpoint}/unsuppress`) {
       expect(init?.method).toBe("POST");
       expect(JSON.parse(String(init?.body)).expected_updated_at).toBe(current.updated_at);
-      current = { ...current, current_status: "open", status_reason: null, status_changed_by: "operator" };
+      current = {
+        ...current, current_status: "open", status_reason: null, status_changed_by: "operator",
+        updated_at: "2026-01-01T00:00:02.123456Z",
+      };
       return Response.json(current);
     }
     throw new Error(`Unexpected request: ${path}`);
@@ -454,9 +457,10 @@ describe("Findings", () => {
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(phase === "detail" ? 0 : 1);
   });
 
-  it.each(["list", "details", "details after a reopen", "details reopened during the save", "details after save recovery"])("reconciles concurrent triage when %s reads the later decision first", async (newerRead) => {
+  it.each(["list", "details", "details after a reopen", "details reopened during the save", "details after save recovery", "viewer details after a reopen"])("reconciles concurrent triage when %s reads the later decision first", async (newerRead) => {
+    const viewerTakesOver = newerRead === "viewer details after a reopen";
     const recovering = newerRead === "details after save recovery";
-    const remounted = recovering || newerRead === "details reopened during the save";
+    const remounted = recovering || viewerTakesOver || newerRead === "details reopened during the save";
     const reopening = remounted || newerRead === "details after a reopen";
     if (!reopening) nav.params.set("status", "all");
     const fetcher = mockApi();
@@ -467,12 +471,16 @@ describe("Findings", () => {
       status_changed_by: "another-admin", updated_at: "2026-01-01T00:00:01.123455Z",
     } satisfies AdminFindingDetail;
     let saved = false;
+    let viewer = false;
     let changed = false;
     let releaseNewerRead!: () => void;
     const newerResponse = new Promise<void>((resolve) => { releaseNewerRead = resolve; });
     let releaseSave!: () => void;
     const save = new Promise<void>((resolve) => { releaseSave = resolve; });
     fetcher.mockImplementation(async (path, init) => {
+      if (path === "/api/v1/admin/me" && viewer) {
+        return Response.json({ login: "observer", role: "viewer", kind: "user", session_ref: "viewer-session" });
+      }
       if (remounted && path === `${endpoint}/suppress`) await save;
       if (saved && path === endpoint) {
         if (newerRead !== "list") await newerResponse;
@@ -490,11 +498,18 @@ describe("Findings", () => {
       if (path === `${endpoint}/reconcile`) saved = true;
       return response;
     });
-    const view = render(<FindingsPage />);
+    let view = render(<FindingsPage />);
     let details = await screen.findByRole("region", { name: "Finding details" });
     expect(await screen.findByRole("cell", { name: "Open" })).toBeTruthy();
     fireEvent.click(await within(details).findByRole("button", { name: "Accept risk" }));
-    if (remounted) {
+    if (viewerTakesOver) {
+      view.unmount();
+      viewer = true;
+      view = render(<FindingsPage />);
+      details = await screen.findByRole("region", { name: "Finding details" });
+      expect(await within(details).findByText(/· Open ·/)).toBeTruthy();
+      releaseSave();
+    } else if (remounted) {
       nav.params.delete("finding");
       view.rerender(<FindingsPage />);
       expect(screen.queryByRole("region", { name: "Finding details" })).toBeNull();
@@ -521,7 +536,12 @@ describe("Findings", () => {
     expect(await screen.findByRole("cell", { name: label })).toBeTruthy();
     expect(await within(details).findByText(new RegExp(`· ${label} ·`))).toBeTruthy();
     if (!reopening) expect(within(details).getByText("Reason: Already tracked elsewhere")).toBeTruthy();
-    if (recovering) {
+    if (viewerTakesOver) {
+      expect(within(details).queryByText("Status updated to Accepted risk.")).toBeNull();
+      nav.params.delete("finding");
+      view.rerender(<FindingsPage />);
+      expect(screen.getByRole("cell", { name: "Open" })).toBeTruthy();
+    } else if (recovering) {
       expect(within(details).getByRole("alert").textContent).toContain("The save could not be confirmed.");
     } else {
       expect(within(details).getByText("Status updated to Accepted risk.")).toBeTruthy();
@@ -614,9 +634,15 @@ describe("Findings", () => {
     expect(within(details).queryByText("Status updated to Accepted risk.")).toBeNull();
   });
 
-  it.each([[401, false], [412, false], [412, true]])("refreshes the viewer's list after the post-%s list read (checks expired: %s)", async (status, checksExpired) => {
+  it.each([[401, false, false], [412, false, false], [412, true, false], [412, true, true]])("refreshes the viewer's list after the post-%s list read (checks expired: %s, reopen: %s)", async (status, checksExpired, reopening) => {
     const fetcher = mockApi();
     const request = fetcher.getMockImplementation()!;
+    if (reopening) {
+      await request(`${endpoint}/suppress`, {
+        method: "POST", body: JSON.stringify({ status: "accepted", expected_updated_at: finding.updated_at }),
+      });
+    }
+    const mutation = `${endpoint}/${reopening ? "unsuppress" : "suppress"}`;
     let viewer = false;
     let submittedWrite: RequestInit | undefined;
     let recoveryRejected = false;
@@ -627,7 +653,7 @@ describe("Findings", () => {
       if (path === "/api/v1/admin/me" && viewer) {
         return Response.json({ login: "observer", role: "viewer", kind: "user", session_ref: "viewer-session" });
       }
-      if (path === `${endpoint}/suppress`) {
+      if (path === mutation) {
         submittedWrite = init;
         await timedOut;
         return Response.json({ detail: "Gateway timeout" }, { status: 504 });
@@ -641,12 +667,16 @@ describe("Findings", () => {
       return response;
     });
     const first = render(<FindingsPage />);
-    fireEvent.click(await screen.findByRole("button", { name: "Accept risk" }));
+    fireEvent.click(await screen.findByRole("button", { name: reopening ? "Reopen finding" : "Accept risk" }));
     first.unmount();
     viewer = true;
     const second = render(<FindingsPage />);
-    expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
-    expect(await within(screen.getByRole("region", { name: "Finding details" })).findByText(/· Open ·/)).toBeTruthy();
+    const priorList = () => reopening
+      ? screen.findByText("No findings match the filters.")
+      : screen.findByRole("cell", { name: "Open" });
+    expect(await priorList()).toBeTruthy();
+    const originalStatus = reopening ? /· Accepted risk ·/ : /· Open ·/;
+    expect(await within(screen.getByRole("region", { name: "Finding details" })).findByText(originalStatus)).toBeTruthy();
     nav.params.delete("finding");
     second.rerender(<FindingsPage />);
     expect(screen.queryByRole("region", { name: "Finding details" })).toBeNull();
@@ -654,21 +684,24 @@ describe("Findings", () => {
     try {
       await act(async () => { releaseTimeout(); });
       expect(postRecoveryReads).toBe(1);
-      expect(screen.getByRole("cell", { name: "Open" })).toBeTruthy();
+      if (reopening) expect(screen.getByText("No findings match the filters.")).toBeTruthy();
+      else expect(screen.getByRole("cell", { name: "Open" })).toBeTruthy();
+      expect(submittedWrite).toBeDefined();
       if (checksExpired) {
         await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60_000); });
         expect(screen.getByText(/Some decisions may still be saving/)).toBeTruthy();
+        await request(mutation, submittedWrite);
+        await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Refresh findings" })); });
       }
     } finally {
       if (checksExpired) vi.useRealTimers();
     }
-    expect(submittedWrite).toBeDefined();
-    await request(`${endpoint}/suppress`, submittedWrite);
-    if (checksExpired) fireEvent.click(screen.getByRole("button", { name: "Refresh findings" }));
+    if (!checksExpired) await request(mutation, submittedWrite);
 
-    expect(await screen.findByText("No findings match the filters.", {}, { timeout: 3_000 })).toBeTruthy();
-    expect(screen.queryByText(/Some decisions may still be saving/)).toBeNull();
-    expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
+    if (reopening) expect(await screen.findByRole("cell", { name: "Open" })).toBeTruthy();
+    else expect(await screen.findByText("No findings match the filters.", {}, { timeout: 3_000 })).toBeTruthy();
+    await waitFor(() => expect(screen.queryByText(/Some decisions may still be saving/)).toBeNull());
+    expect(fetcher.mock.calls.filter(([path]) => path === mutation)).toHaveLength(1);
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/reconcile`)).toHaveLength(1);
     second.unmount();
     nav.params.set("finding", id);
@@ -676,7 +709,7 @@ describe("Findings", () => {
     render(<FindingsPage />);
     fireEvent.click(await screen.findByRole("button", { name: "Reload details" }));
     await waitFor(() => {
-      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Reopen finding" }).disabled).toBe(false);
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: reopening ? "Accept risk" : "Reopen finding" }).disabled).toBe(false);
     });
   });
 
