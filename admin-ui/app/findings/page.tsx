@@ -86,7 +86,7 @@ function FindingDetails({
   const [actionError, setActionError] = useState("");
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
-  const [stale, setStale] = useState(false);
+  const [stale, setStale] = useState<"conflict" | "unconfirmed" | null>(null);
   const [confirmation, setConfirmation] = useState("");
   const heading = useRef<HTMLHeadingElement>(null);
 
@@ -111,16 +111,18 @@ function FindingDetails({
     return () => controller.abort();
   }, [id, ownerId, onSessionExpired, loadRevision]);
 
-  async function reloadAfterConflict() {
+  async function refreshStatus(outcome: "conflict" | "unconfirmed") {
     setBusy(true);
+    setStale(outcome);
+    findingStatusChanges.dispatchEvent(new Event("change"));
+    const message = outcome === "conflict" ? "This finding changed." : "The save could not be confirmed.";
     try {
       setFinding(await getFinding(id, ownerId));
-      setStale(false);
-      findingStatusChanges.dispatchEvent(new Event("change"));
-      setActionError("This finding changed. Review its current status before trying again.");
+      setStale(null);
+      setActionError(`${message} Review its current status before trying again.`);
     } catch (error) {
       if (isSessionExpired(error)) onSessionExpired();
-      else setActionError("This finding changed. Reload its details before trying again.");
+      else setActionError(`${message} Reload its details before trying again.`);
     } finally {
       setBusy(false);
     }
@@ -151,8 +153,9 @@ function FindingDetails({
       if (isSessionExpired(error)) {
         onSessionExpired();
       } else if (error instanceof AdminApiError && error.status === 409) {
-        setStale(true);
-        await reloadAfterConflict();
+        await refreshStatus("conflict");
+      } else if (!(error instanceof AdminApiError) || error.status >= 500 || error.status === 408) {
+        await refreshStatus("unconfirmed");
       } else {
         setActionError(error instanceof Error ? error.message : "Could not update finding status.");
       }
@@ -205,22 +208,22 @@ function FindingDetails({
                     <textarea value={reason} onChange={(event) => setReason(event.target.value)} maxLength={1000} disabled={busy} />
                   </label>
                   <div className="findings-buttons">
-                    <button type="button" className="secondary" disabled={busy || stale} onClick={() => updateStatus("false_positive")}>
+                    <button type="button" className="secondary" disabled={busy || Boolean(stale)} onClick={() => updateStatus("false_positive")}>
                       Mark false positive
                     </button>
-                    <button type="button" className="secondary" disabled={busy || stale} onClick={() => updateStatus("accepted")}>
+                    <button type="button" className="secondary" disabled={busy || Boolean(stale)} onClick={() => updateStatus("accepted")}>
                       Accept risk
                     </button>
                   </div>
                 </>
               )}
               {suppressed && (
-                <button type="button" className="secondary" disabled={busy || stale} onClick={() => updateStatus("reopen")}>
+                <button type="button" className="secondary" disabled={busy || Boolean(stale)} onClick={() => updateStatus("reopen")}>
                   Reopen finding
                 </button>
               )}
               {stale && (
-                <button type="button" className="secondary" disabled={busy} onClick={reloadAfterConflict}>
+                <button type="button" className="secondary" disabled={busy} onClick={() => refreshStatus(stale)}>
                   Reload details
                 </button>
               )}
@@ -244,7 +247,7 @@ function FindingsPageContent() {
   const expireSession = useCallback(() => setSessionExpired(true), []);
   const [revision, setRevision] = useState(0);
   const [result, setResult] = useState<({ key: string } & (
-    { page: AdminFindingList } | { error: string }
+    { page: AdminFindingList } | { error: Error }
   )) | null>(null);
 
   const repo = search.get("repo") ?? "";
@@ -281,7 +284,8 @@ function FindingsPageContent() {
   const queryString = query.toString();
   const loadKey = `${revision}:${queryString}`;
   const page = result?.key === loadKey && "page" in result ? result.page : null;
-  const error = result?.key === loadKey && "error" in result ? result.error : "";
+  const error = result?.key === loadKey && "error" in result ? result.error : null;
+  const invalidCursor = Boolean(cursor && error instanceof AdminApiError && error.status === 422);
   const canReturnToStart = page && !page.items.length && !page.previous_cursor && !page.next_cursor && (cursor || offset > 0);
   const returnQuery = search.toString();
 
@@ -319,10 +323,10 @@ function FindingsPageContent() {
       .then((data) => {
         if (!controller.signal.aborted) setResult({ key: loadKey, page: data });
       })
-      .catch((error: Error) => {
+      .catch((error: unknown) => {
         if (controller.signal.aborted) return;
         if (isSessionExpired(error)) expireSession();
-        else setResult({ key: loadKey, error: error.message || "Request failed." });
+        else setResult({ key: loadKey, error: error instanceof Error ? error : new Error("Request failed.") });
       });
     return () => controller.abort();
   }, [me, loadKey, queryString, sessionExpired, expireSession, invalidPr]);
@@ -416,10 +420,19 @@ function FindingsPageContent() {
       {invalidOffset && <p className="muted" role="status">Invalid page offset. Showing the first page.</p>}
       {!invalidPr && error && (
         <div className="card">
-          <p role="alert" className="error">Could not load findings: {error}</p>
-          <button type="button" className="secondary" onClick={() => setRevision((previous) => previous + 1)}>
-            Retry
-          </button>
+          {invalidCursor ? (
+            <>
+              <p role="alert" className="error">This page link is invalid. Open the first page to continue.</p>
+              <button type="button" className="secondary" onClick={() => goToPage(null)}>First page</button>
+            </>
+          ) : (
+            <>
+              <p role="alert" className="error">Could not load findings: {error.message || "Request failed."}</p>
+              <button type="button" className="secondary" onClick={() => setRevision((previous) => previous + 1)}>
+                Retry
+              </button>
+            </>
+          )}
         </div>
       )}
       {!invalidPr && !page && !error && <p role="status" className="muted">Loading findings…</p>}

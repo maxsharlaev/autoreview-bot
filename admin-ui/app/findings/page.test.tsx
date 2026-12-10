@@ -186,6 +186,27 @@ describe("Findings", () => {
     expect(screen.queryByRole("button", { name: "First page" })).toBeNull();
   });
 
+  it("starts over with the same filters when the API rejects a cursor", async () => {
+    nav.params = new URLSearchParams({ repo: "acme/repo", status: "all", cursor: "truncated" });
+    const fetcher = mockApi("viewer");
+    const request = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (path, init) => {
+      if (new URL(path, "http://localhost").searchParams.get("cursor") === "truncated") {
+        return Response.json({ detail: "invalid finding cursor" }, { status: 422 });
+      }
+      return request(path, init);
+    });
+    const view = render(<FindingsPage />);
+
+    expect((await screen.findByRole("alert")).textContent).toContain("This page link is invalid");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "First page" }));
+    expect(nav.router.push).toHaveBeenCalledWith("/findings/?repo=acme%2Frepo&status=all");
+    nav.params.delete("cursor");
+    view.rerender(<FindingsPage />);
+    expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
+  });
+
   it("distinguishes findings with the same title and PR by owner", async () => {
     const otherId = "6c0551b2-4ff5-4a17-bb4a-83f3f40494c8";
     const fetcher = mockApi();
@@ -237,6 +258,25 @@ describe("Findings", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("This finding changed.");
     expect(screen.getByText("Reason: Already reviewed")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Accept risk" })).toBeNull();
+    expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
+  });
+
+  it("refreshes the decision without retrying the POST after a committed save loses its response", async () => {
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (path, init) => {
+      const response = await request(path, init);
+      if (path === `${endpoint}/suppress`) throw new TypeError("Connection lost");
+      return response;
+    });
+    render(<FindingsPage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Accept risk" }));
+
+    expect((await screen.findByRole("alert")).textContent).toContain("The save could not be confirmed.");
+    expect(screen.getByRole("button", { name: "Reopen finding" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Accept risk" })).toBeNull();
+    expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
   });
 
