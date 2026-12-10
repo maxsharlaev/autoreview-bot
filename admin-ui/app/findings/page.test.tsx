@@ -430,8 +430,9 @@ describe("Findings", () => {
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(phase === "detail" ? 0 : 1);
   });
 
-  it.each(["list", "details", "details after a reopen"])("reconciles concurrent triage when %s reads the later decision first", async (newerRead) => {
-    const reopening = newerRead === "details after a reopen";
+  it.each(["list", "details", "details after a reopen", "details reopened during the save"])("reconciles concurrent triage when %s reads the later decision first", async (newerRead) => {
+    const remounted = newerRead === "details reopened during the save";
+    const reopening = remounted || newerRead === "details after a reopen";
     if (!reopening) nav.params.set("status", "all");
     const fetcher = mockApi();
     const request = fetcher.getMockImplementation()!;
@@ -444,7 +445,10 @@ describe("Findings", () => {
     let changed = false;
     let releaseNewerRead!: () => void;
     const newerResponse = new Promise<void>((resolve) => { releaseNewerRead = resolve; });
+    let releaseSave!: () => void;
+    const save = new Promise<void>((resolve) => { releaseSave = resolve; });
     fetcher.mockImplementation(async (path, init) => {
+      if (remounted && path === `${endpoint}/suppress`) await save;
       if (saved && path === endpoint) {
         if (newerRead !== "list") await newerResponse;
         if (changed) return Response.json(newerDecision);
@@ -457,10 +461,20 @@ describe("Findings", () => {
       if (path === `${endpoint}/suppress`) saved = true;
       return response;
     });
-    render(<FindingsPage />);
-    const details = await screen.findByRole("region", { name: "Finding details" });
+    const view = render(<FindingsPage />);
+    let details = await screen.findByRole("region", { name: "Finding details" });
     expect(await screen.findByRole("cell", { name: "Open" })).toBeTruthy();
     fireEvent.click(await within(details).findByRole("button", { name: "Accept risk" }));
+    if (remounted) {
+      nav.params.delete("finding");
+      view.rerender(<FindingsPage />);
+      expect(screen.queryByRole("region", { name: "Finding details" })).toBeNull();
+      nav.params.set("finding", id);
+      view.rerender(<FindingsPage />);
+      details = await screen.findByRole("region", { name: "Finding details" });
+      expect(await within(details).findByText("Waiting for the current decision…")).toBeTruthy();
+      releaseSave();
+    }
 
     if (newerRead === "list") {
       await waitFor(() => expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(2));
@@ -479,7 +493,7 @@ describe("Findings", () => {
     expect(await within(details).findByText(new RegExp(`· ${label} ·`))).toBeTruthy();
     if (!reopening) expect(within(details).getByText("Reason: Already tracked elsewhere")).toBeTruthy();
     expect(within(details).getByText("Status updated to Accepted risk.")).toBeTruthy();
-    expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(reopening ? 2 : 3);
+    expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(reopening && !remounted ? 2 : 3);
   });
 
   it("reloads the current decision after a stale mutation without retrying it", async () => {

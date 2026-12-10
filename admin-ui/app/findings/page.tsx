@@ -37,10 +37,9 @@ const FINDING_ID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 const decisionTimeFormat = new Intl.DateTimeFormat("en-GB", {
   dateStyle: "medium", timeStyle: "medium", timeZone: "UTC",
 });
-type FindingOperationFeedback = {
-  kind: "success" | "error" | "incompatible";
-  message: string;
-};
+type FindingOperationFeedback =
+  | { kind: "success"; message: string; savedStatus: string }
+  | { kind: "error" | "incompatible"; message: string };
 const pendingFindingSaves = new Map<string, Promise<FindingOperationFeedback | null>>();
 const completedFindingFeedback = new Map<string, FindingOperationFeedback>();
 const findingSaveVersions = new Map<string, string>();
@@ -145,7 +144,7 @@ function FindingDetails({
   const heading = useRef<HTMLHeadingElement>(null);
   const mounted = useRef(false);
   const checkedVersionPair = useRef<string | undefined>(undefined);
-  const savedStatus = useRef<string | undefined>(undefined);
+  const savedStatus = feedback?.kind === "success" ? feedback.savedStatus : undefined;
   const controlsDisabled = busy || waitingForSave || loadingDetails || Boolean(loadError || stale) ||
     feedback?.kind === "incompatible";
 
@@ -204,14 +203,14 @@ function FindingDetails({
 
   useEffect(() => {
     if (listedVersion === undefined || !finding || controlsDisabled || listedVersion === finding.updated_at) return;
-    if (listedVersion === null && (!savedStatus.current || savedStatus.current === finding.current_status)) return;
+    if (listedVersion === null && (!savedStatus || savedStatus === finding.current_status)) return;
     const pair = `${listedVersion}/${finding.updated_at}`;
     if (pair === checkedVersionPair.current) return;
     checkedVersionPair.current = pair;
     // Versions are opaque. Either request may have read before the last write.
     if (listedVersion !== null) setLoadRevision((previous) => previous + 1);
     onListStale();
-  }, [listedVersion, finding, controlsDisabled, onListStale]);
+  }, [listedVersion, finding, controlsDisabled, onListStale, savedStatus]);
 
   function showMissingFinding() {
     rememberFindingVersion(id, null);
@@ -287,12 +286,11 @@ function FindingDetails({
         : await suppressFinding(id, action, reason.trim(), expectedUpdatedAt);
       const label = statusLabel(updated.current_status);
       rememberFindingVersion(id, null);
-      savedStatus.current = updated.current_status;
       checkedVersionPair.current = undefined;
       setFinding(updated);
       setReason("");
       findingStatusChanges.dispatchEvent(new Event("change"));
-      return { kind: "success", message: `Status updated to ${label}.` };
+      return { kind: "success", message: `Status updated to ${label}.`, savedStatus: updated.current_status };
     } catch (error) {
       if (isSessionExpired(error)) {
         rememberFindingVersion(id, null);
