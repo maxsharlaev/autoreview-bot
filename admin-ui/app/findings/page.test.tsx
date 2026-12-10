@@ -360,6 +360,20 @@ describe("Findings", () => {
     expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(1);
   });
 
+  it("shows the result count when an older API returns an incomplete first page", async () => {
+    const fetcher = mockApi("viewer");
+    const request = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation((path, init) => {
+      if (path.startsWith("/api/v1/admin/findings?")) {
+        return Promise.resolve(Response.json({ items: [finding], limit: 1, offset: 0, count: 200 }));
+      }
+      return request(path, init);
+    });
+    render(<FindingsPage />);
+    expect(await screen.findByText("Showing 1 of 200 findings. Apply filters to narrow the results.")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Hidden finding" })).toBeTruthy();
+  });
+
   it("distinguishes findings with the same title and PR by owner", async () => {
     const otherId = "6c0551b2-4ff5-4a17-bb4a-83f3f40494c8";
     const fetcher = mockApi();

@@ -397,8 +397,9 @@ function FindingsPageContent() {
   const loadKey = `${revision}:${queryString}`;
   const page = result?.key === loadKey && "page" in result ? result.page : null;
   const error = result?.key === loadKey && "error" in result ? result.error : null;
+  const hasCursorPagination = page && Object.hasOwn(page, "next_cursor");
   const invalidCursor = Boolean(cursor) && (
-    (error instanceof AdminApiError && error.status === 422) || Boolean(page && !Object.hasOwn(page, "next_cursor"))
+    (error instanceof AdminApiError && error.status === 422) || Boolean(page && !hasCursorPagination)
   );
   const canReturnToStart = Boolean(cursor && page && !page.items.length && !page.previous_cursor && !page.next_cursor);
   const returnQuery = search.toString();
@@ -563,6 +564,9 @@ function FindingsPageContent() {
       {!invalidPr && !page && !error && <p role="status" className="muted">Loading findings…</p>}
       {!invalidPr && page && !invalidCursor && (
         <>
+          {!hasCursorPagination && page.count > page.items.length && (
+            <p role="status">Showing {page.items.length} of {page.count} findings. Apply filters to narrow the results.</p>
+          )}
           {page.items.length ? (
             <div className="table-container findings-table">
               <table className="table">
