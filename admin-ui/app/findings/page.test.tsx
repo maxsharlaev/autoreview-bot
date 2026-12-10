@@ -288,6 +288,34 @@ describe("Findings", () => {
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
   });
 
+  it.each(["save", "reconciliation"])("clears a deleted finding and its actions after 404 during %s", async (phase) => {
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    let deleted = false;
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === `${endpoint}/suppress`) {
+        deleted = true;
+        if (phase === "reconciliation") throw new TypeError("Connection lost");
+      }
+      if (deleted && path.startsWith("/api/v1/admin/findings?")) {
+        return Response.json({ items: [], count: 0, limit: 50, offset: 0 });
+      }
+      if (deleted && path.startsWith(endpoint)) {
+        return Response.json({ detail: "finding not found" }, { status: 404 });
+      }
+      return request(path, init);
+    });
+    render(<FindingsPage />);
+    expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Accept risk" }));
+
+    expect((await screen.findByRole("alert")).textContent).toContain("Finding not found.");
+    expect(screen.queryByRole("button", { name: "Accept risk" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Mark false positive" })).toBeNull();
+    expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
+    expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
+  });
+
   it("keeps the old controls locked and refreshes the list after a timed-out write commits", async () => {
     const fetcher = mockApi();
     const request = fetcher.getMockImplementation()!;

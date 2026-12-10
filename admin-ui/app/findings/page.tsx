@@ -65,6 +65,10 @@ function isSessionExpired(error: unknown): boolean {
   return error instanceof AdminApiError && error.status === 401;
 }
 
+function isFindingMissing(error: unknown): boolean {
+  return error instanceof AdminApiError && error.status === 404;
+}
+
 function statusLabel(status: string): string {
   return Object.hasOwn(STATUSES, status) ? STATUSES[status as keyof typeof STATUSES] : status;
 }
@@ -136,7 +140,10 @@ function FindingDetails({
         .catch((error: Error) => {
           if (signal.aborted) return;
           if (isSessionExpired(error)) onSessionExpired();
-          else setLoadError(error.message);
+          else {
+            if (isFindingMissing(error)) setFinding(null);
+            setLoadError(error.message);
+          }
         });
     }
     if (pending) {
@@ -153,6 +160,14 @@ function FindingDetails({
     return () => controller.abort();
   }, [id, ownerId, canEdit, onSessionExpired, loadRevision]);
 
+  function showMissingFinding() {
+    rememberFindingVersion(id, null);
+    setFinding(null);
+    setStale(null);
+    setLoadError("Finding not found.");
+    findingStatusChanges.dispatchEvent(new Event("change"));
+  }
+
   async function refreshStatus(outcome: "conflict" | "unconfirmed") {
     setStale(outcome);
     const message = outcome === "conflict" ? "This finding changed." : "The save could not be confirmed.";
@@ -166,6 +181,7 @@ function FindingDetails({
       findingStatusChanges.dispatchEvent(new Event("change"));
     } catch (error) {
       if (isSessionExpired(error)) onSessionExpired();
+      else if (isFindingMissing(error)) showMissingFinding();
       else {
         setActionError(`${message} Reload its details before trying again.`);
         findingStatusChanges.dispatchEvent(new Event("change"));
@@ -206,6 +222,8 @@ function FindingDetails({
       if (isSessionExpired(error)) {
         rememberFindingVersion(id, null);
         onSessionExpired();
+      } else if (isFindingMissing(error)) {
+        showMissingFinding();
       } else if (error instanceof AdminApiError && error.status === 409) {
         rememberFindingVersion(id, null);
         await refreshStatus("conflict");
