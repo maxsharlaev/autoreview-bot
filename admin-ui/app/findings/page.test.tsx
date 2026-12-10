@@ -614,7 +614,7 @@ describe("Findings", () => {
     expect(within(details).queryByText("Status updated to Accepted risk.")).toBeNull();
   });
 
-  it.each([401, 412])("refreshes the viewer's list after a commit that follows the post-%s list read", async (status) => {
+  it.each([[401, false], [412, false], [412, true]])("refreshes the viewer's list after the post-%s list read (checks expired: %s)", async (status, checksExpired) => {
     const fetcher = mockApi();
     const request = fetcher.getMockImplementation()!;
     let viewer = false;
@@ -650,13 +650,24 @@ describe("Findings", () => {
     nav.params.delete("finding");
     second.rerender(<FindingsPage />);
     expect(screen.queryByRole("region", { name: "Finding details" })).toBeNull();
-    releaseTimeout();
-    await waitFor(() => expect(postRecoveryReads).toBe(1));
-    expect(await screen.findByRole("cell", { name: "Open" })).toBeTruthy();
+    if (checksExpired) vi.useFakeTimers();
+    try {
+      await act(async () => { releaseTimeout(); });
+      expect(postRecoveryReads).toBe(1);
+      expect(screen.getByRole("cell", { name: "Open" })).toBeTruthy();
+      if (checksExpired) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60_000); });
+        expect(screen.getByText(/Some decisions may still be saving/)).toBeTruthy();
+      }
+    } finally {
+      if (checksExpired) vi.useRealTimers();
+    }
     expect(submittedWrite).toBeDefined();
     await request(`${endpoint}/suppress`, submittedWrite);
+    if (checksExpired) fireEvent.click(screen.getByRole("button", { name: "Refresh findings" }));
 
     expect(await screen.findByText("No findings match the filters.", {}, { timeout: 3_000 })).toBeTruthy();
+    expect(screen.queryByText(/Some decisions may still be saving/)).toBeNull();
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/reconcile`)).toHaveLength(1);
     second.unmount();

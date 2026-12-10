@@ -111,7 +111,7 @@ function restoreUnconfirmedSaveVersions() {
       const id = key.slice(SAVE_VERSION_KEY_PREFIX.length);
       if (!FINDING_ID.test(id)) continue;
       const save = findingSave(id);
-      if (save && save.checkUntil > Date.now()) unconfirmedSaveVersions.set(id, save);
+      if (save) unconfirmedSaveVersions.set(id, save);
     }
   } catch {
     // A fresh page cannot recover earlier saves if browser storage is unavailable.
@@ -326,7 +326,7 @@ function FindingDetails({
           : `${message} Reload its details before trying again.`,
       };
     } finally {
-      if (save && save.checkUntil > Date.now() && findingSave(id) === save) unconfirmedSaveVersions.set(id, save);
+      if (save && findingSave(id) === save) unconfirmedSaveVersions.set(id, save);
       findingStatusChanges.dispatchEvent(new Event("change"));
     }
   }
@@ -508,6 +508,7 @@ function FindingsPageContent() {
     refreshList();
   }, [refreshList]);
   const [detailRefreshRevision, setDetailRefreshRevision] = useState(0);
+  const [saveCheckTime, setSaveCheckTime] = useState(0);
   const refreshFindings = useCallback(() => {
     refreshList();
     setDetailRefreshRevision((previous) => previous + 1);
@@ -551,6 +552,10 @@ function FindingsPageContent() {
   const queryString = query.toString();
   const loadKey = `${revision}:${queryString}`;
   const page = result?.key === loadKey && "page" in result ? result.page : null;
+  const hasUnconfirmedRows = page?.items.some((item) => {
+    const save = unconfirmedSaveVersions.get(item.id);
+    return save?.version === item.updated_at && save.checkUntil <= saveCheckTime;
+  });
   const listedVersion = page ? page.items.find((item) => item.id === findingId)?.updated_at ?? null : undefined;
   const error = result?.key === loadKey && "error" in result ? result.error : null;
   const usesCursor = page && !explicitOffset && (Object.hasOwn(page, "previous_cursor") || Object.hasOwn(page, "next_cursor"));
@@ -601,17 +606,16 @@ function FindingsPageContent() {
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     function scheduleCheck() {
-      if (!controller.signal.aborted && timer === undefined && unconfirmedSaveVersions.size) {
-        timer = setTimeout(checkSaves, interval);
-      }
+      if (controller.signal.aborted || timer !== undefined) return;
+      const now = Date.now();
+      setSaveCheckTime(now);
+      const deadlines = Array.from(unconfirmedSaveVersions.values(), (save) => save.checkUntil).filter((end) => end > now);
+      if (deadlines.length) timer = setTimeout(checkSaves, Math.min(interval, Math.min(...deadlines) - now));
     }
 
     async function checkSaves() {
       const results = await Promise.all(Array.from(unconfirmedSaveVersions, async ([id, save]) => {
-        if (save.checkUntil <= Date.now()) {
-          unconfirmedSaveVersions.delete(id);
-          return false;
-        }
+        if (save.checkUntil <= Date.now()) return false;
         let changed: boolean;
         try {
           const current = await getFinding(id, "", controller.signal);
@@ -747,6 +751,8 @@ function FindingsPageContent() {
           Refresh findings
         </button>
       </form>
+
+      {hasUnconfirmedRows && <p role="status">Some decisions may still be saving. Use Refresh findings to check their current status.</p>}
 
       {findingId && !validFindingId && <p className="error" role="alert">Invalid finding link.</p>}
       {validFindingId && (
