@@ -23,7 +23,9 @@ const PAGE_SIZE = 50;
 const MAX_FILTER_INTEGER = 2_147_483_647;
 const SAVE_CHECK_INTERVAL_MS = 1_000;
 const MAX_SAVE_CHECK_INTERVAL_MS = 30_000;
+const SAVE_CHECK_WINDOW_MS = 5 * 60_000;
 const SAVE_VERSION_KEY_PREFIX = "finding-save:";
+const SAVE_CHECK_KEY_PREFIX = "finding-save-check-until:";
 const OPEN_STATUSES = ["open", "needs_human", "still_open"];
 const STATUSES = {
   open: "Open",
@@ -50,32 +52,53 @@ const pendingFindingSaves = new Map<string, {
   result: Promise<FindingOperationFeedback | null>;
 }>();
 const completedFindingFeedback = new Map<string, { sessionRef: string; feedback: FindingOperationFeedback }>();
-const findingSaveVersions = new Map<string, string>();
-const unconfirmedSaveVersions = new Map<string, string>();
+type FindingSave = { version: string; checkUntil: number };
+const findingSaveVersions = new Map<string, FindingSave>();
+const unconfirmedSaveVersions = new Map<string, FindingSave>();
 const findingStatusChanges = new EventTarget();
 let restoredSaveVersions = false;
 
 function rememberFindingVersion(id: string, version: string | null) {
   const key = `${SAVE_VERSION_KEY_PREFIX}${id}`;
-  if (version) findingSaveVersions.set(id, version);
+  const checkKey = `${SAVE_CHECK_KEY_PREFIX}${id}`;
+  const save = version ? { version, checkUntil: Date.now() + SAVE_CHECK_WINDOW_MS } : null;
+  if (save) findingSaveVersions.set(id, save);
   else {
     findingSaveVersions.delete(id);
     unconfirmedSaveVersions.delete(id);
   }
   try {
-    if (version) sessionStorage.setItem(key, version);
-    else sessionStorage.removeItem(key);
+    if (save) {
+      sessionStorage.setItem(key, save.version);
+      sessionStorage.setItem(checkKey, String(save.checkUntil));
+    } else {
+      sessionStorage.removeItem(key);
+      sessionStorage.removeItem(checkKey);
+    }
   } catch {
     // The in-memory version still protects navigation when browser storage is unavailable.
   }
 }
 
-function findingSaveVersion(id: string): string | null {
+function findingSave(id: string): FindingSave | undefined {
+  const remembered = findingSaveVersions.get(id);
+  if (remembered) return remembered;
   try {
-    return findingSaveVersions.get(id) ?? sessionStorage.getItem(`${SAVE_VERSION_KEY_PREFIX}${id}`);
+    const version = sessionStorage.getItem(`${SAVE_VERSION_KEY_PREFIX}${id}`);
+    if (!version) return undefined;
+    const checkKey = `${SAVE_CHECK_KEY_PREFIX}${id}`;
+    const deadline = sessionStorage.getItem(checkKey);
+    const save = { version, checkUntil: deadline === null ? Date.now() + SAVE_CHECK_WINDOW_MS : Number(deadline) };
+    findingSaveVersions.set(id, save);
+    if (deadline === null) sessionStorage.setItem(checkKey, String(save.checkUntil));
+    return save;
   } catch {
-    return findingSaveVersions.get(id) ?? null;
+    return findingSaveVersions.get(id);
   }
+}
+
+function findingSaveVersion(id: string): string | null {
+  return findingSave(id)?.version ?? null;
 }
 
 function restoreUnconfirmedSaveVersions() {
@@ -86,8 +109,9 @@ function restoreUnconfirmedSaveVersions() {
       const key = sessionStorage.key(index);
       if (!key?.startsWith(SAVE_VERSION_KEY_PREFIX)) continue;
       const id = key.slice(SAVE_VERSION_KEY_PREFIX.length);
-      const version = sessionStorage.getItem(key);
-      if (version && FINDING_ID.test(id)) unconfirmedSaveVersions.set(id, version);
+      if (!FINDING_ID.test(id)) continue;
+      const save = findingSave(id);
+      if (save && save.checkUntil > Date.now()) unconfirmedSaveVersions.set(id, save);
     }
   } catch {
     // A fresh page cannot recover earlier saves if browser storage is unavailable.
@@ -270,10 +294,10 @@ function FindingDetails({
     if (!sessionRef) return null;
     setStale(outcome);
     const message = outcome === "conflict" ? "This finding changed." : "The save could not be confirmed.";
-    const version = outcome === "unconfirmed" ? findingSaveVersion(id) : null;
+    const save = outcome === "unconfirmed" ? findingSave(id) : undefined;
     try {
-      const current = version ? await reconcileFinding(id, version, sessionRef) : await getFinding(id, ownerId);
-      if (version) rememberFindingVersion(id, null);
+      const current = save ? await reconcileFinding(id, save.version, sessionRef) : await getFinding(id, ownerId);
+      if (save) rememberFindingVersion(id, null);
       setFinding(current);
       setLoadError("");
       setStale(null);
@@ -302,7 +326,7 @@ function FindingDetails({
           : `${message} Reload its details before trying again.`,
       };
     } finally {
-      if (version && findingSaveVersion(id) === version) unconfirmedSaveVersions.set(id, version);
+      if (save && save.checkUntil > Date.now() && findingSave(id) === save) unconfirmedSaveVersions.set(id, save);
       findingStatusChanges.dispatchEvent(new Event("change"));
     }
   }
@@ -583,15 +607,19 @@ function FindingsPageContent() {
     }
 
     async function checkSaves() {
-      const results = await Promise.all(Array.from(unconfirmedSaveVersions, async ([id, version]) => {
+      const results = await Promise.all(Array.from(unconfirmedSaveVersions, async ([id, save]) => {
+        if (save.checkUntil <= Date.now()) {
+          unconfirmedSaveVersions.delete(id);
+          return false;
+        }
         let changed: boolean;
         try {
           const current = await getFinding(id, "", controller.signal);
-          changed = current.updated_at !== version;
+          changed = current.updated_at !== save.version;
         } catch (error) {
           changed = isFindingMissing(error);
         }
-        if (controller.signal.aborted || !changed || unconfirmedSaveVersions.get(id) !== version) return false;
+        if (controller.signal.aborted || !changed || unconfirmedSaveVersions.get(id) !== save) return false;
         // Seeing a different version refreshes the page. Only reconciliation can unlock triage.
         unconfirmedSaveVersions.delete(id);
         return true;

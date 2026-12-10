@@ -680,6 +680,38 @@ describe("Findings", () => {
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
   });
 
+  it("stops automatic checks of an unchanged finding and still allows explicit reconciliation", async () => {
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === `${endpoint}/suppress`) return Response.json({ detail: "Gateway timeout" }, { status: 504 });
+      if (path === `${endpoint}/reconcile`) return Response.json({ detail: "Unavailable" }, { status: 503 });
+      return request(path, init);
+    });
+    render(<FindingsPage />);
+    const accept = await screen.findByRole<HTMLButtonElement>("button", { name: "Accept risk" });
+    await waitFor(() => expect(accept.disabled).toBe(false));
+    const detailReads = () => fetcher.mock.calls.filter(([path]) => path === endpoint).length;
+    const initialReads = detailReads();
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(accept);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60_000 + 30_000); });
+      const readsAfterWindow = detailReads();
+      expect(readsAfterWindow).toBeGreaterThan(initialReads);
+      await act(async () => { await vi.advanceTimersByTimeAsync(10 * 60_000); });
+      expect(detailReads()).toBe(readsAfterWindow);
+      expect(accept.disabled).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    fetcher.mockImplementation(request);
+    fireEvent.click(screen.getByRole("button", { name: "Reload details" }));
+    await waitFor(() => expect(accept.disabled).toBe(false));
+    expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
+  });
+
   it("refreshes the decision without retrying the POST after a committed save loses its response", async () => {
     const fetcher = mockApi();
     const request = fetcher.getMockImplementation()!;
