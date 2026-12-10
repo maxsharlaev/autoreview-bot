@@ -9,6 +9,8 @@ import time
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
+from starlette.types import Message, Receive, Scope, Send
 
 
 @pytest.fixture()
@@ -89,6 +91,138 @@ async def test_next_request_uses_a_fresh_socket_when_keepalive_would_stall(
             assert response.status_code == 200
     assert connections == 2
     await asyncio.wait_for(closed.wait(), timeout=2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "disconnect_at", ["http.response.start", "http.response.body", "http.disconnect", "upstream_read"]
+)
+async def test_sse_disconnect_releases_the_upstream_connection(
+    proxy_env: dict[str, str], monkeypatch: pytest.MonkeyPatch, disconnect_at: str
+) -> None:
+    from app.model_proxy.main import app
+
+    connections = 0
+    disconnects = 4 if disconnect_at == "upstream_read" else 1
+    disconnected: asyncio.Queue[None] = asyncio.Queue()
+    reading_upstream = asyncio.Event()
+    sent_body = asyncio.Event()
+
+    if disconnect_at == "upstream_read":
+        from httpcore._backends.anyio import AnyIOStream
+
+        read = AnyIOStream.read
+        close = AnyIOStream.aclose
+
+        async def signal_read(stream: AnyIOStream, max_bytes: int, timeout: float | None = None) -> bytes:
+            if sent_body.is_set():
+                reading_upstream.set()
+            return await read(stream, max_bytes, timeout)
+
+        async def close_after_checkpoint(stream: AnyIOStream) -> None:
+            # TLS shutdown can yield while a cancelled body read closes its socket.
+            if reading_upstream.is_set():
+                await asyncio.sleep(0.02)
+            await close(stream)
+
+        monkeypatch.setattr(AnyIOStream, "read", signal_read)
+        monkeypatch.setattr(AnyIOStream, "aclose", close_after_checkpoint)
+
+    async def respond(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connections
+        connections += 1
+        interrupted = connections <= disconnects
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\na\r\ndata: {}\n\n\r\n"
+            )
+            if not interrupted:
+                writer.write(b"0\r\n\r\n")
+            await writer.drain()
+            if interrupted:
+                await reader.read()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            if interrupted:
+                disconnected.put_nowait(None)
+
+    server = await asyncio.start_server(respond, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    monkeypatch.setenv("PROXY_UPSTREAM_HOST", f"127.0.0.1:{port}")
+    monkeypatch.setenv("PROXY_UPSTREAM_SCHEME", "http")
+    monkeypatch.setenv("PROXY_UPSTREAM_TIMEOUT_SECONDS", "12" if disconnect_at == "upstream_read" else "0.5")
+    monkeypatch.setenv("PROXY_MAX_REQUESTS_PER_JOB", str(disconnects + 1))
+
+    async def disconnect(scope: Scope, receive: Receive, send: Send) -> None:
+        disconnect_event = disconnect_at in {"http.disconnect", "upstream_read"}
+        scope["asgi"]["spec_version"] = "2.3" if disconnect_event else "2.4"
+        headers_started = asyncio.Event()
+        request_complete = False
+
+        async def receive_until_disconnect() -> Message:
+            nonlocal request_complete
+            if request_complete:
+                await (reading_upstream if disconnect_at == "upstream_read" else headers_started).wait()
+                return {"type": "http.disconnect"}
+            message = await receive()
+            request_complete = not message.get("more_body", False)
+            return message
+
+        async def disconnecting_send(message: Message) -> None:
+            if disconnect_at == "http.disconnect" and message["type"] == "http.response.start":
+                headers_started.set()
+                await asyncio.Event().wait()
+            body_chunk = message["type"] == "http.response.body" and message.get("more_body")
+            if disconnect_at == "upstream_read" and body_chunk:
+                sent_body.set()
+            if message["type"] == disconnect_at:
+                raise OSError("downstream disconnected")
+            await send(message)
+
+        await app(scope, receive_until_disconnect if disconnect_event else receive, disconnecting_send)
+        if headers_started.is_set() or sent_body.is_set():
+            # Complete the test transport's response after the simulated socket closes.
+            if not sent_body.is_set():
+                await send({"type": "http.response.start", "status": 499, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+    async with (
+        server,
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            trust_env=False, limits=httpx.Limits(max_connections=1, max_keepalive_connections=0)
+        ) as upstream,
+    ):
+        app.state.http = upstream
+        store = app.state.store
+        issued = store.issue(job_id="sse-disconnect", timeout_seconds=60)
+        rec = store.resolve(issued.token)
+        assert rec is not None
+        headers = {"Authorization": f"Bearer {issued.token}"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=disconnect), base_url="http://test") as client:
+            for _ in range(disconnects):
+                sent_body.clear()
+                reading_upstream.clear()
+                if disconnect_at in {"http.disconnect", "upstream_read"}:
+                    response = await client.post("/v1/responses", headers=headers, json={"model": "test"})
+                    assert response.status_code == (200 if disconnect_at == "upstream_read" else 499), response.text
+                else:
+                    with pytest.raises(ClientDisconnect):
+                        await client.post("/v1/responses", headers=headers, json={"model": "test"})
+        sent_body.clear()
+        reading_upstream.clear()
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post("/v1/responses", headers=headers, json={"model": "test"})
+        assert response.status_code == 200, response.text
+        assert response.text == "data: {}\n\n"
+        assert rec.active_streams == 0
+        assert connections == disconnects + 1
+        for _ in range(disconnects):
+            await asyncio.wait_for(disconnected.get(), timeout=1)
 
 
 def test_issue_token_returns_first_use_ttl(proxy_client: TestClient) -> None:

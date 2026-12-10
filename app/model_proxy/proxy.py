@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine
 
 import httpx
+from anyio import CancelScope
 from fastapi import Request, Response
 from fastapi.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from app.model_proxy import metrics
 from app.model_proxy.providers.base import Provider
@@ -37,6 +39,33 @@ _STRIP_RESPONSE_HEADERS = _HOP_BY_HOP | {
     "content-length",
     "transfer-encoding",
 }
+
+
+class _ProxyStreamingResponse(StreamingResponse):
+    """Release the upstream even if ASGI disconnects before the first body iteration."""
+
+    def __init__(
+        self,
+        body: AsyncGenerator[bytes, None],
+        *,
+        status_code: int,
+        headers: dict[str, str],
+        media_type: str,
+        finalize: Callable[[], Awaitable[None]],
+    ) -> None:
+        super().__init__(body, status_code=status_code, headers=headers, media_type=media_type)
+        self._body = body
+        self._finalize = finalize
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with CancelScope(shield=True):
+                try:
+                    await self._body.aclose()
+                finally:
+                    await self._finalize()
 
 
 def allowlist_check(request: Request) -> str | None:
@@ -199,7 +228,8 @@ async def _wait_invalidated(rec: JobTokenRecord, wait: float) -> bool:
 
 async def _aclose_httpx_response(resp: httpx.Response) -> None:
     try:
-        await resp.aclose()
+        with CancelScope(shield=True):
+            await resp.aclose()
     except Exception:  # noqa: BLE001
         pass
 
@@ -226,6 +256,7 @@ async def _race_primary_or_invalidated[T](
     ``Task.result()``.
     """
     if rec.invalidated.is_set():
+        primary.close()
         raise TimeoutError("expired")
 
     primary_task: asyncio.Task[T] = asyncio.create_task(primary)  # type: ignore[arg-type]
@@ -253,19 +284,16 @@ async def _race_primary_or_invalidated[T](
 
         raise TimeoutError("idle")
     finally:
-        for task in (primary_task, inv_task):
-            if not task.done():
-                task.cancel()
-                try:
-                    await task
-                except (asyncio.CancelledError, StopAsyncIteration, Exception):  # noqa: BLE001
-                    pass
-        if not keep_result and on_discard is not None and primary_task.done() and not primary_task.cancelled():
-            if primary_task.exception() is None:
-                try:
+        # A disconnect keeps cancelling the ASGI task. Shield this join so a
+        # second cancellation cannot interrupt HTTPX's connection cleanup.
+        with CancelScope(shield=True):
+            for task in (primary_task, inv_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(primary_task, inv_task, return_exceptions=True)
+            if not keep_result and on_discard is not None and not primary_task.cancelled():
+                if primary_task.exception() is None:
                     await on_discard(primary_task.result())
-                except Exception:  # noqa: BLE001
-                    pass
 
 
 async def _anext_or_invalidated(
@@ -314,8 +342,8 @@ async def forward_responses(
     Slot ownership:
     - On non-stream ``Response`` return / error return: caller keeps ownership and
       must ``end_request`` (this function does **not** release).
-    - On ``StreamingResponse`` return: ownership transfers to ``stream_body`` which
-      releases in its ``finally`` (exactly once after the stream ends).
+    - On ``StreamingResponse`` return: ownership transfers to the ASGI response,
+      which releases after completion, failure, or disconnect.
     - On cancellation / exception before returning: caller releases.
     """
     reason = allowlist_check(request)
@@ -395,7 +423,8 @@ async def forward_responses(
                 content='{"error":"upstream_timeout"}',
                 media_type="application/json",
             )
-    except httpx.TimeoutException:
+    except httpx.TimeoutException as exc:
+        logger.warning("model_proxy upstream timeout job_id=%s type=%s", rec.job_id, type(exc).__name__)
         metrics.UPSTREAM_ERRORS.labels(kind="timeout").inc()
         metrics.REQUESTS.labels(result="upstream_timeout").inc()
         return Response(status_code=504, content='{"error":"upstream_timeout"}', media_type="application/json")
@@ -411,95 +440,87 @@ async def forward_responses(
     is_stream = "text/event-stream" in content_type.lower()
     out_headers = _forward_response_headers(response)
 
-    async def _close_upstream() -> None:
-        try:
-            await response.aclose()
-        except Exception:  # noqa: BLE001
-            pass
-
     async def _next_chunk(aiter: AsyncIterator[bytes]) -> bytes | None:
         """Wait for next upstream chunk; revoke interrupts even when upstream is silent."""
         if not store.still_valid(rec):
-            await _close_upstream()
             return None
         remaining = _remaining(overall_deadline)
         token_left = _token_remaining(rec)
         if remaining <= 0:
-            await _close_upstream()
             raise TimeoutError("overall")
         if token_left <= 0 or rec.invalidated.is_set():
-            await _close_upstream()
             raise TimeoutError("expired")
         wait = min(idle, remaining, token_left)
         if wait <= 0:
-            await _close_upstream()
             raise TimeoutError("overall")
         try:
             chunk = await _anext_or_invalidated(aiter, rec, wait)
         except StopAsyncIteration:
             return None
         except TimeoutError as exc:
-            await _close_upstream()
             if rec.invalidated.is_set() or not store.still_valid(rec) or _token_remaining(rec) <= 0:
                 raise TimeoutError("expired") from exc
             if _remaining(overall_deadline) <= 0 or wait < idle:
                 raise TimeoutError("overall") from exc
             raise TimeoutError("idle") from exc
         if not store.still_valid(rec):
-            await _close_upstream()
             return None
         return chunk
 
-    async def stream_body() -> AsyncIterator[bytes]:
+    result_label = "stream_interrupted"
+
+    async def stream_body() -> AsyncGenerator[bytes, None]:
+        nonlocal result_label
         aiter = response.aiter_bytes()
-        result_label = "ok" if response.status_code < 400 else "upstream_status"
+        while True:
+            try:
+                chunk = await _next_chunk(aiter)
+            except TimeoutError as exc:
+                kind = str(exc) or "timeout"
+                if kind == "idle":
+                    metrics.UPSTREAM_ERRORS.labels(kind="idle_timeout").inc()
+                    result_label = "idle_timeout"
+                elif kind == "expired":
+                    result_label = "expired"
+                else:
+                    metrics.UPSTREAM_ERRORS.labels(kind="timeout").inc()
+                    result_label = "upstream_timeout"
+                return
+            if chunk is None:
+                if not store.still_valid(rec):
+                    result_label = "expired"
+                else:
+                    result_label = "ok" if response.status_code < 400 else "upstream_status"
+                return
+            if not chunk:
+                continue
+            accepted = store.consume_bytes_out(rec, len(chunk))
+            if accepted <= 0:
+                result_label = "byte_limit"
+                return
+            metrics.BYTES.labels(direction="out").inc(accepted)
+            if accepted < len(chunk):
+                result_label = "byte_limit"
+                await _aclose_httpx_response(response)
+                yield chunk[:accepted]
+                return
+            yield chunk
+
+    async def finalize_stream() -> None:
         try:
-            while True:
-                try:
-                    chunk = await _next_chunk(aiter)
-                except TimeoutError as exc:
-                    kind = str(exc) or "timeout"
-                    if kind == "idle":
-                        metrics.UPSTREAM_ERRORS.labels(kind="idle_timeout").inc()
-                        result_label = "idle_timeout"
-                    elif kind == "expired":
-                        result_label = "expired"
-                    else:
-                        metrics.UPSTREAM_ERRORS.labels(kind="timeout").inc()
-                        result_label = "upstream_timeout"
-                    return
-                if chunk is None:
-                    if not store.still_valid(rec):
-                        result_label = "expired"
-                    return
-                if not chunk:
-                    continue
-                accepted = store.consume_bytes_out(rec, len(chunk))
-                if accepted <= 0:
-                    await _close_upstream()
-                    result_label = "byte_limit"
-                    return
-                if accepted < len(chunk):
-                    metrics.BYTES.labels(direction="out").inc(accepted)
-                    yield chunk[:accepted]
-                    await _close_upstream()
-                    result_label = "byte_limit"
-                    return
-                metrics.BYTES.labels(direction="out").inc(accepted)
-                yield chunk
+            await _aclose_httpx_response(response)
         finally:
-            await _close_upstream()
             store.end_request(rec)
             metrics.REQUESTS.labels(result=result_label).inc()
             metrics.ACTIVE_JOBS.set(store.active_job_count())
 
     if is_stream:
-        # Ownership transfers to stream_body.finally on successful return.
-        return StreamingResponse(
+        return _ProxyStreamingResponse(
             stream_body(),
             status_code=response.status_code,
             headers=out_headers,
             media_type=content_type,
+            finalize=finalize_stream,
         )
 
     # Non-stream: caller retains slot ownership; we never end_request here.
@@ -548,7 +569,6 @@ async def forward_responses(
                 continue
             accepted = store.consume_bytes_out(rec, len(chunk))
             if accepted < len(chunk):
-                await _close_upstream()
                 metrics.REQUESTS.labels(result="byte_limit").inc()
                 return Response(
                     status_code=429,
@@ -568,4 +588,4 @@ async def forward_responses(
             media_type=content_type,
         )
     finally:
-        await _close_upstream()
+        await _aclose_httpx_response(response)
