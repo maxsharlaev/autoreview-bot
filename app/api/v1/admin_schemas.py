@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
@@ -150,27 +150,30 @@ class AdminFindingListResponse(BaseModel):
     next_cursor: str | None = None
 
 
+_AdminSessionRef = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
 class AdminFindingSuppressRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: Literal["accepted", "false_positive"]
     reason: str | None = Field(default=None, max_length=MAX_FINDING_REASON_LENGTH)
     expected_updated_at: AwareDatetime | None = None
-    expected_session_ref: str | None = Field(default=None, max_length=64)
+    expected_session_ref: _AdminSessionRef | None = None
 
 
 class AdminFindingUnsuppressRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_updated_at: AwareDatetime | None = None
-    expected_session_ref: str | None = Field(default=None, max_length=64)
+    expected_session_ref: _AdminSessionRef | None = None
 
 
 class AdminFindingReconcileRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_updated_at: AwareDatetime
-    expected_session_ref: str | None = Field(default=None, max_length=64)
+    expected_session_ref: _AdminSessionRef | None = None
 
 
 class AdminCommentCleanupRequest(BaseModel):

@@ -240,7 +240,6 @@ function FindingDetails({
     setFinding(null);
     setStale(null);
     setLoadError("Finding not found.");
-    findingStatusChanges.dispatchEvent(new Event("change"));
   }
 
   async function refreshStatus(outcome: "conflict" | "unconfirmed"): Promise<FindingOperationFeedback | null> {
@@ -254,7 +253,6 @@ function FindingDetails({
       setFinding(current);
       setLoadError("");
       setStale(null);
-      findingStatusChanges.dispatchEvent(new Event("change"));
       return {
         kind: "error", message: `${message} Review its current status before trying again.`,
         observedStatus: current.current_status,
@@ -273,13 +271,14 @@ function FindingDetails({
         return null;
       }
       const reconciliationUnavailable = outcome === "unconfirmed" && error instanceof AdminApiError && error.status === 404;
-      findingStatusChanges.dispatchEvent(new Event("change"));
       return {
         kind: "error",
         message: reconciliationUnavailable
           ? "The current API cannot confirm whether the save completed."
           : `${message} Reload its details before trying again.`,
       };
+    } finally {
+      findingStatusChanges.dispatchEvent(new Event("change"));
     }
   }
 
@@ -334,6 +333,7 @@ function FindingDetails({
         return null;
       } else if (isFindingMissing(error)) {
         showMissingFinding();
+        findingStatusChanges.dispatchEvent(new Event("change"));
         return null;
       } else if (error instanceof AdminApiError && error.status === 409) {
         rememberFindingVersion(id, null);

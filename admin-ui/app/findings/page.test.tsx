@@ -591,6 +591,49 @@ describe("Findings", () => {
     expect(within(details).queryByText("Status updated to Accepted risk.")).toBeNull();
   });
 
+  it.each([401, 412])("refreshes the viewer's list if save recovery returns %s after sign-in changes", async (status) => {
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    let viewer = false;
+    let releaseSave!: () => void;
+    const save = new Promise<void>((resolve) => { releaseSave = resolve; });
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === "/api/v1/admin/me" && viewer) {
+        return Response.json({ login: "observer", role: "viewer", kind: "user", session_ref: "viewer-session" });
+      }
+      if (path === `${endpoint}/suppress`) {
+        await save;
+        await request(path, init);
+        return Response.json({ detail: "Gateway timeout" }, { status: 504 });
+      }
+      if (path === `${endpoint}/reconcile`) {
+        return Response.json({ detail: status === 412 ? "admin session changed" : "Session required" }, { status });
+      }
+      return request(path, init);
+    });
+    const first = render(<FindingsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Accept risk" }));
+    first.unmount();
+    viewer = true;
+    const second = render(<FindingsPage />);
+    expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
+    expect(await within(screen.getByRole("region", { name: "Finding details" })).findByText(/· Open ·/)).toBeTruthy();
+    nav.params.delete("finding");
+    second.rerender(<FindingsPage />);
+    expect(screen.queryByRole("region", { name: "Finding details" })).toBeNull();
+    releaseSave();
+
+    expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
+    second.unmount();
+    nav.params.set("finding", id);
+    fetcher.mockImplementation(request);
+    render(<FindingsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Reload details" }));
+    await waitFor(() => {
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Reopen finding" }).disabled).toBe(false);
+    });
+  });
+
   it("reloads the current decision after a stale mutation without retrying it", async () => {
     const fetcher = mockApi("admin", 1, true);
     render(<FindingsPage />);
