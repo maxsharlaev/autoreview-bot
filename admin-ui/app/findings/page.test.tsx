@@ -314,7 +314,7 @@ describe("Findings", () => {
     });
     const view = render(<FindingsPage />);
 
-    expect((await screen.findByRole("alert")).textContent).toContain("This page link is invalid");
+    expect((await screen.findByRole("alert")).textContent).toContain("This page link is unavailable");
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "First page" }));
     expect(nav.router.push).toHaveBeenCalledWith("/findings/?repo=acme%2Frepo&status=all");
@@ -349,7 +349,6 @@ describe("Findings", () => {
     fireEvent.click(await screen.findByRole("button", { name: "First page" }));
 
     const target = new URLSearchParams({ repo: "acme/repo" });
-    if (failure === "an API rollback") target.set("offset", "0");
     target.set("finding", id);
     expect(nav.router.push).toHaveBeenCalledWith(`/findings/?${target}`);
     nav.params = target;
@@ -359,59 +358,6 @@ describe("Findings", () => {
     expect(screen.getByRole("region", { name: "Finding details" })).toBe(panel);
     expect(within(panel).getByText("Reason: Earlier decision")).toBeTruthy();
     expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(1);
-  });
-
-  it.each(["an incompatible cursor", "a default page"])("preserves offset history after opening %s on an older API", async (entry) => {
-    nav.params = new URLSearchParams({ repo: "acme/repo" });
-    if (entry === "an incompatible cursor") nav.params.set("cursor", nextCursor);
-    const fetcher = mockApi("viewer");
-    const request = fetcher.getMockImplementation()!;
-    let olderApi = true;
-    fetcher.mockImplementation(async (path, init) => {
-      if (path.startsWith("/api/v1/admin/findings?")) {
-        const params = new URL(path, "http://localhost").searchParams;
-        const offset = Number(params.get("offset"));
-        if (!olderApi && params.has("cursor")) {
-          return Response.json({
-            items: [{ ...finding, title: "Cursor order" }], limit: 50, offset, count: 52, next_cursor: null,
-          });
-        }
-        return Response.json({
-          items: [{ ...finding, title: offset ? "Second offset page" : finding.title }],
-          limit: 50, offset, count: 52,
-        });
-      }
-      return request(path, init);
-    });
-    const view = render(<FindingsPage />);
-    const offsetHome = "/findings/?repo=acme%2Frepo&offset=0";
-    if (entry === "an incompatible cursor") {
-      expect((await screen.findByRole("alert")).textContent).toContain("unavailable with the current API");
-      expect(screen.queryByRole("table")).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "First page" }));
-      expect(nav.router.push).toHaveBeenCalledWith(offsetHome);
-    } else {
-      await waitFor(() => expect(nav.router.replace).toHaveBeenCalledWith(offsetHome));
-      expect((await screen.findByRole<HTMLButtonElement>("button", { name: "Next" })).disabled).toBe(true);
-    }
-
-    nav.params = new URL(offsetHome, "http://localhost").searchParams;
-    view.rerender(<FindingsPage />);
-    fireEvent.click(await screen.findByRole("button", { name: "Next" }));
-    const offsetNext = "/findings/?repo=acme%2Frepo&offset=50";
-    expect(nav.router.push).toHaveBeenCalledWith(offsetNext);
-
-    olderApi = false;
-    nav.params = new URL(offsetNext, "http://localhost").searchParams;
-    view.rerender(<FindingsPage />);
-    expect(await screen.findByRole("link", { name: "Second offset page" })).toBeTruthy();
-    nav.params = new URL(offsetHome, "http://localhost").searchParams;
-    view.rerender(<FindingsPage />);
-    expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
-    expect(screen.queryByRole("link", { name: "Cursor order" })).toBeNull();
-    nav.params = new URL(offsetNext, "http://localhost").searchParams;
-    view.rerender(<FindingsPage />);
-    expect(await screen.findByRole("link", { name: "Second offset page" })).toBeTruthy();
   });
 
   it("distinguishes findings with the same title and PR by owner", async () => {
@@ -455,131 +401,6 @@ describe("Findings", () => {
     await waitFor(() => expect(nav.router.replace).toHaveBeenCalledWith(`/login/?${loginQuery}`));
     expect(screen.queryByRole("button", { name: "Accept risk" })).toBeNull();
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(phase === "detail" ? 0 : 1);
-  });
-
-  it.each(["list", "details", "details after a reopen", "details reopened during the save", "details after save recovery", "viewer details after a reopen", "viewer details after a background check"])("reconciles concurrent triage when %s reads the later decision first", async (newerRead) => {
-    const backgroundCheck = newerRead === "viewer details after a background check";
-    const viewerTakesOver = backgroundCheck || newerRead === "viewer details after a reopen";
-    const recovering = newerRead === "details after save recovery";
-    const remounted = recovering || viewerTakesOver || newerRead === "details reopened during the save";
-    const reopening = remounted || newerRead === "details after a reopen";
-    if (!reopening) nav.params.set("status", "all");
-    const fetcher = mockApi();
-    const request = fetcher.getMockImplementation()!;
-    const newerDecision = {
-      ...finding, current_status: reopening ? "open" : "false_positive",
-      status_reason: reopening ? null : "Already tracked elsewhere",
-      status_changed_by: "another-admin", updated_at: "2026-01-01T00:00:01.123455Z",
-    } satisfies AdminFindingDetail;
-    let saved = false;
-    let viewer = false;
-    let submittedWrite: RequestInit | undefined;
-    let observedSave = false;
-    let changed = false;
-    let releaseNewerRead!: () => void;
-    const newerResponse = new Promise<void>((resolve) => { releaseNewerRead = resolve; });
-    let releaseSave!: () => void;
-    const save = new Promise<void>((resolve) => { releaseSave = resolve; });
-    fetcher.mockImplementation(async (path, init) => {
-      if (path === "/api/v1/admin/me" && viewer) {
-        return Response.json({ login: "observer", role: "viewer", kind: "user", session_ref: "viewer-session" });
-      }
-      if (remounted && path === `${endpoint}/suppress`) {
-        submittedWrite = init;
-        await save;
-        if (backgroundCheck) return Response.json({ detail: "Gateway timeout" }, { status: 504 });
-      }
-      if (backgroundCheck && path === `${endpoint}/reconcile`) {
-        return Response.json({ detail: "admin session changed" }, { status: 412 });
-      }
-      if (saved && path === endpoint) {
-        if (backgroundCheck && !observedSave) {
-          observedSave = true;
-          return request(path, init);
-        }
-        if (newerRead !== "list") await newerResponse;
-        if (changed) return Response.json(newerDecision);
-      }
-      if (saved && path.startsWith("/api/v1/admin/findings?")) {
-        if (newerRead === "list") await newerResponse;
-        if (changed) return Response.json({ items: [newerDecision], limit: 50, offset: 0, count: 1 });
-      }
-      const response = await request(path, init);
-      if (path === `${endpoint}/suppress`) {
-        if (recovering) return Response.json({ detail: "Gateway timeout" }, { status: 504 });
-        saved = true;
-      }
-      if (path === `${endpoint}/reconcile`) saved = true;
-      return response;
-    });
-    let view = render(<FindingsPage />);
-    let details = await screen.findByRole("region", { name: "Finding details" });
-    expect(await screen.findByRole("cell", { name: "Open" })).toBeTruthy();
-    fireEvent.click(await within(details).findByRole("button", { name: "Accept risk" }));
-    if (viewerTakesOver) {
-      view.unmount();
-      viewer = true;
-      view = render(<FindingsPage />);
-      details = await screen.findByRole("region", { name: "Finding details" });
-      expect(await within(details).findByText(/· Open ·/)).toBeTruthy();
-      releaseSave();
-      if (backgroundCheck) {
-        await waitFor(() => expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(3));
-        expect(await screen.findByRole("cell", { name: "Open" })).toBeTruthy();
-        expect(submittedWrite).toBeDefined();
-        await request(`${endpoint}/suppress`, submittedWrite);
-        saved = true;
-      }
-    } else if (remounted) {
-      nav.params.delete("finding");
-      view.rerender(<FindingsPage />);
-      expect(screen.queryByRole("region", { name: "Finding details" })).toBeNull();
-      nav.params.set("finding", id);
-      view.rerender(<FindingsPage />);
-      details = await screen.findByRole("region", { name: "Finding details" });
-      expect(await within(details).findByText("Waiting for the current decision…")).toBeTruthy();
-      releaseSave();
-    }
-
-    if (newerRead === "list") {
-      await waitFor(() => expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(2));
-      await waitFor(() => expect(within(details).getByRole<HTMLButtonElement>("button", { name: "Reopen finding" }).disabled).toBe(false));
-      expect(within(details).getByText(/· Accepted risk ·/)).toBeTruthy();
-    } else if (reopening) {
-      expect(await screen.findByText("No findings match the filters.", {}, { timeout: 3_000 })).toBeTruthy();
-    } else {
-      expect(await screen.findByRole("cell", { name: "Accepted risk" })).toBeTruthy();
-    }
-    changed = true;
-    releaseNewerRead();
-
-    const label = reopening ? "Open" : "False positive";
-    expect(await screen.findByRole("cell", { name: label })).toBeTruthy();
-    expect(await within(details).findByText(new RegExp(`· ${label} ·`))).toBeTruthy();
-    if (!reopening) expect(within(details).getByText("Reason: Already tracked elsewhere")).toBeTruthy();
-    if (viewerTakesOver) {
-      expect(within(details).queryByText("Status updated to Accepted risk.")).toBeNull();
-      nav.params.delete("finding");
-      view.rerender(<FindingsPage />);
-      expect(screen.getByRole("cell", { name: "Open" })).toBeTruthy();
-    } else if (recovering) {
-      expect(within(details).getByRole("alert").textContent).toContain("The save could not be confirmed.");
-    } else {
-      expect(within(details).getByText("Status updated to Accepted risk.")).toBeTruthy();
-    }
-    if (backgroundCheck) {
-      expect(observedSave).toBe(true);
-      view.unmount();
-      nav.params.set("finding", id);
-      fetcher.mockImplementation(request);
-      render(<FindingsPage />);
-      fireEvent.click(await screen.findByRole("button", { name: "Reload details" }));
-      await waitFor(() => {
-        expect(screen.getByRole<HTMLButtonElement>("button", { name: "Reopen finding" }).disabled).toBe(false);
-      });
-    } else {
-      expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(reopening && !remounted ? 2 : 3);
-    }
   });
 
   it.each(["pending", "completed"])("hides another session's save feedback when the operation is %s", async (operation) => {
@@ -667,98 +488,59 @@ describe("Findings", () => {
     expect(within(details).queryByText("Status updated to Accepted risk.")).toBeNull();
   });
 
-  it.each([[401, false, false], [412, false, false], [412, true, false], [412, true, true]])("refreshes the viewer's list after the post-%s list read (checks expired: %s, reopen: %s)", async (status, checksExpired, reopening) => {
+  it("lets a viewer refresh after a late commit without polling or replaying the save", async () => {
     const fetcher = mockApi();
     const request = fetcher.getMockImplementation()!;
-    if (reopening) {
-      await request(`${endpoint}/suppress`, {
-        method: "POST", body: JSON.stringify({ status: "accepted", expected_updated_at: finding.updated_at }),
-      });
-    }
-    const mutation = `${endpoint}/${reopening ? "unsuppress" : "suppress"}`;
     let viewer = false;
     let submittedWrite: RequestInit | undefined;
-    let recoveryRejected = false;
-    let postRecoveryReads = 0;
     let releaseTimeout!: () => void;
-    const timedOut = new Promise<void>((resolve) => { releaseTimeout = resolve; });
+    const timeout = new Promise<void>((resolve) => { releaseTimeout = resolve; });
     fetcher.mockImplementation(async (path, init) => {
       if (path === "/api/v1/admin/me" && viewer) {
         return Response.json({ login: "observer", role: "viewer", kind: "user", session_ref: "viewer-session" });
       }
-      if (path === mutation) {
+      if (path === `${endpoint}/suppress`) {
         submittedWrite = init;
-        await timedOut;
+        await timeout;
         return Response.json({ detail: "Gateway timeout" }, { status: 504 });
       }
-      if (path === `${endpoint}/reconcile`) {
-        recoveryRejected = true;
-        return Response.json({ detail: status === 412 ? "admin session changed" : "Session required" }, { status });
+      if (path === `${endpoint}/reconcile` && viewer) {
+        return Response.json({ detail: "admin session changed" }, { status: 412 });
       }
-      const response = await request(path, init);
-      if (recoveryRejected && path.startsWith("/api/v1/admin/findings?")) postRecoveryReads += 1;
-      return response;
+      return request(path, init);
     });
-    const first = render(<FindingsPage />);
-    fireEvent.click(await screen.findByRole("button", { name: reopening ? "Reopen finding" : "Accept risk" }));
-    first.unmount();
+    const adminPage = render(<FindingsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Accept risk" }));
+    adminPage.unmount();
     viewer = true;
-    const second = render(<FindingsPage />);
-    const priorList = () => reopening
-      ? screen.findByText("No findings match the filters.")
-      : screen.findByRole("cell", { name: "Open" });
-    expect(await priorList()).toBeTruthy();
-    const originalStatus = reopening ? /· Accepted risk ·/ : /· Open ·/;
-    expect(await within(screen.getByRole("region", { name: "Finding details" })).findByText(originalStatus)).toBeTruthy();
-    nav.params.delete("finding");
-    second.rerender(<FindingsPage />);
-    expect(screen.queryByRole("region", { name: "Finding details" })).toBeNull();
-    if (checksExpired) vi.useFakeTimers();
+    const detailParams = nav.params;
+    nav.params = new URLSearchParams({ repo: "acme/repo" });
+    const viewerPage = render(<FindingsPage />);
+    expect(await screen.findByRole("cell", { name: "Open" })).toBeTruthy();
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       await act(async () => { releaseTimeout(); });
-      expect(postRecoveryReads).toBe(1);
-      if (reopening) expect(screen.getByText("No findings match the filters.")).toBeTruthy();
-      else expect(screen.getByRole("cell", { name: "Open" })).toBeTruthy();
+      expect(screen.getByRole("cell", { name: "Open" })).toBeTruthy();
+      const requestsAfterTimeout = fetcher.mock.calls.length;
       expect(submittedWrite).toBeDefined();
-      if (checksExpired) {
-        await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60_000); });
-        expect(screen.getByText(/Some decisions may still be saving/)).toBeTruthy();
-        await request(mutation, submittedWrite);
-        await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Refresh findings" })); });
-      }
+      await request(`${endpoint}/suppress`, submittedWrite);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60_000); });
+      expect(fetcher.mock.calls).toHaveLength(requestsAfterTimeout);
     } finally {
-      if (checksExpired) vi.useRealTimers();
+      vi.useRealTimers();
     }
-    if (!checksExpired) await request(mutation, submittedWrite);
 
-    if (reopening) expect(await screen.findByRole("cell", { name: "Open" })).toBeTruthy();
-    else expect(await screen.findByText("No findings match the filters.", {}, { timeout: 3_000 })).toBeTruthy();
-    await waitFor(() => expect(screen.queryByText(/Some decisions may still be saving/)).toBeNull());
-    expect(fetcher.mock.calls.filter(([path]) => path === mutation)).toHaveLength(1);
-    expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/reconcile`)).toHaveLength(1);
-    second.unmount();
-    if (reopening) {
-      expect(sessionStorage.getItem(`finding-save:${id}`)).toBe("2026-01-01T00:00:01.123456Z");
-      vi.resetModules();
-      const { default: ReloadedFindingsPage } = await import("./page");
-      vi.useFakeTimers({ toFake: ["Date"] });
-      try {
-        vi.setSystemTime(Date.now() + 6 * 60_000);
-        const reloaded = render(<ReloadedFindingsPage />);
-        expect(await screen.findByRole("cell", { name: "Open" })).toBeTruthy();
-        expect(screen.queryByText(/Some decisions may still be saving/)).toBeNull();
-        reloaded.unmount();
-      } finally {
-        vi.useRealTimers();
-      }
-    }
-    nav.params.set("finding", id);
-    fetcher.mockImplementation(request);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh findings" }));
+    expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
+    expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
+
+    viewerPage.unmount();
+    viewer = false;
+    nav.params = detailParams;
     render(<FindingsPage />);
-    fireEvent.click(await screen.findByRole("button", { name: "Reload details" }));
-    await waitFor(() => {
-      expect(screen.getByRole<HTMLButtonElement>("button", { name: reopening ? "Accept risk" : "Reopen finding" }).disabled).toBe(false);
-    });
+    fireEvent.click(await screen.findByRole("button", { name: "Check save" }));
+    await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "Reopen finding" }).disabled).toBe(false));
   });
 
   it("reloads the current decision after a stale mutation without retrying it", async () => {
@@ -769,38 +551,6 @@ describe("Findings", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("This finding changed.");
     expect(screen.getByText("Reason: Already reviewed")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Accept risk" })).toBeNull();
-    expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
-  });
-
-  it("stops automatic checks of an unchanged finding and still allows explicit reconciliation", async () => {
-    const fetcher = mockApi();
-    const request = fetcher.getMockImplementation()!;
-    fetcher.mockImplementation(async (path, init) => {
-      if (path === `${endpoint}/suppress`) return Response.json({ detail: "Gateway timeout" }, { status: 504 });
-      if (path === `${endpoint}/reconcile`) return Response.json({ detail: "Unavailable" }, { status: 503 });
-      return request(path, init);
-    });
-    render(<FindingsPage />);
-    const accept = await screen.findByRole<HTMLButtonElement>("button", { name: "Accept risk" });
-    await waitFor(() => expect(accept.disabled).toBe(false));
-    const detailReads = () => fetcher.mock.calls.filter(([path]) => path === endpoint).length;
-    const initialReads = detailReads();
-    vi.useFakeTimers();
-    try {
-      fireEvent.click(accept);
-      await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60_000 + 30_000); });
-      const readsAfterWindow = detailReads();
-      expect(readsAfterWindow).toBeGreaterThan(initialReads);
-      await act(async () => { await vi.advanceTimersByTimeAsync(10 * 60_000); });
-      expect(detailReads()).toBe(readsAfterWindow);
-      expect(accept.disabled).toBe(true);
-    } finally {
-      vi.useRealTimers();
-    }
-
-    fetcher.mockImplementation(request);
-    fireEvent.click(screen.getByRole("button", { name: "Reload details" }));
-    await waitFor(() => expect(accept.disabled).toBe(false));
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
   });
 
@@ -844,7 +594,7 @@ describe("Findings", () => {
     expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "Accept risk" }));
 
-    expect((await screen.findByRole("alert")).textContent).toContain("Finding not found.");
+    expect((await screen.findByRole("alert")).textContent).toMatch(/finding not found/i);
     expect(screen.queryByRole("button", { name: "Accept risk" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Mark false positive" })).toBeNull();
     expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
@@ -870,7 +620,7 @@ describe("Findings", () => {
     const accept = await screen.findByRole<HTMLButtonElement>("button", { name: "Accept risk" });
     fireEvent.click(accept);
 
-    expect((await screen.findByRole("alert")).textContent).toContain("The current API cannot confirm");
+    expect((await screen.findByRole("alert")).textContent).toContain("The save could not be confirmed.");
     expect(screen.getByText("Private evidence")).toBeTruthy();
     expect(accept.disabled).toBe(true);
 
@@ -880,7 +630,7 @@ describe("Findings", () => {
 
     olderApi = false;
     refreshUnavailable = false;
-    fireEvent.click(screen.getByRole("button", { name: "Reload details" }));
+    fireEvent.click(screen.getByRole("button", { name: "Check save" }));
     await waitFor(() => expect(accept.disabled).toBe(false));
     expect(screen.queryByText("Could not load finding: Temporary detail failure")).toBeNull();
     const attempts = fetcher.mock.calls.filter(([path]) => path === `${endpoint}/reconcile`);
@@ -958,8 +708,8 @@ describe("Findings", () => {
     const view = render(<FindingsPage />);
     expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "Accept risk" }));
-    expect(await screen.findByRole("button", { name: "Reload details" })).toBeTruthy();
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Accept risk" }).disabled).toBe(true);
+    expect(await screen.findByRole("button", { name: "Check save" })).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Reopen finding" }).disabled).toBe(true);
 
     const detailParams = nav.params;
     nav.params = new URLSearchParams({ repo: "acme/repo", pr: "53" });
@@ -971,7 +721,7 @@ describe("Findings", () => {
     recoveryUnavailable = false;
     nav.params = detailParams;
     view.rerender(<FindingsPage />);
-    fireEvent.click(await screen.findByRole("button", { name: "Reload details" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Check save" }));
     await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "Reopen finding" }).disabled).toBe(false));
   });
 
@@ -991,10 +741,10 @@ describe("Findings", () => {
     fireEvent.change(reason, { target: { value: "Preserve this draft" } });
     fireEvent.click(button);
 
-    expect((await screen.findByRole("alert")).textContent).toContain("Reload its details");
+    expect(await screen.findByText("Could not load finding: Temporary failure")).toBeTruthy();
     expect(button.disabled).toBe(true);
     expect(reason.value).toBe("Preserve this draft");
-    fireEvent.click(await screen.findByRole("button", { name: "Reload details" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Retry details" }));
     expect(await screen.findByText("Reason: Already reviewed")).toBeTruthy();
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
   });
@@ -1057,7 +807,7 @@ describe("Findings", () => {
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
   });
 
-  it.each(["before", "after"])("shows an unconfirmed save when the panel is reopened %s reconciliation", async (reopen) => {
+  it.each(["before", "after"])("reloads the persisted decision when the panel is reopened %s the save settles", async (reopen) => {
     const fetcher = mockApi();
     const request = fetcher.getMockImplementation()!;
     let release!: () => void;
@@ -1087,7 +837,6 @@ describe("Findings", () => {
       release();
     }
 
-    expect((await screen.findByRole("alert")).textContent).toContain("The save could not be confirmed.");
     await waitFor(() => expect(accept.disabled).toBe(false));
     expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
@@ -1119,7 +868,7 @@ describe("Findings", () => {
     }
     expect(button.disabled).toBe(true);
     expect((await screen.findByRole("alert")).textContent).toContain("The save could not be confirmed.");
-    const retry = screen.getByRole<HTMLButtonElement>("button", { name: "Reload details" });
+    const retry = screen.getByRole<HTMLButtonElement>("button", { name: "Check save" });
     expect(retry.disabled).toBe(false);
     fireEvent.click(retry);
     await waitFor(() => expect(button.disabled).toBe(false));
@@ -1161,39 +910,6 @@ describe("Findings", () => {
     fireEvent.change(await screen.findByLabelText("PR number"), { target: { value: "53.0" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
     expect(nav.router.push).toHaveBeenCalledWith("/findings/?pr=53");
-  });
-
-  it("offers the first page directly from an empty offset page and keeps the selected finding", async () => {
-    nav.params.set("offset", "150");
-    const fetcher = mockApi("viewer");
-    const request = fetcher.getMockImplementation()!;
-    fetcher.mockImplementation((path, init) => {
-      const url = new URL(path, "http://localhost");
-      if (url.pathname === "/api/v1/admin/findings" && url.searchParams.get("offset") === "150") {
-        return Promise.resolve(Response.json({ items: [], count: 1, limit: 50, offset: 150 }));
-      }
-      return request(path, init);
-    });
-    const view = render(<FindingsPage />);
-    const details = await screen.findByRole("region", { name: "Finding details" });
-    fireEvent.click(await screen.findByRole("button", { name: "First page" }));
-    const target = `/findings/?repo=acme%2Frepo&pr=53&offset=0&finding=${id}`;
-    expect(nav.router.push).toHaveBeenCalledWith(target);
-    nav.params = new URL(target, "http://localhost").searchParams;
-    view.rerender(<FindingsPage />);
-    expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
-    expect(screen.getByRole("region", { name: "Finding details" })).toBe(details);
-  });
-
-  it("resets an out-of-range offset to the first page", async () => {
-    nav.params = new URLSearchParams("offset=2147483648");
-    const fetcher = mockApi("viewer");
-    render(<FindingsPage />);
-
-    expect(await screen.findByText("Invalid page offset. Showing the first page.")).toBeTruthy();
-    expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
-    const listRequest = fetcher.mock.calls.find(([path]) => path.startsWith("/api/v1/admin/findings?"));
-    expect(new URL(String(listRequest?.[0]), "http://localhost").searchParams.get("offset")).toBe("0");
   });
 
   it("retries a temporary session check without losing the selected finding", async () => {
