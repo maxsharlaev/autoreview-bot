@@ -131,7 +131,7 @@ export async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> 
   return res.json() as Promise<T>;
 }
 
-export async function apiPost<T>(path: string, body: unknown = {}): Promise<T> {
+export async function apiPost<T>(path: string, body: unknown = {}, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     method: "POST",
     credentials: "include",
@@ -141,6 +141,7 @@ export async function apiPost<T>(path: string, body: unknown = {}): Promise<T> {
     },
     body: JSON.stringify(body ?? {}),
     cache: "no-store",
+    signal,
   });
   if (!res.ok) throw new AdminApiError(await parseError(res), res.status);
   if (res.status === 204) return undefined as T;
@@ -164,15 +165,32 @@ export function getFindings(query: string, signal?: AbortSignal): Promise<AdminF
   return apiGet<AdminFindingList>(`/findings?${query}`, signal);
 }
 
+async function withFindingDeadline<T>(request: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort(signal?.reason);
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener("abort", cancel, { once: true });
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    return await request(controller.signal);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+
 export function getFinding(id: string, ownerId: string, signal?: AbortSignal): Promise<AdminFindingDetail> {
   const query = ownerId ? `?${new URLSearchParams({ owner_id: ownerId })}` : "";
-  return apiGet<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}${query}`, signal);
+  const path = `/findings/${encodeURIComponent(id)}${query}`;
+  return withFindingDeadline((deadline) => apiGet<AdminFindingDetail>(path, deadline), signal);
 }
 
 export function reconcileFinding(id: string, expectedUpdatedAt: string): Promise<AdminFindingDetail> {
-  return apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/reconcile`, {
-    expected_updated_at: expectedUpdatedAt,
-  });
+  return withFindingDeadline((signal) =>
+    apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/reconcile`, {
+      expected_updated_at: expectedUpdatedAt,
+    }, signal)
+  );
 }
 
 export function suppressFinding(
@@ -181,17 +199,21 @@ export function suppressFinding(
   reason: string,
   expectedUpdatedAt: string
 ): Promise<AdminFindingDetail> {
-  return apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/suppress`, {
-    status,
-    reason,
-    expected_updated_at: expectedUpdatedAt,
-  });
+  return withFindingDeadline((signal) =>
+    apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/suppress`, {
+      status,
+      reason,
+      expected_updated_at: expectedUpdatedAt,
+    }, signal)
+  );
 }
 
 export function unsuppressFinding(id: string, expectedUpdatedAt: string): Promise<AdminFindingDetail> {
-  return apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/unsuppress`, {
-    expected_updated_at: expectedUpdatedAt,
-  });
+  return withFindingDeadline((signal) =>
+    apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/unsuppress`, {
+      expected_updated_at: expectedUpdatedAt,
+    }, signal)
+  );
 }
 
 export function getSpaces(): Promise<SpaceListResponse> {

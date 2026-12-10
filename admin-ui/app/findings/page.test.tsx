@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -395,7 +395,7 @@ describe("Findings", () => {
     expect(await screen.findByText("Reason: Submitted reason")).toBeTruthy();
   });
 
-  it.each(["closing the panel", "leaving Findings"])("waits for an in-flight save after %s", async (navigation) => {
+  it.each(["closing the panel", "leaving Findings"])("shows read-only details during a save after %s", async (navigation) => {
     const fetcher = mockApi();
     const request = fetcher.getMockImplementation()!;
     let release!: () => void;
@@ -422,8 +422,9 @@ describe("Findings", () => {
     else view.rerender(<FindingsPage />);
 
     const reopened = await screen.findByRole("region", { name: "Finding details" });
-    expect(within(reopened).queryByRole("button", { name: "Accept risk" })).toBeNull();
-    expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(1);
+    expect(await within(reopened).findByText("Private evidence")).toBeTruthy();
+    expect(within(reopened).getByRole<HTMLButtonElement>("button", { name: "Accept risk" }).disabled).toBe(true);
+    expect(fetcher.mock.calls.filter(([path]) => path === endpoint)).toHaveLength(2);
     expect(await screen.findByRole("link", { name: "Hidden finding" })).toBeTruthy();
     release();
 
@@ -431,6 +432,58 @@ describe("Findings", () => {
     expect(within(reopened).getByText("Reason: Reviewed")).toBeTruthy();
     expect(await screen.findByText("No findings match the filters.")).toBeTruthy();
     expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
+  });
+
+  it("times out stalled writes and retries reconciliation without submitting the decision again", async () => {
+    const fetcher = mockApi();
+    const request = fetcher.getMockImplementation()!;
+    let reconciliationAttempts = 0;
+    fetcher.mockImplementation(async (path, init) => {
+      if (path === `${endpoint}/suppress` ||
+          (path === `${endpoint}/reconcile` && ++reconciliationAttempts === 1)) {
+        const signal = init?.signal;
+        if (!signal) throw new Error("Expected a request deadline");
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      }
+      return request(path, init);
+    });
+    render(<FindingsPage />);
+    const button = await screen.findByRole<HTMLButtonElement>("button", { name: "Accept risk" });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(button);
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(button.disabled).toBe(true);
+    expect((await screen.findByRole("alert")).textContent).toContain("The save could not be confirmed.");
+    const retry = screen.getByRole<HTMLButtonElement>("button", { name: "Reload details" });
+    expect(retry.disabled).toBe(false);
+    fireEvent.click(retry);
+    await waitFor(() => expect(button.disabled).toBe(false));
+    expect(reconciliationAttempts).toBe(2);
+    expect(fetcher.mock.calls.filter(([path]) => path === `${endpoint}/suppress`)).toHaveLength(1);
+  });
+
+  it("shows the recorded decision time in UTC", async () => {
+    const fetcher = mockApi("viewer");
+    const request = fetcher.getMockImplementation()!;
+    const decidedAt = "2026-01-02T04:05:06+03:00";
+    fetcher.mockImplementation(async (path, init) => path === endpoint
+      ? Response.json({
+        ...finding,
+        current_status: "accepted",
+        status_changed_by: "operator",
+        status_changed_at: decidedAt,
+      })
+      : request(path, init));
+    render(<FindingsPage />);
+    const time = await screen.findByText("2 Jan 2026, 01:05:06 UTC");
+    expect(time.getAttribute("datetime")).toBe(decidedAt);
+    expect(time.parentElement?.textContent).toContain("Status changed by operator");
   });
 
   it("flags an out-of-range PR filter rather than loading a wider list", async () => {

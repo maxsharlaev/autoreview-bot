@@ -34,6 +34,9 @@ const STATUSES = {
 const STATUS_FILTERS = ["open", "all", "accepted", "false_positive", "resolved", "obsolete"] as const;
 const SEVERITIES = ["P0", "P1", "P2", "P3"];
 const FINDING_ID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
+const decisionTimeFormat = new Intl.DateTimeFormat("en-GB", {
+  dateStyle: "medium", timeStyle: "medium", timeZone: "UTC",
+});
 const pendingFindingSaves = new Map<string, Promise<void>>();
 const findingSaveVersions = new Map<string, string>();
 const findingStatusChanges = new EventTarget();
@@ -108,34 +111,45 @@ function FindingDetails({
   const [actionError, setActionError] = useState("");
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
+  const [waitingForSave, setWaitingForSave] = useState(false);
   const [stale, setStale] = useState<"conflict" | "unconfirmed" | null>(null);
   const [confirmation, setConfirmation] = useState("");
   const heading = useRef<HTMLHeadingElement>(null);
 
   useEffect(() => {
     heading.current?.focus();
-    const controller = new AbortController();
-    const pending = pendingFindingSaves.get(id);
-    async function loadDetails() {
-      await pending;
-      if (controller.signal.aborted) return;
-      return getFinding(id, ownerId, controller.signal);
-    }
-    loadDetails()
-      .then((detail) => {
-        if (detail && !controller.signal.aborted) {
+    const pending = canEdit ? pendingFindingSaves.get(id) : undefined;
+    let controller = new AbortController();
+    function loadDetails(readOnly: boolean) {
+      const signal = controller.signal;
+      setLoadError("");
+      getFinding(id, ownerId, signal)
+        .then((detail) => {
+          if (signal.aborted) return;
           setFinding(detail);
-          if (canEdit && findingSaveVersion(id)) {
-            setStale("unconfirmed");
-            setActionError("The save could not be confirmed. Reload its details before trying again.");
-          }
-        }
-      })
-      .catch((error: Error) => {
+          if (readOnly) return;
+          const unconfirmed = canEdit && findingSaveVersion(id);
+          setWaitingForSave(false);
+          setStale(unconfirmed ? "unconfirmed" : null);
+          setActionError(unconfirmed ? "The save could not be confirmed. Reload its details before trying again." : "");
+        })
+        .catch((error: Error) => {
+          if (signal.aborted) return;
+          if (isSessionExpired(error)) onSessionExpired();
+          else setLoadError(error.message);
+        });
+    }
+    if (pending) {
+      setWaitingForSave(true);
+      function reloadAfterSave() {
         if (controller.signal.aborted) return;
-        if (isSessionExpired(error)) onSessionExpired();
-        else setLoadError(error.message);
-      });
+        controller.abort();
+        controller = new AbortController();
+        loadDetails(false);
+      }
+      void pending.then(reloadAfterSave, reloadAfterSave);
+    }
+    loadDetails(Boolean(pending));
     return () => controller.abort();
   }, [id, ownerId, canEdit, onSessionExpired, loadRevision]);
 
@@ -170,7 +184,7 @@ function FindingDetails({
   }
 
   function updateStatus(action: FindingSuppression | "reopen") {
-    if (!finding || stale || findingSaveVersion(id)) return;
+    if (!finding || waitingForSave || stale || findingSaveVersion(id)) return;
     runFindingOperation(() => saveStatus(action, finding.updated_at));
   }
 
@@ -205,6 +219,7 @@ function FindingDetails({
   }
 
   const suppressed = finding?.current_status === "accepted" || finding?.current_status === "false_positive";
+  const controlsDisabled = busy || waitingForSave || Boolean(stale);
 
   return (
     <section className="card finding-detail" aria-label="Finding details">
@@ -239,33 +254,41 @@ function FindingDetails({
           <p className="finding-text">{finding.evidence || "—"}</p>
           <h3>Recommendation</h3>
           <p className="finding-text">{finding.recommendation || "—"}</p>
-          {finding.status_changed_by && <p className="muted">Status changed by {finding.status_changed_by}</p>}
+          {(finding.status_changed_by || finding.status_changed_at) && (
+            <p className="muted">
+              {finding.status_changed_by ? `Status changed by ${finding.status_changed_by}` : "Status changed"}
+              {finding.status_changed_at && (
+                <> · <time dateTime={finding.status_changed_at}>{decisionTimeFormat.format(new Date(finding.status_changed_at))} UTC</time></>
+              )}
+            </p>
+          )}
           {finding.status_reason && <p className="finding-text">Reason: {finding.status_reason}</p>}
           {canEdit && (
             <div className="finding-actions">
+              {waitingForSave && !loadError && <p className="muted" role="status">Waiting for the current decision…</p>}
               {OPEN_STATUSES.includes(finding.current_status) && (
                 <>
                   <label className="field-label">
                     Reason (optional)
-                    <textarea value={reason} onChange={(event) => setReason(event.target.value)} maxLength={1000} disabled={busy} />
+                    <textarea value={reason} onChange={(event) => setReason(event.target.value)} maxLength={1000} disabled={busy || waitingForSave} />
                   </label>
                   <div className="findings-buttons">
-                    <button type="button" className="secondary" disabled={busy || Boolean(stale)} onClick={() => updateStatus("false_positive")}>
+                    <button type="button" className="secondary" disabled={controlsDisabled} onClick={() => updateStatus("false_positive")}>
                       Mark false positive
                     </button>
-                    <button type="button" className="secondary" disabled={busy || Boolean(stale)} onClick={() => updateStatus("accepted")}>
+                    <button type="button" className="secondary" disabled={controlsDisabled} onClick={() => updateStatus("accepted")}>
                       Accept risk
                     </button>
                   </div>
                 </>
               )}
               {suppressed && (
-                <button type="button" className="secondary" disabled={busy || Boolean(stale)} onClick={() => updateStatus("reopen")}>
+                <button type="button" className="secondary" disabled={controlsDisabled} onClick={() => updateStatus("reopen")}>
                   Reopen finding
                 </button>
               )}
               {stale && (
-                <button type="button" className="secondary" disabled={busy} onClick={() => runFindingOperation(() => refreshStatus(stale))}>
+                <button type="button" className="secondary" disabled={busy || waitingForSave} onClick={() => runFindingOperation(() => refreshStatus(stale))}>
                   Reload details
                 </button>
               )}
