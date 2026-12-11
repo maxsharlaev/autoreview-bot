@@ -690,9 +690,27 @@ class GitHubAppClient:
                 token=self._jwt(),
                 params={"per_page": 100, "page": page},
             )
-            batch = response.json()
-            if not batch:
-                break
+            try:
+                batch = response.json()
+            except ValueError:
+                raise GitHubError("GET app/installations -> invalid JSON body") from None
+            if not isinstance(batch, list):
+                raise GitHubError("GET app/installations -> expected a list")
+            for installation in batch:
+                if not isinstance(installation, dict):
+                    raise GitHubError("GET app/installations -> invalid installation")
+                installation_id = installation.get("id")
+                if type(installation_id) is not int or installation_id < 1:
+                    raise GitHubError("GET app/installations -> invalid installation ID")
+                account = installation.get("account")
+                if account is not None and (
+                    not isinstance(account, dict)
+                    or any(
+                        account.get(field) is not None and not isinstance(account[field], str)
+                        for field in ("login", "type")
+                    )
+                ):
+                    raise GitHubError("GET app/installations -> invalid installation account")
             installations.extend(batch)
             if len(batch) < 100:
                 break

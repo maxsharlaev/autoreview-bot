@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+import httpx
 import pytest
 from app.api.v1 import admin as admin_api
 from app.api.v1.admin import _InstallationInfo
@@ -314,6 +315,40 @@ def test_mixed_spaces_keep_pat_available_with_a_malformed_app_key() -> None:
         response = client.get("/api/v1/admin/spaces")
 
     github_request.assert_not_awaited()
+    assert response.status_code == 200
+    assert response.json() == {
+        "items": [{"id": "pat:personal", "login": "personal", "type": "PAT"}],
+        "warning": "GitHub App spaces are temporarily unavailable.",
+    }
+
+
+@pytest.mark.parametrize(
+    "app_response",
+    [
+        pytest.param(httpx.Response(200, text="<html>Proxy error</html>"), id="html"),
+        pytest.param(httpx.Response(200, json={}), id="not-a-list"),
+        pytest.param(httpx.Response(200, json=["invalid"]), id="not-an-installation"),
+        pytest.param(httpx.Response(200, json=[{"id": "invalid", "account": {"login": "acme"}}]), id="invalid-id"),
+        pytest.param(httpx.Response(200, json=[{"id": 7, "account": "acme"}]), id="invalid-account"),
+        pytest.param(httpx.Response(200, json=[{"id": 7, "account": {"login": []}}]), id="invalid-login"),
+    ],
+)
+def test_mixed_spaces_keep_pat_available_with_a_malformed_app_response(app_response: httpx.Response) -> None:
+    settings = _settings()
+    pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
+    registry = FakeOwnerRegistry({"personal": pat, "app-owner": FakeOwnerContext("app-owner")})
+
+    with (
+        patch("app.api.admin_auth.get_settings", return_value=settings),
+        patch.object(admin_api, "get_settings", return_value=settings),
+        patch.object(admin_api, "get_owner_registry", return_value=registry),
+        patch.object(admin_api.GitHubAppClient, "_jwt", return_value="test-app-jwt"),
+        patch.object(admin_api.GitHubAppClient, "_request", AsyncMock(return_value=app_response)),
+    ):
+        client = _client(FakeSession(), FakeRedis(), settings)
+        _login_as_root(client)
+        response = client.get("/api/v1/admin/spaces")
+
     assert response.status_code == 200
     assert response.json() == {
         "items": [{"id": "pat:personal", "login": "personal", "type": "PAT"}],
