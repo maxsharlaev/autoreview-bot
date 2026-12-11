@@ -278,6 +278,11 @@ def test_pat_space_lists_allowed_repos_and_opens_details() -> None:
     [
         pytest.param(httpx.Response(200, text="<html>Proxy error</html>"), id="html"),
         pytest.param(httpx.Response(200, json=[{"full_name": 123}]), id="invalid-full-name"),
+        pytest.param(httpx.Response(200, json=[{"full_name": "acme/project/extra"}]), id="extra-component"),
+        pytest.param(httpx.Response(200, json=[{"full_name": "acme/"}]), id="empty-repository"),
+        pytest.param(httpx.Response(200, json=[{"full_name": "/project"}]), id="empty-owner"),
+        pytest.param(httpx.Response(200, json=[{"full_name": "acme/.."}]), id="dot-path-component"),
+        pytest.param(httpx.Response(200, json=[{"full_name": "acme/project?query"}]), id="url-delimiter"),
     ],
 )
 def test_pat_space_returns_bad_gateway_for_malformed_repo_list(github_response: httpx.Response, query: str) -> None:
@@ -290,15 +295,17 @@ def test_pat_space_returns_bad_gateway_for_malformed_repo_list(github_response: 
         patch.object(admin_api, "get_settings", return_value=settings),
         patch.object(admin_api, "get_owner_registry", return_value=registry),
         patch.object(admin_api.GitHubAppClient, "_request", AsyncMock(return_value=github_response)) as request,
+        patch.object(admin_api, "_get_open_findings_by_severity", AsyncMock(return_value=AdminOpenFindings())),
+        patch.object(admin_api, "_get_last_run_at", AsyncMock(return_value=None)),
     ):
         client = _client(FakeSession(), FakeRedis(), settings)
         _login_as_root(client)
         response = client.get(f"/api/v1/admin/spaces/pat%3Apersonal/repos{query}")
 
+    assert response.status_code == 502, response.json()
+    assert response.json() == {"detail": "github api error"}
     request.assert_awaited_once()
     assert request.call_args.args[1].endswith("/user/repos")
-    assert response.status_code == 502
-    assert response.json() == {"detail": "github api error"}
 
 
 @pytest.mark.parametrize("query", ["", "&limit=50"])

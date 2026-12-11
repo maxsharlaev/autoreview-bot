@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -767,10 +768,15 @@ class GitHubAppClient:
             repos = response.json()
         except ValueError:
             raise GitHubError("GET user/repos -> invalid JSON body") from None
-        if not isinstance(repos, list) or any(
-            not isinstance(repo, dict) or not isinstance(repo.get("full_name"), str) for repo in repos
-        ):
+        if not isinstance(repos, list):
             raise GitHubError("GET user/repos -> unexpected body")
+        for repo in repos:
+            full_name = repo.get("full_name") if isinstance(repo, dict) else None
+            if not isinstance(full_name, str):
+                raise GitHubError("GET user/repos -> invalid repository name")
+            owner, _, name = full_name.partition("/")
+            if any(part in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in (owner, name)):
+                raise GitHubError("GET user/repos -> invalid repository name")
         return repos, "next" in response.links, None
 
     async def list_pat_repos(self) -> list[dict[str, Any]]:
