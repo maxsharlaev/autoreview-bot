@@ -506,7 +506,7 @@ def test_mixed_spaces_keep_pat_available(app_available: bool) -> None:
     pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
     registry = FakeOwnerRegistry({"personal": pat, "app-owner": FakeOwnerContext("app-owner")})
     installations = _make_installations([(7, "acme", "Organization", "app-owner")])
-    app_error = admin_api._EnumerationError(12345, "app-owner", admin_api.GitHubError("unavailable"))
+    app_error = admin_api._EnumerationError("unavailable")
     enumerate_installations = AsyncMock(return_value=installations, side_effect=None if app_available else app_error)
 
     with (
@@ -540,21 +540,21 @@ def test_mixed_spaces_keep_pat_available_when_app_enumeration_times_out() -> Non
     registry = FakeOwnerRegistry({pat.id: pat, "app-owner": FakeOwnerContext("app-owner")})
     cancelled = False
 
-    async def slow_enumeration(_redis: FakeRedis) -> tuple[list[_InstallationInfo], dict[int, str]]:
+    async def slow_enumeration(_client) -> list[dict]:
         nonlocal cancelled
         try:
             await asyncio.sleep(0.1)
         except asyncio.CancelledError:
             cancelled = True
             raise
-        return _make_installations([(7, "acme", "Organization", "app-owner")])
+        return [{"id": 7, "account": {"login": "acme", "type": "Organization"}}]
 
     with (
         patch("app.api.admin_auth.get_settings", return_value=settings),
         patch.object(admin_api, "get_settings", return_value=settings),
         patch.object(admin_api, "get_owner_registry", return_value=registry),
         patch.object(admin_api, "_APP_SPACE_ENUMERATION_TIMEOUT", 0.01),
-        patch.object(admin_api, "_enumerate_all_installations", slow_enumeration),
+        patch.object(admin_api.GitHubAppClient, "list_app_installations", slow_enumeration),
     ):
         client = _client(FakeSession(), FakeRedis(), settings)
         _login_as_root(client)
@@ -566,6 +566,53 @@ def test_mixed_spaces_keep_pat_available_when_app_enumeration_times_out() -> Non
         "warning": "GitHub App spaces are temporarily unavailable.",
     }
     assert cancelled
+
+
+@pytest.mark.parametrize("slow_first", [False, True])
+def test_slow_app_does_not_hide_working_installation_or_block_its_repositories(slow_first: bool) -> None:
+    settings = _settings()
+    pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
+    apps = [("fast", FakeOwnerContext("fast", app_id=1001)), ("slow", FakeOwnerContext("slow", app_id=1002))]
+    if slow_first:
+        apps.reverse()
+    registry = FakeOwnerRegistry(dict([*apps, (pat.id, pat)]))
+    slow_cancellations = 0
+
+    async def list_installations(client) -> list[dict]:
+        nonlocal slow_cancellations
+        if client.owner_id == "slow":
+            try:
+                await asyncio.sleep(0.2)
+            except asyncio.CancelledError:
+                slow_cancellations += 1
+                raise
+            return []
+        return [{"id": 7, "account": {"login": "acme", "type": "Organization"}}]
+
+    with (
+        patch("app.api.admin_auth.get_settings", return_value=settings),
+        patch.object(admin_api, "get_settings", return_value=settings),
+        patch.object(admin_api, "get_owner_registry", return_value=registry),
+        patch.object(registry, "resolve", return_value=SimpleNamespace(owner_id="fast", rejected=lambda: False)),
+        patch.object(admin_api, "_APP_SPACE_ENUMERATION_TIMEOUT", 0.05),
+        patch.object(admin_api.GitHubAppClient, "list_app_installations", list_installations),
+        patch.object(admin_api.GitHubAppClient, "list_installation_repos_page", AsyncMock(return_value=([], False, 0))),
+        patch.object(admin_api.GitHubAppClient, "list_open_pulls_page", AsyncMock(return_value=([], False))),
+    ):
+        session = FakeSession()
+        client = _client(session, FakeRedis(), settings)
+        _login_as_root(client)
+        spaces = client.get("/api/v1/admin/repository-spaces")
+        repos = client.get("/api/v1/admin/spaces/7/repos?limit=50")
+        with patch.object(session, "execute", AsyncMock(return_value=FakeResult(scalar=0))):
+            detail = client.get("/api/v1/admin/repos/acme/repo?installation_id=7&pr_limit=50")
+
+    assert spaces.status_code == 200
+    assert [item["id"] for item in spaces.json()["items"]] == [7, "pat:personal"]
+    assert spaces.json()["warning"] == "Some GitHub App spaces are temporarily unavailable."
+    assert repos.status_code == 200
+    assert detail.status_code == 200
+    assert slow_cancellations == 3
 
 
 def test_mixed_spaces_keep_pat_available_with_a_malformed_app_key() -> None:
@@ -900,11 +947,10 @@ def test_spaces_enumeration_error_returns_502() -> None:
     redis = FakeRedis()
     settings = _settings()
 
-    from app.adapters.github import GitHubError
     from app.api.v1.admin import _EnumerationError
 
     registry = FakeOwnerRegistry()
-    enum_error = _EnumerationError(12345, "default", GitHubError("test error", status_code=500))
+    enum_error = _EnumerationError("test error")
 
     with (
         patch("app.api.admin_auth.get_settings", return_value=settings),
@@ -925,11 +971,10 @@ def test_space_repos_enumeration_error_returns_502() -> None:
     redis = FakeRedis()
     settings = _settings()
 
-    from app.adapters.github import GitHubError
     from app.api.v1.admin import _EnumerationError
 
     registry = FakeOwnerRegistry()
-    enum_error = _EnumerationError(12345, "default", GitHubError("test error", status_code=500))
+    enum_error = _EnumerationError("test error")
 
     with (
         patch("app.api.admin_auth.get_settings", return_value=settings),
