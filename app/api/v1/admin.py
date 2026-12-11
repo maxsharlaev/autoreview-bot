@@ -31,12 +31,14 @@ from app.api.v1.admin_schemas import (
     AdminMeResponse,
     AdminOpenFindings,
     AdminPasswordResetRequest,
+    AdminPatSpaceItem,
     AdminQueueResponse,
     AdminRepoDetailResponse,
     AdminRepoFindingItem,
     AdminRepoItem,
     AdminRepoListResponse,
     AdminRepoPRItem,
+    AdminRepositorySpaceListResponse,
     AdminRunItem,
     AdminRunListResponse,
     AdminSpaceItem,
@@ -856,33 +858,53 @@ def _has_app_backed_owners() -> bool:
     return False
 
 
-@router.get("/spaces", response_model=AdminSpaceListResponse, response_model_exclude_none=True)
+async def _list_app_spaces() -> list[AdminSpaceItem]:
+    try:
+        installations, _ = await _enumerate_all_installations()
+    except _EnumerationError as exc:
+        logger.warning("Failed to enumerate installations: %s", exc)
+        raise HTTPException(status_code=502, detail="github api error") from None
+    return [AdminSpaceItem(id=inst.id, login=inst.login, type=inst.acc_type) for inst in installations]
+
+
+@router.get("/spaces", response_model=AdminSpaceListResponse)
 async def list_spaces(
     _: AdminPrincipalDep,
 ) -> AdminSpaceListResponse:
+    """List GitHub installations accessible to the bot across all App-backed owners."""
+    if not get_owner_registry().owners:
+        raise HTTPException(status_code=503, detail="no owner configured")
+    if not _has_app_backed_owners():
+        raise HTTPException(status_code=503, detail="no app-backed owners configured")
+    return AdminSpaceListResponse(items=await _list_app_spaces())
+
+
+@router.get("/repository-spaces", response_model=AdminRepositorySpaceListResponse, response_model_exclude_none=True)
+async def list_repository_spaces(
+    _: AdminPrincipalDep,
+) -> AdminRepositorySpaceListResponse:
     """List GitHub installations and configured PAT owners."""
     registry = get_owner_registry()
     if not registry.owners:
         raise HTTPException(status_code=503, detail="no owner configured")
 
     pat_spaces = [
-        AdminSpaceItem(id=f"pat:{owner_id}", login=owner_id, type="PAT")
+        AdminPatSpaceItem(id=f"pat:{owner_id}", login=owner_id, type="PAT")
         for owner_id, ctx in registry.owners.items()
         if ctx.github.kind == "pat"
     ]
     if not _has_app_backed_owners():
-        return AdminSpaceListResponse(items=pat_spaces)
+        return AdminRepositorySpaceListResponse(items=pat_spaces)
 
     try:
-        installations, _ = await _enumerate_all_installations()
-    except _EnumerationError as exc:
-        logger.warning("Failed to enumerate installations: %s", exc)
-        if pat_spaces:
-            return AdminSpaceListResponse(items=pat_spaces, warning="GitHub App spaces are temporarily unavailable.")
-        raise HTTPException(status_code=502, detail="github api error") from None
-
-    items = [AdminSpaceItem(id=inst.id, login=inst.login, type=inst.acc_type) for inst in installations]
-    return AdminSpaceListResponse(items=items + pat_spaces)
+        app_spaces = await _list_app_spaces()
+    except HTTPException as exc:
+        if exc.status_code != 502 or not pat_spaces:
+            raise
+        return AdminRepositorySpaceListResponse(
+            items=pat_spaces, warning="GitHub App spaces are temporarily unavailable."
+        )
+    return AdminRepositorySpaceListResponse(items=[*app_spaces, *pat_spaces])
 
 
 def _owner_id_filter_set(owner_id: str) -> set[str]:

@@ -130,7 +130,7 @@ export function logout(): Promise<void> {
 }
 
 export function getSpaces(): Promise<SpaceListResponse> {
-  return apiGet<SpaceListResponse>("/spaces");
+  return apiGet<SpaceListResponse>("/repository-spaces");
 }
 
 export function getSpaceRepos(

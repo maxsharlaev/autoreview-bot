@@ -1,9 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { getRepoDetail, getSpaceRepos } from "./api";
+import { getRepoDetail, getSpaceRepos, getSpaces } from "./api";
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+it("loads the PAT-capable repository spaces endpoint", async () => {
+  const fetchMock = vi.fn(async (_url: string) => Response.json({ items: [] }));
+  vi.stubGlobal("fetch", fetchMock);
+
+  await getSpaces();
+
+  expect(fetchMock.mock.calls[0][0]).toMatch(/\/repository-spaces$/);
 });
 
 describe("getRepoDetail", () => {

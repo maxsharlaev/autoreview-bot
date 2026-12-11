@@ -238,7 +238,7 @@ def test_pat_space_lists_allowed_repos_and_opens_details() -> None:
     ):
         client = _client(session, redis, settings)
         _login_as_root(client)
-        response = client.get("/api/v1/admin/spaces")
+        response = client.get("/api/v1/admin/repository-spaces")
         assert response.status_code == 200
         assert response.json() == {
             "items": [
@@ -365,7 +365,14 @@ def test_mixed_spaces_keep_pat_available(app_available: bool) -> None:
     ):
         client = _client(FakeSession(), FakeRedis(), settings)
         _login_as_root(client)
-        response = client.get("/api/v1/admin/spaces")
+        legacy = client.get("/api/v1/admin/spaces")
+        if app_available:
+            assert legacy.status_code == 200
+            assert legacy.json() == {"items": [{"id": 7, "login": "acme", "type": "Organization"}]}
+        else:
+            assert legacy.status_code == 502
+            assert legacy.json() == {"detail": "github api error"}
+        response = client.get("/api/v1/admin/repository-spaces")
 
     assert response.status_code == 200
     pat_item = {"id": "pat:personal", "login": "personal", "type": "PAT"}
@@ -388,7 +395,7 @@ def test_mixed_spaces_keep_pat_available_with_a_malformed_app_key() -> None:
     ):
         client = _client(FakeSession(), FakeRedis(), settings)
         _login_as_root(client)
-        response = client.get("/api/v1/admin/spaces")
+        response = client.get("/api/v1/admin/repository-spaces")
 
     github_request.assert_not_awaited()
     assert response.status_code == 200
@@ -423,7 +430,7 @@ def test_mixed_spaces_keep_pat_available_with_a_malformed_app_response(app_respo
     ):
         client = _client(FakeSession(), FakeRedis(), settings)
         _login_as_root(client)
-        response = client.get("/api/v1/admin/spaces")
+        response = client.get("/api/v1/admin/repository-spaces")
 
     assert response.status_code == 200
     assert response.json() == {
@@ -459,7 +466,7 @@ def test_mixed_spaces_keep_pat_available_when_app_response_cannot_be_decoded() -
     ):
         client = _client(FakeSession(), FakeRedis(), settings)
         _login_as_root(client)
-        response = client.get("/api/v1/admin/spaces")
+        response = client.get("/api/v1/admin/repository-spaces")
 
     assert response.status_code == 200
     assert response.json() == {
