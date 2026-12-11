@@ -7,17 +7,16 @@ import logging
 import re
 import secrets
 import uuid
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
+from arq.jobs import Job, JobStatus
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
-from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import func, select, tuple_, update
+from sqlalchemy import func, or_, select, tuple_, update
 from sqlalchemy.orm import selectinload
 
 from app.adapters.github import GitHubAppClient, GitHubError
@@ -42,6 +41,8 @@ from app.api.v1.admin_schemas import (
     AdminRepoItem,
     AdminRepoListResponse,
     AdminRepoPRItem,
+    AdminRepositoryRefreshRequest,
+    AdminRepositoryRefreshResponse,
     AdminRepositorySpaceListResponse,
     AdminRunItem,
     AdminRunListResponse,
@@ -54,8 +55,16 @@ from app.api.v1.admin_schemas import (
 )
 from app.config import get_settings
 from app.metrics import ops_snapshot
-from app.models import LEGACY_OWNER_ID, AdminUser, Finding, PullRequest, Repository, ReviewRun
-from app.owners.context import OwnerContext
+from app.models import (
+    LEGACY_OWNER_ID,
+    AdminUser,
+    Finding,
+    PullRequest,
+    Repository,
+    RepositoryCatalogEntry,
+    RepositorySpace,
+    ReviewRun,
+)
 from app.owners.registry import get_owner_registry
 from app.services.admin_passwords import (
     MIN_ADMIN_PASSWORD_LENGTH,
@@ -63,7 +72,6 @@ from app.services.admin_passwords import (
     averify_password,
     password_too_short,
 )
-from app.services.admin_repository_cache import RepositoryCache, invalidate_repository_cache, signal_repository_change
 from app.services.admin_root_crypto import get_root_credentials
 from app.services.admin_sessions import (
     check_and_bump_rate_limit,
@@ -78,6 +86,7 @@ from app.services.admin_user_ops import (
     update_user_atomic,
 )
 from app.services.finding_status import FINDING_STATUS_OPEN, SUPPRESSED_FINDING_STATUSES
+from app.services.repository_catalog import REFRESH_JOB_PREFIX, SYNC_JOB
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -100,9 +109,6 @@ def mount_admin_api(app: FastAPI) -> None:
 
 _MAX_LIMIT = 100
 _DEFAULT_LIMIT = 50
-_PRESENCE_CONCURRENCY = 8
-_APP_SPACE_ENUMERATION_TIMEOUT = 10.0
-_PAT_REPOSITORY_PAGE_TIMEOUT = 10.0
 _GENERIC_AUTH_ERROR = "invalid credentials"
 _DUMMY_HASH = "$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 _RATE_LIMIT_ERROR = "too many attempts"
@@ -890,188 +896,76 @@ async def get_queue(
     return AdminQueueResponse.model_validate(snap)
 
 
-@dataclass
-class _InstallationInfo:
-    """Installation info with owning context for multi-owner support."""
-
-    id: int
-    login: str
-    acc_type: str
-    owner_id: str
-
-
-class _EnumerationError(Exception):
-    """The installation list is incomplete."""
-
-    def __init__(
-        self, message: str, *, installations: list[_InstallationInfo] | None = None, timed_out: bool = False
-    ) -> None:
-        super().__init__(message)
-        self.installations = installations or []
-        self.timed_out = timed_out
-
-
-async def _app_installations(redis: Redis, owner_id: str, ctx: OwnerContext) -> list[_InstallationInfo]:
-    gh_client = GitHubAppClient.from_credentials(ctx.github, owner_id=owner_id)
-    cache = RepositoryCache(redis, ctx.github, owner_id)
-    try:
-        response = await cache.fetch(("installations",), gh_client.list_app_installations)
-    except GitHubError as exc:
-        raise _EnumerationError(
-            f"Failed to enumerate installations for app {ctx.github.app_id} (owner {owner_id})"
-        ) from exc
-
-    installations = []
-    for item in response:
-        account = item.get("account") or {}
-        if login := account.get("login"):
-            acc_type = account.get("type")
-            installations.append(
-                _InstallationInfo(
-                    id=item["id"],
-                    login=login,
-                    acc_type=acc_type if acc_type in ("User", "Organization") else "User",
-                    owner_id=owner_id,
-                )
-            )
-    return installations
-
-
-async def _enumerate_all_installations(
-    redis: Redis, *, timeout: float | None = None, installation_id: int | None = None, partial: bool = False
-) -> tuple[list[_InstallationInfo], dict[int, str]]:
-    """Discover Apps independently, returning early when the requested installation is found."""
-    apps: dict[int, tuple[str, OwnerContext]] = {}
-    for owner_id, ctx in get_owner_registry().owners.items():
-        if ctx.github.kind == "app" and ctx.github.app_id:
-            apps.setdefault(ctx.github.app_id, (owner_id, ctx))
-
-    tasks = [asyncio.create_task(_app_installations(redis, owner_id, ctx)) for owner_id, ctx in apps.values()]
-    timed_out = False
-    try:
-        async with asyncio.timeout(timeout):
-            for completed in asyncio.as_completed(tasks):
-                try:
-                    installations = await completed
-                except _EnumerationError:
-                    if installation_id is None and not partial:
-                        raise
-                    continue
-                if installation_id is not None:
-                    for inst in installations:
-                        if inst.id == installation_id:
-                            return [inst], {inst.id: inst.owner_id}
-    except TimeoutError:
-        timed_out = True
-    finally:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    installations_by_id: dict[int, _InstallationInfo] = {}
-    error = "GitHub App installation enumeration timed out" if timed_out else None
-    for result in results:
-        if isinstance(result, _EnumerationError):
-            error = error or str(result)
-        elif isinstance(result, asyncio.CancelledError) and timed_out:
-            continue
-        elif isinstance(result, BaseException):
-            raise result
-        else:
-            for inst in result:
-                installations_by_id.setdefault(inst.id, inst)
-    installations = list(installations_by_id.values())
-    if error:
-        raise _EnumerationError(error, installations=installations, timed_out=timed_out)
-    return installations, {inst.id: inst.owner_id for inst in installations}
-
-
-def _has_app_backed_owners() -> bool:
-    """Check if any owner has App credentials configured."""
+def _catalog_spaces():
     registry = get_owner_registry()
-    for ctx in registry.owners.values():
-        if ctx.github.kind == "app" and ctx.github.app_id:
-            return True
-    return False
+    owner_ids = [owner_id for owner_id in registry.owners if not registry.is_disabled(owner_id)]
+    return select(RepositorySpace).where(RepositorySpace.active.is_(True), RepositorySpace.owner_id.in_(owner_ids))
 
 
-def _app_spaces(installations: list[_InstallationInfo]) -> list[AdminSpaceItem]:
-    return [AdminSpaceItem(id=inst.id, login=inst.login, type=inst.acc_type) for inst in installations]
+def _catalog_space_item(space: RepositorySpace) -> AdminSpaceItem | AdminPatSpaceItem:
+    if space.kind == "PAT":
+        return AdminPatSpaceItem(id=space.id, login=space.login, type="PAT", synced_at=space.synced_at)
+    return AdminSpaceItem(id=int(space.id), login=space.login, type=space.kind, synced_at=space.synced_at)
 
 
-@router.get("/spaces", response_model=AdminSpaceListResponse)
-async def list_spaces(
-    request: Request,
-    _: AdminPrincipalDep,
-) -> AdminSpaceListResponse:
-    """List GitHub installations accessible to the bot across all App-backed owners."""
-    if not get_owner_registry().owners:
-        raise HTTPException(status_code=503, detail="no owner configured")
-    if not _has_app_backed_owners():
-        raise HTTPException(status_code=503, detail="no app-backed owners configured")
-    try:
-        installations, _ = await _enumerate_all_installations(get_redis(request))
-    except _EnumerationError as exc:
-        logger.warning("Failed to enumerate installations: %s", exc)
-        raise HTTPException(status_code=502, detail="github api error") from None
-    return AdminSpaceListResponse(items=_app_spaces(installations))
+@router.get("/spaces", response_model=AdminSpaceListResponse, response_model_exclude_none=True)
+async def list_spaces(session: SessionDep, _: AdminPrincipalDep) -> AdminSpaceListResponse:
+    spaces = await session.scalars(
+        _catalog_spaces().where(RepositorySpace.app_id.is_not(None)).order_by(RepositorySpace.id)
+    )
+    return AdminSpaceListResponse(
+        items=[
+            AdminSpaceItem(id=int(space.id), login=space.login, type=space.kind, synced_at=space.synced_at)
+            for space in spaces
+        ]
+    )
 
 
 @router.get("/repository-spaces", response_model=AdminRepositorySpaceListResponse, response_model_exclude_none=True)
 async def list_repository_spaces(
-    request: Request,
+    session: SessionDep,
     _: AdminPrincipalDep,
-    wait_for_apps: bool = False,
     installation_id: Annotated[int | None, Query(ge=1)] = None,
 ) -> AdminRepositorySpaceListResponse:
-    """List GitHub installations and configured PAT owners."""
-    registry = get_owner_registry()
-    if not registry.owners:
-        raise HTTPException(status_code=503, detail="no owner configured")
-
-    pat_spaces = [
-        AdminPatSpaceItem(id=f"pat:{owner_id}", login=owner_id, type="PAT")
-        for owner_id, ctx in registry.owners.items()
-        if ctx.github.kind == "pat"
-    ]
-    if not _has_app_backed_owners():
-        return AdminRepositorySpaceListResponse(items=pat_spaces)
-
-    try:
-        installations, _ = await _enumerate_all_installations(
-            get_redis(request),
-            timeout=_APP_SPACE_ENUMERATION_TIMEOUT
-            if pat_spaces and not wait_for_apps and installation_id is None
-            else None,
-            installation_id=installation_id,
-            partial=bool(pat_spaces),
-        )
-    except _EnumerationError as exc:
-        logger.warning("Failed to enumerate installations: %s", exc)
-        if not pat_spaces:
-            raise HTTPException(status_code=502, detail="github api error") from None
-        warning = (
-            "Some GitHub App spaces are temporarily unavailable."
-            if exc.installations
-            else "GitHub App spaces are temporarily unavailable."
-        )
-        return AdminRepositorySpaceListResponse(
-            items=[*_app_spaces(exc.installations), *pat_spaces],
-            warning=warning,
-            app_lookup_pending=True if exc.timed_out and not wait_for_apps else None,
-        )
-    return AdminRepositorySpaceListResponse(items=[*_app_spaces(installations), *pat_spaces])
+    query = _catalog_spaces().order_by(RepositorySpace.login, RepositorySpace.id)
+    if installation_id is not None:
+        query = query.where(RepositorySpace.id == str(installation_id))
+    spaces = await session.scalars(query)
+    return AdminRepositorySpaceListResponse(items=[_catalog_space_item(space) for space in spaces])
 
 
-@router.post("/repository-spaces/refresh", status_code=204)
-async def refresh_repository_spaces(request: Request, principal: AdminPrincipalDep, _: JsonContentType) -> Response:
+@router.post("/repository-spaces/refresh", status_code=202, response_model=AdminRepositoryRefreshResponse)
+async def refresh_repository_spaces(
+    body: AdminRepositoryRefreshRequest, request: Request, principal: AdminPrincipalDep, _: JsonContentType
+) -> AdminRepositoryRefreshResponse:
     _admin_only(principal)
+    refresh_id = uuid.uuid4()
     try:
-        await invalidate_repository_cache(get_redis(request))
+        async with asyncio.timeout(2):
+            await get_redis(request).enqueue_job(SYNC_JOB, body.space_ids, _job_id=f"{REFRESH_JOB_PREFIX}{refresh_id}")
     except (RedisError, TimeoutError):
-        raise HTTPException(status_code=503, detail="repository cache unavailable") from None
-    return Response(status_code=204)
+        raise HTTPException(status_code=503, detail="repository refresh queue unavailable") from None
+    return AdminRepositoryRefreshResponse(id=refresh_id, status="pending")
+
+
+@router.get("/repository-spaces/refresh/{refresh_id}", response_model=AdminRepositoryRefreshResponse)
+async def repository_refresh_status(
+    refresh_id: uuid.UUID, request: Request, principal: AdminPrincipalDep
+) -> AdminRepositoryRefreshResponse:
+    _admin_only(principal)
+    job = Job(f"{REFRESH_JOB_PREFIX}{refresh_id}", get_redis(request))
+    try:
+        async with asyncio.timeout(2):
+            result = await job.result_info()
+            if result is not None:
+                status = ("complete" if result.result else "partial") if result.success else "failed"
+            elif await job.status() == JobStatus.not_found:
+                raise HTTPException(status_code=404, detail="repository refresh not found")
+            else:
+                status = "pending"
+    except (RedisError, TimeoutError):
+        raise HTTPException(status_code=503, detail="repository refresh queue unavailable") from None
+    return AdminRepositoryRefreshResponse(id=refresh_id, status=status)
 
 
 def _owner_id_filter_set(owner_id: str) -> set[str]:
@@ -1137,234 +1031,84 @@ async def _get_last_run_at(session: Any, full_name: str, owner_id: str | None = 
     return result.scalar_one_or_none()
 
 
-def _repository_access_denied(error: GitHubError) -> bool:
-    if error.status_code == 404:
-        return True
-    return error.status_code == 403 and "resource not accessible by " in str(error).lower()
-
-
-async def _open_pull_presence(
-    client: GitHubAppClient, cache: RepositoryCache, full_names: list[str], *, deadline: float | None = None
-) -> tuple[dict[str, bool | None], set[str]]:
-    """Whether each repository has an open pull request. One REST call per name, no later pages."""
-    semaphore = asyncio.Semaphore(_PRESENCE_CONCURRENCY)
-    presence: dict[str, bool | None] = {}
-    denied: set[str] = set()
-
-    async def probe(full_name: str) -> None:
-        owner, repo = full_name.split("/", 1)
-        async with semaphore:
-            try:
-                presence[full_name] = await cache.fetch(
-                    ("has-open-pull",), lambda: client.has_open_pull(owner, repo), repository=full_name
-                )
-            except GitHubError as exc:
-                if _repository_access_denied(exc):
-                    denied.add(full_name)
-                    return
-                logger.warning("open PR presence probe failed for %s", full_name)
-                presence[full_name] = None
-
-    try:
-        async with asyncio.timeout_at(deadline):
-            await asyncio.gather(*(probe(full_name) for full_name in full_names))
-    except TimeoutError:
-        if deadline is None:
-            raise
-        logger.warning(
-            "Open PR presence probes timed out after %d of %d repositories",
-            len(presence) + len(denied),
-            len(full_names),
-        )
-    return presence, denied
-
-
-async def _open_pull_counts(
-    client: GitHubAppClient, cache: RepositoryCache, full_names: list[str]
-) -> tuple[dict[str, int | None], set[str]]:
-    """Exact open-pull counts. One full listing per repository, for the unpaged contract."""
-    semaphore = asyncio.Semaphore(_PRESENCE_CONCURRENCY)
-    counts: dict[str, int | None] = {}
-    denied: set[str] = set()
-
-    async def fetch(full_name: str) -> None:
-        owner, repo = full_name.split("/", 1)
-
-        async def count() -> int:
-            return len(await client.list_open_pulls(owner, repo))
-
-        async with semaphore:
-            try:
-                counts[full_name] = await cache.fetch(("open-pull-count",), count, repository=full_name)
-            except GitHubError as exc:
-                if _repository_access_denied(exc):
-                    denied.add(full_name)
-                    return
-                logger.warning("open PR count failed for %s", full_name)
-                counts[full_name] = None
-
-    await asyncio.gather(*(fetch(full_name) for full_name in full_names))
-    return counts, denied
-
-
 @router.get("/spaces/{installation_id}/repos", response_model=AdminRepoListResponse)
 async def list_space_repos(
     installation_id: int,
-    request: Request,
     session: SessionDep,
     _: AdminPrincipalDep,
     hide_empty_prs: Annotated[bool, Query()] = True,
     limit: Annotated[int | None, Query(ge=1, le=_MAX_LIMIT)] = None,
-    offset: Annotated[int | None, Query(ge=0)] = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> AdminRepoListResponse:
-    """List repositories in a GitHub App installation."""
-    return await _list_space_repositories(
-        get_redis(request), session, hide_empty_prs, limit, offset, installation_id=installation_id
-    )
+    return await _list_catalog_repositories(session, [str(installation_id)], hide_empty_prs, limit, offset)
 
 
 @router.get("/repository-spaces/{space_id}/repos", response_model=AdminRepoListResponse)
 async def list_pat_space_repos(
     space_id: str,
-    request: Request,
     session: SessionDep,
     _: AdminPrincipalDep,
     hide_empty_prs: Annotated[bool, Query()] = True,
     limit: Annotated[int, Query(ge=1, le=_MAX_LIMIT)] = _DEFAULT_LIMIT,
-    offset: Annotated[int | None, Query(ge=0)] = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> AdminRepoListResponse:
-    """List repositories in a PAT space such as pat:example."""
     if not space_id.startswith("pat:"):
         raise HTTPException(status_code=422, detail="invalid PAT space ID")
-    return await _list_space_repositories(
-        get_redis(request), session, hide_empty_prs, limit, offset, pat_owner_id=space_id.removeprefix("pat:")
-    )
+    return await _list_catalog_repositories(session, [space_id], hide_empty_prs, limit, offset)
 
 
-async def _list_space_repositories(
-    redis: Redis,
+@router.get("/repositories", response_model=AdminRepoListResponse)
+async def list_catalog_repositories(
     session: SessionDep,
-    hide_empty_prs: bool,
-    limit: int | None,
-    offset: int | None,
-    *,
-    installation_id: int | None = None,
-    pat_owner_id: str | None = None,
+    _: AdminPrincipalDep,
+    space: Annotated[list[str] | None, Query()] = None,
+    hide_empty_prs: Annotated[bool, Query()] = True,
+    limit: Annotated[int, Query(ge=1, le=_MAX_LIMIT)] = _DEFAULT_LIMIT,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> AdminRepoListResponse:
-    registry = get_owner_registry()
-    if not registry.owners:
-        raise HTTPException(status_code=503, detail="no owner configured")
+    return await _list_catalog_repositories(session, space, hide_empty_prs, limit, offset)
 
-    if pat_owner_id is not None:
-        space_owner_id = pat_owner_id
-        space_owner_ctx = registry.get(space_owner_id)
-        if space_owner_ctx is None or space_owner_ctx.github.kind != "pat":
+
+async def _list_catalog_repositories(
+    session: SessionDep, space_ids: list[str] | None, hide_empty_prs: bool, limit: int | None, offset: int
+) -> AdminRepoListResponse:
+    if offset and (limit is None or offset % limit):
+        raise HTTPException(status_code=422, detail="offset must be a multiple of limit")
+    spaces = _catalog_spaces().with_only_columns(RepositorySpace.id)
+    if space_ids:
+        spaces = spaces.where(RepositorySpace.id.in_(space_ids))
+        if not await session.scalar(select(func.count()).select_from(spaces.subquery())):
             raise HTTPException(status_code=404, detail="space not found")
-    else:
-        assert installation_id is not None
-        if not _has_app_backed_owners():
-            raise HTTPException(status_code=503, detail="no app-backed owners configured")
-        try:
-            _, installation_to_owner = await _enumerate_all_installations(redis, installation_id=installation_id)
-        except _EnumerationError as exc:
-            logger.warning("Failed to enumerate installations: %s", exc)
-            raise HTTPException(status_code=502, detail="github api error") from None
-        space_owner_id = installation_to_owner.get(installation_id)
-        if space_owner_id is None:
-            raise HTTPException(status_code=404, detail="space not found")
-        space_owner_ctx = registry.get(space_owner_id)
-        if space_owner_ctx is None:
-            raise HTTPException(status_code=503, detail="owner not configured")
+    query = select(
+        RepositoryCatalogEntry.space_id,
+        RepositoryCatalogEntry.full_name,
+        RepositoryCatalogEntry.owner_id,
+        RepositoryCatalogEntry.open_pr_count,
+    ).where(RepositoryCatalogEntry.active.is_(True), RepositoryCatalogEntry.space_id.in_(spaces))
+    if hide_empty_prs:
+        count = RepositoryCatalogEntry.open_pr_count
+        query = query.where(or_(count.is_(None), count > 0))
 
-    gh_client = GitHubAppClient.from_credentials(
-        space_owner_ctx.github, owner_id=space_owner_id, installation_id=installation_id
-    )
-    cache = RepositoryCache(redis, space_owner_ctx.github, space_owner_id, installation_id)
-    if limit is None:
-        if offset not in (None, 0):
-            raise HTTPException(status_code=422, detail="limit is required when offset is set")
-    else:
-        offset = 0 if offset is None else offset
-        if offset % limit != 0:
-            raise HTTPException(status_code=422, detail="offset must be a multiple of limit")
-
-    deadline = asyncio.get_running_loop().time() + _PAT_REPOSITORY_PAGE_TIMEOUT if pat_owner_id is not None else None
-    try:
-        if limit is None:
-            assert installation_id is not None
-            repos = await cache.fetch(("repositories",), lambda: gh_client.list_installation_repos(installation_id))
-            has_next = False
-            total_count: int | None = len(repos)
-            response_limit = len(repos)
-            response_offset = 0
-        else:
-            page = (offset // limit) + 1
-            if installation_id is None:
-                async with asyncio.timeout_at(deadline):
-                    repos, has_next, total_count = await cache.fetch(
-                        ("repositories", page, limit), lambda: gh_client.list_pat_repos_page(page=page, per_page=limit)
-                    )
-            else:
-                repos, has_next, total_count = await cache.fetch(
-                    ("repositories", page, limit),
-                    lambda: gh_client.list_installation_repos_page(installation_id, page=page, per_page=limit),
-                )
-            response_limit = limit
-            response_offset = offset
-    except TimeoutError:
-        logger.warning("PAT repository page timed out for %s", pat_owner_id)
-        raise HTTPException(status_code=502, detail="github api error") from None
-    except GitHubError as exc:
-        logger.warning("Failed to list repos for space %s: %s", installation_id or f"pat:{pat_owner_id}", exc)
-        raise HTTPException(status_code=502, detail="github api error") from None
-
-    candidates: list[tuple[str, str]] = []
-    for repo_data in repos:
-        full_name = repo_data.get("full_name") or ""
-        if not full_name or "/" not in full_name:
-            continue
-
-        route = registry.resolve(full_name, installation_id=installation_id, explicit_owner=pat_owner_id)
-        if route.rejected():
-            continue
-        candidates.append((full_name, route.owner_id))
-
-    names = [full_name for full_name, _owner_id in candidates]
-    if limit is None:
-        counts, denied = await _open_pull_counts(gh_client, cache, names)
-        presence = {name: (None if count is None else count > 0) for name, count in counts.items()}
-    else:
-        counts = {}
-        presence, denied = await _open_pull_presence(gh_client, cache, names, deadline=deadline)
-
-    items: list[AdminRepoItem] = []
-    for full_name, owner_id in candidates:
-        if full_name in denied:
-            continue
-        has_open = presence.get(full_name)
-        open_pr_count = counts.get(full_name) if limit is None else (0 if has_open is False else None)
-        if hide_empty_prs and has_open is False:
-            continue
-
-        open_findings = await _get_open_findings_by_severity(session, full_name, owner_id)
-        last_run_at = await _get_last_run_at(session, full_name, owner_id)
-
+    total = await session.scalar(select(func.count()).select_from(query.subquery())) or 0
+    page = query.order_by(RepositoryCatalogEntry.full_name, RepositoryCatalogEntry.space_id).offset(offset)
+    if limit is not None:
+        page = page.limit(limit)
+    items = []
+    for row in await session.execute(page):
+        count = row.open_pr_count
         items.append(
             AdminRepoItem(
-                full_name=full_name,
-                open_pr_count=open_pr_count,
-                has_open_prs=has_open,
-                open_findings=open_findings,
-                last_run_at=last_run_at,
+                space_id=int(row.space_id) if row.space_id.isdecimal() else row.space_id,
+                full_name=row.full_name,
+                open_pr_count=count,
+                has_open_prs=count > 0 if count is not None else None,
+                open_findings=await _get_open_findings_by_severity(session, row.full_name, row.owner_id),
+                last_run_at=await _get_last_run_at(session, row.full_name, row.owner_id),
             )
         )
-
+    response_limit = total if limit is None else limit
     return AdminRepoListResponse(
-        items=items,
-        limit=response_limit,
-        offset=response_offset,
-        has_next=has_next,
-        total_count=total_count,
+        items=items, offset=offset, limit=response_limit, total_count=total, has_next=offset + response_limit < total
     )
 
 
@@ -1403,7 +1147,6 @@ async def _open_finding_page_offset(
 async def get_repo_detail(
     owner: str,
     repo: str,
-    request: Request,
     session: SessionDep,
     _: AdminPrincipalDep,
     installation_id: Annotated[int | None, Query(description="GitHub installation ID for routing")] = None,
@@ -1424,79 +1167,45 @@ async def get_repo_detail(
         finding_id: If set, return the page that contains this open finding (or offset 0 if absent).
     """
     full_name = f"{owner}/{repo}"
-    registry = get_owner_registry()
     if installation_id is not None and pat_owner_id is not None:
         raise HTTPException(status_code=422, detail="choose one repository space")
-    route = registry.resolve(full_name, installation_id=installation_id, explicit_owner=pat_owner_id)
-    if route.rejected():
-        raise HTTPException(status_code=404, detail="repository not found or not accessible")
 
-    owner_ctx = registry.get(route.owner_id)
-    if owner_ctx is None:
-        raise HTTPException(status_code=404, detail="owner not configured")
-    if pat_owner_id is not None and owner_ctx.github.kind != "pat":
-        raise HTTPException(status_code=404, detail="space not found")
-
+    spaces = _catalog_spaces().with_only_columns(RepositorySpace.id)
     if installation_id is not None:
-        try:
-            installations, _ = await _enumerate_all_installations(get_redis(request), installation_id=installation_id)
-        except _EnumerationError as exc:
-            logger.warning("Failed to enumerate installations: %s", exc)
-            raise HTTPException(status_code=502, detail="github api error") from None
-
-        inst_info: _InstallationInfo | None = None
-        for inst in installations:
-            if inst.id == installation_id:
-                inst_info = inst
-                break
-
-        if inst_info is None:
-            raise HTTPException(status_code=404, detail="installation not found")
-
-        inst_owner_ctx = registry.get(inst_info.owner_id)
-        if inst_owner_ctx is None:
-            raise HTTPException(status_code=503, detail="installation owner not configured")
-
-        gh_client = GitHubAppClient.from_credentials(
-            inst_owner_ctx.github, owner_id=inst_info.owner_id, installation_id=installation_id
+        spaces = spaces.where(RepositorySpace.id == str(installation_id))
+    elif pat_owner_id is not None:
+        spaces = spaces.where(RepositorySpace.id == f"pat:{pat_owner_id}")
+    else:
+        spaces = spaces.where(RepositorySpace.app_id.is_not(None))
+    entry = await session.scalar(
+        select(RepositoryCatalogEntry)
+        .where(
+            RepositoryCatalogEntry.space_id.in_(spaces),
+            func.lower(RepositoryCatalogEntry.full_name) == full_name.lower(),
+            RepositoryCatalogEntry.active.is_(True),
         )
-    else:
-        gh_client = GitHubAppClient.from_credentials(owner_ctx.github, owner_id=route.owner_id)
+        .order_by(RepositoryCatalogEntry.space_id)
+        .limit(1)
+    )
+    if entry is None:
+        raise HTTPException(status_code=404, detail="repository not found or not accessible")
+    full_name = entry.full_name
 
-    if pr_limit is None:
-        if pr_offset not in (None, 0):
-            raise HTTPException(status_code=422, detail="pr_limit is required when pr_offset is set")
-    else:
-        pr_offset = 0 if pr_offset is None else pr_offset
-        if pr_offset % pr_limit != 0:
-            raise HTTPException(status_code=422, detail="pr_offset must be a multiple of pr_limit")
-
-    try:
-        if pr_limit is None:
-            open_prs_data = await gh_client.list_open_pulls(owner, repo)
-            open_prs_has_next = False
-            open_prs_count: int | None = len(open_prs_data)
-            response_pr_limit = len(open_prs_data)
-            response_pr_offset = 0
-        else:
-            page = (pr_offset // pr_limit) + 1
-            open_prs_data, open_prs_has_next = await gh_client.list_open_pulls_page(
-                owner, repo, page=page, per_page=pr_limit
-            )
-            open_prs_count = None
-            response_pr_limit = pr_limit
-            response_pr_offset = pr_offset
-    except GitHubError as exc:
-        if _repository_access_denied(exc):
-            # The list may have cached a successful probe before the detail request was denied.
-            await signal_repository_change(get_redis(request), full_name)
-            raise HTTPException(status_code=404, detail="repository not found or not accessible") from None
-        logger.warning("Failed to list open PRs for %s: %s", full_name, exc)
-        raise HTTPException(status_code=502, detail="github api error") from None
+    response_pr_offset = pr_offset or 0
+    if pr_limit is None and response_pr_offset:
+        raise HTTPException(status_code=422, detail="pr_limit is required when pr_offset is set")
+    if pr_limit is not None and response_pr_offset % pr_limit:
+        raise HTTPException(status_code=422, detail="pr_offset must be a multiple of pr_limit")
+    snapshot = entry.open_prs or []
+    response_pr_limit = len(snapshot) if pr_limit is None else pr_limit
+    pr_end = response_pr_offset + response_pr_limit
+    open_prs_data = snapshot[response_pr_offset:pr_end]
+    open_prs_has_next = pr_end < len(snapshot)
+    open_prs_count = entry.open_pr_count
 
     open_pr_numbers = {pr.get("number") for pr in open_prs_data if pr.get("number") is not None}
 
-    owner_ids = _owner_id_filter_set(route.owner_id)
+    owner_ids = _owner_id_filter_set(entry.owner_id)
 
     if finding_id is not None:
         located = await _open_finding_page_offset(
@@ -1605,6 +1314,7 @@ async def get_repo_detail(
     return AdminRepoDetailResponse(
         full_name=full_name,
         open_prs=open_prs,
+        prs_available=entry.open_pr_count is not None,
         open_prs_count=open_prs_count,
         open_prs_has_next=open_prs_has_next,
         pr_limit=response_pr_limit,

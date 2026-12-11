@@ -45,6 +45,7 @@ class DigestScheduleYaml(BaseModel):
 
 class ScheduleYaml(BaseModel):
     review_digest: DigestScheduleYaml = Field(default_factory=DigestScheduleYaml)
+    repository_sync_interval_minutes: int = Field(default=1, ge=1, le=60)
 
 
 class FeaturesYaml(BaseModel):

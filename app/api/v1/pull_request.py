@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from typing import Any
 
 from arq.connections import ArqRedis
 from fastapi import APIRouter, Header, HTTPException, Request
+from redis.exceptions import RedisError
 
 from app.api.deps import SessionDep, get_redis
-from app.config import get_app_config
+from app.config import get_app_config, get_settings
 from app.metrics import record_routing
 from app.owners.registry import (
     REJECT_OWNER_REPO_CONFLICT,
@@ -23,9 +26,9 @@ from app.security.webhook_config import (
     is_webhook_enabled,
     is_webhook_secret_valid,
 )
-from app.services.admin_repository_cache import signal_repository_change
 from app.services.constants import HANDLED_ACTIONS, SKIP_DRAFT, SKIP_FORK, SKIP_REPO
 from app.services.progress_status import report_webhook_skip, reporter_for_owner
+from app.services.repository_catalog import SYNC_JOB
 from app.services.review_enqueue import QueueBusyError, queue_review
 from app.services.visibility import repository_visibility
 
@@ -46,14 +49,14 @@ def _full_name(payload: dict[str, Any]) -> str | None:
     return None
 
 
-async def _invalidate_repository_cache_for_event(request: Request, event: str | None, payload: dict[str, Any]) -> None:
-    if event == "pull_request":
-        repository = payload.get("repository") if isinstance(payload, dict) else None
-        full_name = repository.get("full_name") if isinstance(repository, dict) else None
-        if isinstance(full_name, str) and full_name:
-            await signal_repository_change(get_redis(request), full_name)
-    elif event in {"repository", "installation", "installation_repositories"}:
-        await signal_repository_change(get_redis(request))
+async def _schedule_catalog_update(request: Request, event: str | None) -> None:
+    if event not in {"repository", "installation", "installation_repositories"} or not get_settings().admin_api_enabled:
+        return
+    try:
+        async with asyncio.timeout(0.25):
+            await get_redis(request).enqueue_job(SYNC_JOB, _job_id=f"catalog-access:{int(time.time()) // 60}")
+    except (RedisError, TimeoutError):
+        logger.warning("Could not schedule repository catalog update")
 
 
 def classify_pull_request_event(
@@ -168,7 +171,7 @@ async def pull_request_webhook(
         raise HTTPException(status_code=401, detail="invalid signature")
 
     payload = await request.json() if body else {}
-    await _invalidate_repository_cache_for_event(request, x_github_event, payload)
+    await _schedule_catalog_update(request, x_github_event)
 
     # Early return for ping events (202 for Mode A backward compatibility)
     if x_github_event in {None, "ping"}:
@@ -330,7 +333,7 @@ async def pull_request_webhook_for_owner(
         raise HTTPException(status_code=401, detail="invalid signature")
 
     payload = await request.json() if body else {}
-    await _invalidate_repository_cache_for_event(request, x_github_event, payload)
+    await _schedule_catalog_update(request, x_github_event)
 
     # Early return for ping events (202 for Mode A backward compatibility)
     if x_github_event in {None, "ping"}:

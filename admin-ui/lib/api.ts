@@ -19,12 +19,11 @@ export type SpaceItem = {
   id: SpaceId;
   login: string;
   type: "User" | "Organization" | "PAT";
+  synced_at?: string;
 };
 
 export type SpaceListResponse = {
   items: SpaceItem[];
-  warning?: string;
-  app_lookup_pending?: boolean;
 };
 
 export type OpenFindings = {
@@ -36,6 +35,7 @@ export type OpenFindings = {
 
 export type RepoItem = {
   full_name: string;
+  space_id: SpaceId;
   open_pr_count: number | null;
   has_open_prs: boolean | null;
   open_findings: OpenFindings;
@@ -103,6 +103,7 @@ export class AdminApiError extends Error {
 
 export type RepoDetailResponse = {
   full_name: string;
+  prs_available?: boolean;
   open_prs: RepoPRItem[];
   open_prs_count: number | null;
   open_prs_has_next: boolean;
@@ -167,16 +168,33 @@ export function logout(): Promise<void> {
   return apiPost<void>("/logout", {});
 }
 
-export function getSpaces(waitForApps = false, signal?: AbortSignal, installationId?: string): Promise<SpaceListResponse> {
-  const params = new URLSearchParams();
-  if (waitForApps) params.set("wait_for_apps", "true");
-  if (installationId) params.set("installation_id", installationId);
-  const path = params.size ? `/repository-spaces?${params}` : "/repository-spaces";
-  return apiGet<SpaceListResponse>(path, signal);
+export function getSpaces(signal?: AbortSignal): Promise<SpaceListResponse> {
+  return apiGet<SpaceListResponse>("/repository-spaces", signal);
 }
 
-export function refreshRepositorySpaces(): Promise<void> {
-  return apiPost<void>("/repository-spaces/refresh", {});
+type RepositoryRefresh = {
+  id: string;
+  status: "pending" | "complete" | "partial" | "failed";
+};
+
+export function refreshRepositorySpaces(spaceIds: string[]): Promise<RepositoryRefresh> {
+  return apiPost<RepositoryRefresh>("/repository-spaces/refresh", { space_ids: spaceIds });
+}
+
+export function getRepositoryRefresh(id: string, signal?: AbortSignal): Promise<RepositoryRefresh> {
+  return apiGet<RepositoryRefresh>(`/repository-spaces/refresh/${encodeURIComponent(id)}`, signal);
+}
+
+export function getRepositories(
+  spaceIds: string[],
+  hideEmptyPrs: boolean,
+  limit: number,
+  offset: number,
+  signal?: AbortSignal
+): Promise<RepoListResponse> {
+  const params = new URLSearchParams({ hide_empty_prs: String(hideEmptyPrs), limit: String(limit), offset: String(offset) });
+  spaceIds.forEach((id) => params.append("space", id));
+  return apiGet<RepoListResponse>(`/repositories?${params}`, signal);
 }
 
 export function getFindings(query: string, signal?: AbortSignal): Promise<AdminFindingList> {

@@ -12,7 +12,8 @@ const nav = vi.hoisted(() => ({
 const api = vi.hoisted(() => ({
   getMe: vi.fn(),
   getSpaces: vi.fn(),
-  getSpaceRepos: vi.fn(),
+  getRepositories: vi.fn(),
+  getRepositoryRefresh: vi.fn(),
   getRepoDetail: vi.fn(),
   refreshRepositorySpaces: vi.fn(),
   logout: vi.fn(),
@@ -31,7 +32,8 @@ vi.mock("next/navigation", () => ({
 vi.mock("@/lib/api", () => ({
   getMe: api.getMe,
   getSpaces: api.getSpaces,
-  getSpaceRepos: api.getSpaceRepos,
+  getRepositories: api.getRepositories,
+  getRepositoryRefresh: api.getRepositoryRefresh,
   getRepoDetail: api.getRepoDetail,
   refreshRepositorySpaces: api.refreshRepositorySpaces,
   logout: api.logout,
@@ -115,8 +117,9 @@ beforeEach(() => {
       { id: 2, login: "other", type: "User" },
     ],
   });
-  api.getSpaceRepos.mockResolvedValue({ items: [] });
-  api.refreshRepositorySpaces.mockResolvedValue(undefined);
+  api.getRepositories.mockResolvedValue({ items: [] });
+  api.refreshRepositorySpaces.mockResolvedValue({ id: "job-1", status: "pending" });
+  api.getRepositoryRefresh.mockResolvedValue({ id: "job-1", status: "complete" });
   api.logout.mockResolvedValue(undefined);
   installDetailMock();
 });
@@ -135,21 +138,22 @@ async function renderPage() {
   return view;
 }
 
-it("invalidates the cache before reloading the visible repository list", async () => {
+it("waits for the worker before reloading the repository list", async () => {
   nav.params = new URLSearchParams("space=1");
   let finishRefresh!: () => void;
-  api.refreshRepositorySpaces.mockImplementationOnce(() => new Promise<void>((resolve) => {
-    finishRefresh = resolve;
+  api.getRepositoryRefresh.mockImplementationOnce(() => new Promise((resolve) => {
+    finishRefresh = () => resolve({ id: "job-1", status: "complete" });
   }));
   render(<RepositoriesPage />);
-  await waitFor(() => expect(api.getSpaceRepos).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(api.getRepositories).toHaveBeenCalledTimes(1));
 
   fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
 
   expect(api.refreshRepositorySpaces).toHaveBeenCalledOnce();
-  expect(api.getSpaceRepos).toHaveBeenCalledTimes(1);
+  expect(api.getRepositories).toHaveBeenCalledTimes(1);
+  await waitFor(() => expect(api.getRepositoryRefresh).toHaveBeenCalledOnce());
   await act(async () => finishRefresh());
-  await waitFor(() => expect(api.getSpaceRepos).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(api.getRepositories).toHaveBeenCalledTimes(2));
   expect(api.getSpaces).toHaveBeenCalledTimes(2);
 });
 
@@ -167,29 +171,27 @@ it("reloads the current repository details after a manual refresh", async () => 
   expect(api.refreshRepositorySpaces).toHaveBeenCalledOnce();
 });
 
-it("keeps the active PAT space and page when an App arrives in the background", async () => {
+it("defaults to all spaces and allows selecting multiple spaces", async () => {
   nav.params = new URLSearchParams();
-  const pat = { id: "pat:personal", login: "personal", type: "PAT" };
-  const installation = { id: 1, login: "acme", type: "Organization" };
-  let finishLookup!: () => void;
-  api.getSpaces
-    .mockResolvedValueOnce({ items: [pat], app_lookup_pending: true })
-    .mockImplementationOnce(() => new Promise((resolve) => {
-      finishLookup = () => resolve({ items: [installation, pat] });
-    }));
-  api.getSpaceRepos.mockResolvedValue({
-    items: [], limit: 50, offset: 0, has_next: true, total_count: null,
-  });
+  const view = render(<RepositoriesPage />);
+  await waitFor(() => expect(api.getRepositories.mock.calls[0]?.[0]).toEqual([]));
+  fireEvent.click(screen.getByText("All spaces", { selector: "summary span" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "acme Organization" }));
+  nav.params = new URLSearchParams(nav.router.replace.mock.lastCall?.[0]);
+  view.rerender(<RepositoriesPage />);
+  fireEvent.click(screen.getByRole("checkbox", { name: "other User" }));
+  nav.params = new URLSearchParams(nav.router.replace.mock.lastCall?.[0]);
+  view.rerender(<RepositoriesPage />);
+  await waitFor(() => expect(api.getRepositories.mock.calls.at(-1)?.[0]).toEqual(["1", "2"]));
+  expect(screen.getByText("2 selected")).toBeTruthy();
+});
+
+it("shows the space filter without Refresh for a viewer", async () => {
+  nav.params = new URLSearchParams();
+  api.getMe.mockResolvedValue({ login: "viewer", role: "viewer", kind: "user" });
   render(<RepositoriesPage />);
-  fireEvent.click(await screen.findByRole("button", { name: "Next" }));
-  await waitFor(() => expect(api.getSpaceRepos.mock.calls.at(-1)?.slice(0, 4))
-    .toEqual(["pat:personal", true, 50, 50]));
-
-  await act(async () => finishLookup());
-
-  expect((screen.getByLabelText("Space:") as HTMLSelectElement).value).toBe("pat:personal");
-  expect(api.getSpaceRepos.mock.calls.every(([id]) => id === "pat:personal")).toBe(true);
-  expect(screen.getByText("page 2")).toBeTruthy();
+  await screen.findByText("All spaces", { selector: "summary span" });
+  expect(screen.queryByRole("button", { name: "Refresh" })).toBeNull();
 });
 
 describe("finding deep link", () => {
@@ -212,46 +214,6 @@ describe("finding deep link", () => {
     await screen.findByText("After refresh");
     expect(document.getElementById("finding-find-9")?.className).toContain("row-highlight");
     expect(calls).toHaveLength(2);
-  });
-
-  it("waits for a slow App space before declaring a saved link unavailable", async () => {
-    const installation = { id: 1, login: "acme", type: "Organization" };
-    const pat = { id: "pat:personal", login: "personal", type: "PAT" };
-    let finishLookup!: () => void;
-    api.getSpaces
-      .mockResolvedValueOnce({ items: [pat], app_lookup_pending: true })
-      .mockImplementationOnce(() => new Promise((resolve) => {
-        finishLookup = () => resolve({ items: [installation, pat] });
-      }));
-    render(<RepositoriesPage />);
-    await screen.findByText("Loading GitHub App spaces…");
-    expect(screen.queryByText("The selected space is unavailable.")).toBeNull();
-    expect(findingCalls()).toHaveLength(0);
-
-    await act(async () => finishLookup());
-    await waitFor(() => expect(findingCalls("find-9")).toHaveLength(1));
-    expect(api.getSpaces.mock.calls[1][0]).toBe(true);
-    expect(api.getSpaces.mock.calls[1][2]).toBe("1");
-  });
-
-  it("does not bind a legacy repository link to a secondary App while discovery is partial", async () => {
-    nav.params = new URLSearchParams("repo=acme/repo&finding=find-9");
-    const original = { id: 1, login: "acme", type: "Organization" };
-    const secondary = { id: 2, login: "other", type: "Organization" };
-    const pat = { id: "pat:personal", login: "personal", type: "PAT" };
-    let finishLookup!: () => void;
-    api.getSpaces
-      .mockResolvedValueOnce({ items: [secondary, pat], warning: "Partial", app_lookup_pending: true })
-      .mockImplementationOnce(() => new Promise((resolve) => {
-        finishLookup = () => resolve({ items: [original, secondary, pat] });
-      }));
-    render(<RepositoriesPage />);
-    await screen.findByText("Loading GitHub App spaces…");
-    expect(calls).toHaveLength(0);
-
-    await act(async () => finishLookup());
-    await waitFor(() => expect(findingCalls("find-9")).toHaveLength(1));
-    expect(calls[0].installationId).toBe(1);
   });
 
   it("links repository findings to the standalone detail with PR filters", async () => {
@@ -538,38 +500,38 @@ describe("repository list loads", () => {
     await act(async () => {
       await Promise.resolve();
     });
-    expect(api.getSpaceRepos).not.toHaveBeenCalled();
+    expect(api.getRepositories).not.toHaveBeenCalled();
 
     nav.params = new URLSearchParams("space=1");
     view.rerender(<RepositoriesPage />);
 
-    await waitFor(() => expect(api.getSpaceRepos).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(api.getRepositories).toHaveBeenCalledTimes(1));
     await act(async () => {
       await Promise.resolve();
     });
     expect(api.getSpaces).toHaveBeenCalledTimes(1);
-    expect(api.getSpaceRepos).toHaveBeenCalledTimes(1);
-    const first = api.getSpaceRepos.mock.calls[0] as unknown[];
+    expect(api.getRepositories).toHaveBeenCalledTimes(1);
+    const first = api.getRepositories.mock.calls[0] as unknown[];
     expect(first[4]).toBeInstanceOf(AbortSignal);
   });
 
   it("aborts the in-flight repository page when the space changes", async () => {
     nav.params = new URLSearchParams("space=1");
     let firstSignal: AbortSignal | undefined;
-    api.getSpaceRepos.mockImplementation(
-      (_id: number, _hide?: boolean, _limit?: number, _offset?: number, signal?: AbortSignal) => {
+    api.getRepositories.mockImplementation(
+      (_ids: string[], _hide?: boolean, _limit?: number, _offset?: number, signal?: AbortSignal) => {
         firstSignal ??= signal;
         return new Promise(() => {});
       }
     );
     const view = render(<RepositoriesPage />);
-    await waitFor(() => expect(api.getSpaceRepos).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(api.getRepositories).toHaveBeenCalledTimes(1));
     expect(firstSignal?.aborted).toBe(false);
 
     nav.params = new URLSearchParams("space=2");
     view.rerender(<RepositoriesPage />);
 
-    await waitFor(() => expect(api.getSpaceRepos).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(api.getRepositories).toHaveBeenCalledTimes(2));
     expect(firstSignal?.aborted).toBe(true);
   });
 });
@@ -581,9 +543,9 @@ describe("repository detail follows the space", () => {
       { id: 1, login: "acme", type: "Organization" },
       { id: "pat:personal", login: "personal", type: "PAT" },
     ] });
-    api.getSpaceRepos.mockResolvedValue({
+    api.getRepositories.mockResolvedValue({
       items: [{
-        full_name: "acme/repo", open_pr_count: 1, has_open_prs: true,
+        full_name: "acme/repo", space_id: 1, open_pr_count: 1, has_open_prs: true,
         open_findings: { P0: 0, P1: 0, P2: 0, P3: 0 }, last_run_at: null,
       }],
       limit: 50, offset: 0, has_next: false, total_count: 1,

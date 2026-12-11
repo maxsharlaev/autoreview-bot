@@ -414,6 +414,82 @@ code {
   margin: 0;
 }
 
+.repository-toolbar .toolbar-right {
+  margin-left: auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.space-picker {
+  position: relative;
+}
+
+.space-picker-trigger {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  min-height: 2.5rem;
+  padding: 0.45rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-2);
+  color: var(--text);
+  cursor: pointer;
+  list-style: none;
+}
+
+.space-picker-trigger::-webkit-details-marker { display: none; }
+.space-picker-trigger:hover,
+.space-picker[open] .space-picker-trigger { border-color: var(--accent); }
+
+.space-picker-label,
+.space-picker-kind { color: var(--text-muted); font-size: 0.75rem; }
+.space-picker-value { max-width: 12rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.space-picker-chevron {
+  width: 0.45rem;
+  height: 0.45rem;
+  margin-left: 0.25rem;
+  border-right: 1.5px solid var(--text-muted);
+  border-bottom: 1.5px solid var(--text-muted);
+  transform: translateY(-2px) rotate(45deg);
+}
+
+.space-picker[open] .space-picker-chevron { transform: translateY(2px) rotate(225deg); }
+
+.space-picker-menu {
+  position: absolute;
+  z-index: 5;
+  inset: calc(100% + 0.4rem) 0 auto auto;
+  width: min(20rem, calc(100vw - 2rem));
+  max-height: min(22rem, 55vh);
+  overflow: auto;
+  padding: 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-1);
+  box-shadow: 0 12px 28px rgb(0 0 0 / 35%);
+}
+
+.space-picker-option {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  min-height: 2.3rem;
+  margin: 0;
+  padding: 0.375rem 0.5rem;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.space-picker-option:hover,
+.space-picker-option:focus-within { background: var(--surface-2); }
+.space-picker-option:has(input:checked) { background: var(--accent-glow); }
+.space-picker-option input { flex: 0 0 auto; width: 1rem; height: 1rem; accent-color: var(--accent); }
+.space-picker-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.space-picker-kind { margin-left: auto; }
+.space-picker-all { margin-bottom: 0.3rem; }
+
 .findings-filters {
   align-items: end;
   justify-content: flex-start;
