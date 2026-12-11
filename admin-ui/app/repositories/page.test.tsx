@@ -167,6 +167,31 @@ it("reloads the current repository details after a manual refresh", async () => 
   expect(api.refreshRepositorySpaces).toHaveBeenCalledOnce();
 });
 
+it("keeps the active PAT space and page when an App arrives in the background", async () => {
+  nav.params = new URLSearchParams();
+  const pat = { id: "pat:personal", login: "personal", type: "PAT" };
+  const installation = { id: 1, login: "acme", type: "Organization" };
+  let finishLookup!: () => void;
+  api.getSpaces
+    .mockResolvedValueOnce({ items: [pat], app_lookup_pending: true })
+    .mockImplementationOnce(() => new Promise((resolve) => {
+      finishLookup = () => resolve({ items: [installation, pat] });
+    }));
+  api.getSpaceRepos.mockResolvedValue({
+    items: [], limit: 50, offset: 0, has_next: true, total_count: null,
+  });
+  render(<RepositoriesPage />);
+  fireEvent.click(await screen.findByRole("button", { name: "Next" }));
+  await waitFor(() => expect(api.getSpaceRepos.mock.calls.at(-1)?.slice(0, 4))
+    .toEqual(["pat:personal", true, 50, 50]));
+
+  await act(async () => finishLookup());
+
+  expect((screen.getByLabelText("Space:") as HTMLSelectElement).value).toBe("pat:personal");
+  expect(api.getSpaceRepos.mock.calls.every(([id]) => id === "pat:personal")).toBe(true);
+  expect(screen.getByText("page 2")).toBeTruthy();
+});
+
 describe("finding deep link", () => {
   it("locates the linked finding again after a refresh moves it to another page", async () => {
     await renderPage();

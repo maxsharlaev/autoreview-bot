@@ -117,7 +117,7 @@ function RepositoriesContent() {
   const [repos, setRepos] = useState<RepoItem[]>([]);
   const [reposState, setReposState] = useState<LoadState>("idle");
   const [reposError, setReposError] = useState<string | null>(null);
-  const [reposOffset, setReposOffset] = useState(0);
+  const [reposPage, setReposPage] = useState<{ spaceId?: SpaceId; offset: number }>({ offset: 0 });
   const [reposHasNext, setReposHasNext] = useState(false);
   const [reposTotal, setReposTotal] = useState<number | null>(null);
   const [hideEmptyPrs, setHideEmptyPrs] = useState(true);
@@ -164,10 +164,14 @@ function RepositoriesContent() {
 
   const spaceParam = searchParams.get("space");
   const implicitAppLink = Boolean(selectedRepo) && !spaceParam;
+  const activeListSpace = !spaceParam && !selectedRepo
+    ? spaces.find((space) => space.id === reposPage.spaceId)
+    : undefined;
   const selectedSpace = implicitAppLink && !appSpacesComplete
     ? null
-    : pickSpace(spaces, spaceParam, Boolean(selectedRepo));
+    : activeListSpace ?? pickSpace(spaces, spaceParam, Boolean(selectedRepo));
   const selectedSpaceId = selectedSpace?.id;
+  const reposOffset = reposPage.spaceId === selectedSpaceId ? reposPage.offset : 0;
   const spaceMissing = spacesState === "loaded" && !appLookupPending && Boolean(spaceParam || selectedRepo) && !selectedSpace;
 
   useEffect(() => {
@@ -233,14 +237,14 @@ function RepositoriesContent() {
   }, [appLookupPending, spaceParam, selectedSpaceId]);
 
   useEffect(() => {
-    if (!selectedSpace || selectedRepo || spacesState !== "loaded") return;
+    if (selectedSpaceId === undefined || selectedRepo || spacesState !== "loaded") return;
     const controller = new AbortController();
     reposRequestGen.current += 1;
     const currentGen = reposRequestGen.current;
-    const spaceId = selectedSpace.id;
+    setReposPage((current) => current.spaceId === selectedSpaceId ? current : { spaceId: selectedSpaceId, offset: 0 });
     setReposState("loading");
     setReposError(null);
-    getSpaceRepos(spaceId, hideEmptyPrs, REPOS_LIMIT, reposOffset, controller.signal)
+    getSpaceRepos(selectedSpaceId, hideEmptyPrs, REPOS_LIMIT, reposOffset, controller.signal)
       .then((res) => {
         if (currentGen !== reposRequestGen.current || controller.signal.aborted) return;
         setRepos(res.items);
@@ -258,7 +262,7 @@ function RepositoriesContent() {
       controller.abort();
       reposRequestGen.current += 1;
     };
-  }, [selectedSpace, hideEmptyPrs, reposOffset, selectedRepo, spacesState]);
+  }, [selectedSpaceId, hideEmptyPrs, reposOffset, selectedRepo, spacesState]);
 
   const loadRepoDetail = useCallback(
     (fullName: string, offset: number, prOffset: number, requestGen: number) => {
@@ -465,7 +469,6 @@ function RepositoriesContent() {
   function handleSpaceChange(event: React.ChangeEvent<HTMLSelectElement>) {
     const space = spaces.find((s) => String(s.id) === event.target.value);
     if (space) {
-      setReposOffset(0);
       const params = new URLSearchParams();
       params.set("space", String(space.id));
       router.replace(`?${params.toString()}`);
@@ -473,16 +476,16 @@ function RepositoriesContent() {
   }
 
   function handleToggleHideEmpty() {
-    setReposOffset(0);
+    setReposPage({ spaceId: selectedSpaceId, offset: 0 });
     setHideEmptyPrs((prev) => !prev);
   }
 
   function handlePrevReposPage() {
-    setReposOffset((prev) => Math.max(0, prev - REPOS_LIMIT));
+    setReposPage({ spaceId: selectedSpaceId, offset: Math.max(0, reposOffset - REPOS_LIMIT) });
   }
 
   function handleNextReposPage() {
-    if (reposHasNext) setReposOffset((prev) => prev + REPOS_LIMIT);
+    if (reposHasNext) setReposPage({ spaceId: selectedSpaceId, offset: reposOffset + REPOS_LIMIT });
   }
 
   function formatDate(dateStr: string | null): string {

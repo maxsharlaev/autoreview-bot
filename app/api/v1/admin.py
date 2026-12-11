@@ -1066,12 +1066,13 @@ async def _open_pull_counts(
 
     async def fetch(full_name: str) -> None:
         owner, repo = full_name.split("/", 1)
+
+        async def count() -> int:
+            return len(await client.list_open_pulls(owner, repo))
+
         async with semaphore:
             try:
-                pulls = await cache.fetch(
-                    ("open-pulls",), lambda: client.list_open_pulls(owner, repo), repository=full_name
-                )
-                counts[full_name] = len(pulls)
+                counts[full_name] = await cache.fetch(("open-pull-count",), count, repository=full_name)
             except GitHubError:
                 logger.warning("open PR count failed for %s", full_name)
                 counts[full_name] = None
@@ -1331,10 +1332,8 @@ async def get_repo_detail(
         gh_client = GitHubAppClient.from_credentials(
             inst_owner_ctx.github, owner_id=inst_info.owner_id, installation_id=installation_id
         )
-        cache = RepositoryCache(get_redis(request), inst_owner_ctx.github, inst_info.owner_id, installation_id)
     else:
         gh_client = GitHubAppClient.from_credentials(owner_ctx.github, owner_id=route.owner_id)
-        cache = RepositoryCache(get_redis(request), owner_ctx.github, route.owner_id)
 
     if pr_limit is None:
         if pr_offset not in (None, 0):
@@ -1346,19 +1345,15 @@ async def get_repo_detail(
 
     try:
         if pr_limit is None:
-            open_prs_data = await cache.fetch(
-                ("open-pulls",), lambda: gh_client.list_open_pulls(owner, repo), repository=full_name
-            )
+            open_prs_data = await gh_client.list_open_pulls(owner, repo)
             open_prs_has_next = False
             open_prs_count: int | None = len(open_prs_data)
             response_pr_limit = len(open_prs_data)
             response_pr_offset = 0
         else:
             page = (pr_offset // pr_limit) + 1
-            open_prs_data, open_prs_has_next = await cache.fetch(
-                ("open-pulls", page, pr_limit),
-                lambda: gh_client.list_open_pulls_page(owner, repo, page=page, per_page=pr_limit),
-                repository=full_name,
+            open_prs_data, open_prs_has_next = await gh_client.list_open_pulls_page(
+                owner, repo, page=page, per_page=pr_limit
             )
             open_prs_count = None
             response_pr_limit = pr_limit

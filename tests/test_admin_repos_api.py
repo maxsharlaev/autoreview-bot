@@ -518,6 +518,52 @@ async def test_repository_cache_returns_github_data_when_redis_stalls(operation:
     load.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_legacy_repo_counts_cache_only_the_exact_count() -> None:
+    from app.services.admin_repository_cache import RepositoryCache
+
+    redis = FakeRedis()
+    cache = RepositoryCache(redis, GitHubCredentials(kind="pat", token="test-pat"), "personal")
+    list_pulls = AsyncMock(return_value=[{"number": 1, "title": "PR metadata"}, {"number": 2}])
+    github = SimpleNamespace(list_open_pulls=list_pulls)
+
+    for _ in range(2):
+        assert await admin_api._open_pull_counts(github, cache, ["acme/repo"]) == {"acme/repo": 2}
+
+    list_pulls.assert_awaited_once_with("acme", "repo")
+    assert [json.loads(value) for key, value in redis.store.items() if ":data:" in key] == [2]
+
+
+@pytest.mark.parametrize("query", ["", "&pr_limit=50"])
+def test_repo_detail_checks_github_access_on_each_request(query: str) -> None:
+    settings = _settings()
+    pat = OwnerContext("default", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
+    registry = FakeOwnerRegistry({pat.id: pat})
+    session = FakeSession()
+    redis = FakeRedis()
+    pulls = [{"number": 1, "title": "Private PR", "head": {"sha": "abcdef0"}}]
+    upstream = AsyncMock(return_value=httpx.Response(200, json=pulls))
+    query_result = FakeResult(scalar=0)
+    query_result.all = list
+    url = f"/api/v1/admin/repos/acme/repo?pat_owner_id=default{query}"
+
+    with (
+        patch("app.api.admin_auth.get_settings", return_value=settings),
+        patch.object(admin_api, "get_settings", return_value=settings),
+        patch.object(admin_api, "get_owner_registry", return_value=registry),
+        patch.object(admin_api.GitHubAppClient, "_request", upstream),
+    ):
+        client = _client(session, redis, settings)
+        _login_as_root(client)
+        with patch.object(session, "execute", AsyncMock(return_value=query_result)):
+            assert client.get(url).json()["open_prs"][0]["title"] == "Private PR"
+            upstream.side_effect = admin_api.GitHubError("access revoked", status_code=403)
+            assert client.get(url).status_code == 502
+
+    assert upstream.await_count == 2
+    assert not any(":data:" in key for key in redis.store)
+
+
 def test_pat_repo_list_without_limit_fetches_only_one_page_and_probes_presence() -> None:
     settings = _settings()
     pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
