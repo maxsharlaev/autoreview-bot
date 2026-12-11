@@ -221,7 +221,7 @@ class GitHubAppClient:
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
                 response = await client.request(method, url, headers=headers, json=json, params=params)
-        except httpx.TransportError as exc:
+        except (httpx.TransportError, httpx.DecodingError) as exc:
             # Message has no headers/body: never leaks the token.
             raise GitHubError(f"{method} {url} -> transport error: {type(exc).__name__}") from None
         if response.status_code >= 400:

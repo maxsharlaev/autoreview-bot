@@ -425,6 +425,42 @@ def test_mixed_spaces_keep_pat_available_with_a_malformed_app_response(app_respo
     }
 
 
+def test_mixed_spaces_keep_pat_available_when_app_response_cannot_be_decoded() -> None:
+    settings = _settings()
+    pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
+    registry = FakeOwnerRegistry({"personal": pat, "app-owner": FakeOwnerContext("app-owner")})
+
+    def github_response(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/app/installations"
+        return httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            stream=httpx.ByteStream(b"This body is not gzip"),
+        )
+
+    async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(github_response)
+    with (
+        patch("app.api.admin_auth.get_settings", return_value=settings),
+        patch.object(admin_api, "get_settings", return_value=settings),
+        patch.object(admin_api, "get_owner_registry", return_value=registry),
+        patch.object(admin_api.GitHubAppClient, "_jwt", return_value="test-app-jwt"),
+        patch(
+            "app.adapters.github.httpx.AsyncClient",
+            side_effect=lambda **kwargs: async_client(transport=transport, **kwargs),
+        ),
+    ):
+        client = _client(FakeSession(), FakeRedis(), settings)
+        _login_as_root(client)
+        response = client.get("/api/v1/admin/spaces")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "items": [{"id": "pat:personal", "login": "personal", "type": "PAT"}],
+        "warning": "GitHub App spaces are temporarily unavailable.",
+    }
+
+
 def test_space_repos_not_found() -> None:
     session = FakeSession()
     redis = FakeRedis()
