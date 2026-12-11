@@ -167,6 +167,11 @@ async def test_only_complete_scan_changes_memberships(factory, registry) -> None
         async with factory() as session:
             entry = await session.scalar(select(RepositoryCatalogEntry))
             assert entry.active and entry.open_pr_count == 1
+        pat.list_pat_repos_page.side_effect = GitHubError("Bad credentials", status_code=401)
+        assert not await catalog.sync_repository_catalog(ctx)
+        async with factory() as session:
+            entry = await session.scalar(select(RepositoryCatalogEntry))
+            assert not entry.active and entry.open_prs is None
 
 
 @pytest.mark.parametrize(("role", "expected"), [("viewer", 403), ("admin", 202)])

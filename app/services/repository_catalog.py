@@ -63,6 +63,14 @@ async def _open_pulls(
     ], True
 
 
+async def _deactivate_spaces(session: AsyncSession, space_ids: list[str]) -> None:
+    await session.execute(
+        update(RepositoryCatalogEntry)
+        .where(RepositoryCatalogEntry.space_id.in_(space_ids), RepositoryCatalogEntry.active.is_(True))
+        .values(active=False, open_pr_count=None, open_prs=None)
+    )
+
+
 async def _sync_space(
     session: AsyncSession, registry: OwnerRegistry, space: RepositorySpace, context: OwnerContext
 ) -> bool:
@@ -71,6 +79,10 @@ async def _sync_space(
     try:
         names = await _repository_names(client, installation_id)
     except GitHubError as error:
+        if installation_id is None and error.status_code == 401:
+            # A rejected PAT no longer grants access to any repository in its space.
+            await _deactivate_spaces(session, [space.id])
+            space.synced_at = None
         logger.warning("Repository catalog listing failed for space %s (HTTP %s)", space.id, error.status_code)
         return False
 
@@ -182,11 +194,7 @@ async def sync_repository_catalog(ctx: dict, space_ids: list[str] | None = None)
         if inactive:
             for space_id in inactive:
                 spaces[space_id].synced_at = None
-            await session.execute(
-                update(RepositoryCatalogEntry)
-                .where(RepositoryCatalogEntry.space_id.in_(inactive), RepositoryCatalogEntry.active.is_(True))
-                .values(active=False, open_pr_count=None, open_prs=None)
-            )
+            await _deactivate_spaces(session, inactive)
 
         for space in spaces.values():
             if space.active and (chosen is None or space.id in chosen):
