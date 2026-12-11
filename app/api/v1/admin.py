@@ -795,9 +795,12 @@ class _InstallationInfo:
 class _EnumerationError(Exception):
     """The installation list is incomplete."""
 
-    def __init__(self, message: str, *, installations: list[_InstallationInfo] | None = None) -> None:
+    def __init__(
+        self, message: str, *, installations: list[_InstallationInfo] | None = None, timed_out: bool = False
+    ) -> None:
         super().__init__(message)
         self.installations = installations or []
+        self.timed_out = timed_out
 
 
 async def _app_installations(redis: Redis, owner_id: str, ctx: OwnerContext) -> list[_InstallationInfo]:
@@ -827,7 +830,7 @@ async def _app_installations(redis: Redis, owner_id: str, ctx: OwnerContext) -> 
 
 
 async def _enumerate_all_installations(
-    redis: Redis, *, timeout: float | None = None, installation_id: int | None = None
+    redis: Redis, *, timeout: float | None = None, installation_id: int | None = None, partial: bool = False
 ) -> tuple[list[_InstallationInfo], dict[int, str]]:
     """Discover Apps independently, returning early when the requested installation is found."""
     apps: dict[int, tuple[str, OwnerContext]] = {}
@@ -843,7 +846,7 @@ async def _enumerate_all_installations(
                 try:
                     installations = await completed
                 except _EnumerationError:
-                    if timeout is None:
+                    if installation_id is None and not partial:
                         raise
                     continue
                 if installation_id is not None:
@@ -872,7 +875,7 @@ async def _enumerate_all_installations(
                 installations_by_id.setdefault(inst.id, inst)
     installations = list(installations_by_id.values())
     if error:
-        raise _EnumerationError(error, installations=installations)
+        raise _EnumerationError(error, installations=installations, timed_out=timed_out)
     return installations, {inst.id: inst.owner_id for inst in installations}
 
 
@@ -911,6 +914,7 @@ async def list_spaces(
 async def list_repository_spaces(
     request: Request,
     _: AdminPrincipalDep,
+    wait_for_apps: bool = False,
 ) -> AdminRepositorySpaceListResponse:
     """List GitHub installations and configured PAT owners."""
     registry = get_owner_registry()
@@ -927,7 +931,9 @@ async def list_repository_spaces(
 
     try:
         installations, _ = await _enumerate_all_installations(
-            get_redis(request), timeout=_APP_SPACE_ENUMERATION_TIMEOUT if pat_spaces else None
+            get_redis(request),
+            timeout=_APP_SPACE_ENUMERATION_TIMEOUT if pat_spaces and not wait_for_apps else None,
+            partial=bool(pat_spaces),
         )
     except _EnumerationError as exc:
         logger.warning("Failed to enumerate installations: %s", exc)
@@ -938,7 +944,11 @@ async def list_repository_spaces(
             if exc.installations
             else "GitHub App spaces are temporarily unavailable."
         )
-        return AdminRepositorySpaceListResponse(items=[*_app_spaces(exc.installations), *pat_spaces], warning=warning)
+        return AdminRepositorySpaceListResponse(
+            items=[*_app_spaces(exc.installations), *pat_spaces],
+            warning=warning,
+            app_lookup_pending=True if exc.timed_out and not wait_for_apps else None,
+        )
     return AdminRepositorySpaceListResponse(items=[*_app_spaces(installations), *pat_spaces])
 
 
@@ -1124,9 +1134,7 @@ async def _list_space_repositories(
         if not _has_app_backed_owners():
             raise HTTPException(status_code=503, detail="no app-backed owners configured")
         try:
-            _, installation_to_owner = await _enumerate_all_installations(
-                redis, timeout=_APP_SPACE_ENUMERATION_TIMEOUT, installation_id=installation_id
-            )
+            _, installation_to_owner = await _enumerate_all_installations(redis, installation_id=installation_id)
         except _EnumerationError as exc:
             logger.warning("Failed to enumerate installations: %s", exc)
             raise HTTPException(status_code=502, detail="github api error") from None
@@ -1298,9 +1306,7 @@ async def get_repo_detail(
 
     if installation_id is not None:
         try:
-            installations, _ = await _enumerate_all_installations(
-                get_redis(request), timeout=_APP_SPACE_ENUMERATION_TIMEOUT, installation_id=installation_id
-            )
+            installations, _ = await _enumerate_all_installations(get_redis(request), installation_id=installation_id)
         except _EnumerationError as exc:
             logger.warning("Failed to enumerate installations: %s", exc)
             raise HTTPException(status_code=502, detail="github api error") from None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -19,6 +20,7 @@ _PREFIX = "admin:repository-cache:v1"
 _GLOBAL_GENERATION = f"{_PREFIX}:generation"
 _CACHE_TTL = 60
 _REPOSITORY_GENERATION_TTL = 600
+_SIGNAL_INVALIDATION_TIMEOUT = 0.25
 
 
 def _digest(value: object) -> str:
@@ -39,8 +41,9 @@ async def invalidate_repository_cache(redis: Redis, repository: str | None = Non
 async def signal_repository_change(redis: Redis, repository: str | None = None) -> None:
     """Keep webhook and review processing available if Redis rejects a cache update."""
     try:
-        await invalidate_repository_cache(redis, repository)
-    except RedisError:
+        async with asyncio.timeout(_SIGNAL_INVALIDATION_TIMEOUT):
+            await invalidate_repository_cache(redis, repository)
+    except (RedisError, TimeoutError):
         logger.warning("Could not invalidate admin repository cache")
 
 

@@ -168,6 +168,46 @@ it("reloads the current repository details after a manual refresh", async () => 
 });
 
 describe("finding deep link", () => {
+  it("locates the linked finding again after a refresh moves it to another page", async () => {
+    await renderPage();
+    await act(async () => calls[0].resolve(detail({
+      offset: 50,
+      open_findings_count: 51,
+      open_findings: [finding("find-9", "Before refresh")],
+    })));
+    await screen.findByText("Before refresh");
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(findingCalls("find-9")).toHaveLength(2));
+    await act(async () => calls[1].resolve(detail({
+      offset: 0,
+      open_findings: [finding("find-9", "After refresh")],
+    })));
+
+    await screen.findByText("After refresh");
+    expect(document.getElementById("finding-find-9")?.className).toContain("row-highlight");
+    expect(calls).toHaveLength(2);
+  });
+
+  it("waits for a slow App space before declaring a saved link unavailable", async () => {
+    const installation = { id: 1, login: "acme", type: "Organization" };
+    const pat = { id: "pat:personal", login: "personal", type: "PAT" };
+    let finishLookup!: () => void;
+    api.getSpaces
+      .mockResolvedValueOnce({ items: [pat], app_lookup_pending: true })
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        finishLookup = () => resolve({ items: [installation, pat] });
+      }));
+    render(<RepositoriesPage />);
+    await screen.findByText("Loading GitHub App spaces…");
+    expect(screen.queryByText("The selected space is unavailable.")).toBeNull();
+    expect(findingCalls()).toHaveLength(0);
+
+    await act(async () => finishLookup());
+    await waitFor(() => expect(findingCalls("find-9")).toHaveLength(1));
+    expect(api.getSpaces.mock.calls[1][0]).toBe(true);
+  });
+
   it("requests repo detail once after the searching re-render", async () => {
     await renderPage();
     expect(findingCalls("find-9")).toHaveLength(1);

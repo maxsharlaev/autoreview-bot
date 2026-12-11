@@ -107,7 +107,9 @@ function RepositoriesContent() {
   const [spacesState, setSpacesState] = useState<LoadState>("idle");
   const [spacesError, setSpacesError] = useState<string | null>(null);
   const [spacesWarning, setSpacesWarning] = useState<string | null>(null);
+  const [appLookupPending, setAppLookupPending] = useState(false);
   const [refreshVersion, setRefreshVersion] = useState(0);
+  const [loadedRefreshVersion, setLoadedRefreshVersion] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
 
@@ -161,13 +163,15 @@ function RepositoriesContent() {
 
   const spaceParam = searchParams.get("space");
   const selectedSpace = pickSpace(spaces, spaceParam, Boolean(selectedRepo));
-  const spaceMissing = spacesState === "loaded" && Boolean(spaceParam || selectedRepo) && !selectedSpace;
+  const spaceMissing = spacesState === "loaded" && !appLookupPending && Boolean(spaceParam || selectedRepo) && !selectedSpace;
 
   useEffect(() => {
     if (!me) return;
     let cancelled = false;
+    const controller = new AbortController();
     setSpacesState("loading");
     setSpacesError(null);
+    setAppLookupPending(false);
     getSpaces()
       .then((res) => {
         if (cancelled) return;
@@ -175,12 +179,33 @@ function RepositoriesContent() {
           detailRequestGen.current += 1;
           detailRequestKeyRef.current = null;
           loadedDetailKeyRef.current = null;
+          repoDetailRef.current = null;
+          findingSearchGen.current += 1;
+          lookupResultRef.current = null;
+          setFindingSearchState("idle");
+          setFindingSearchError(null);
           setLoadedDetailKey(null);
           setRepoDetail(null);
+          setLoadedRefreshVersion(refreshVersion);
         }
         setSpaces(res.items);
         setSpacesWarning(res.warning ?? null);
         setSpacesState("loaded");
+        if (res.app_lookup_pending) {
+          setAppLookupPending(true);
+          getSpaces(true, controller.signal)
+            .then((complete) => {
+              if (cancelled) return;
+              setSpaces(complete.items);
+              setSpacesWarning(complete.warning ?? null);
+            })
+            .catch(() => {
+              // The first response already reported partial availability.
+            })
+            .finally(() => {
+              if (!cancelled) setAppLookupPending(false);
+            });
+        }
       })
       .catch((err) => {
         if (cancelled) return;
@@ -189,6 +214,7 @@ function RepositoriesContent() {
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [me, refreshVersion]);
 
@@ -394,7 +420,7 @@ function RepositoriesContent() {
         lookupResultRef.current = null;
       }
     };
-  }, [userReady, spaceId, selectedRepo, highlightFindingId]);
+  }, [userReady, spaceId, selectedRepo, highlightFindingId, loadedRefreshVersion]);
 
   useEffect(() => {
     if (findingSearchState === "found" && highlightFindingId && repoDetail) {
@@ -565,6 +591,7 @@ function RepositoriesContent() {
         {refreshControl}
         <SpacesNotice state={spacesState} error={spacesError} count={spaces.length} warning={spacesWarning} />
 
+        {appLookupPending && !selectedSpace && <p className="muted">Loading GitHub App spaces…</p>}
         {spaceMissing && <p role="alert" className="card card-error">The selected space is unavailable.</p>}
 
         {spacesState === "loaded" && selectedSpace && isSearchingFinding && (

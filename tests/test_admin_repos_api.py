@@ -469,6 +469,27 @@ def test_repository_cache_reuses_github_data_until_a_signal_or_manual_refresh() 
             assert len(upstream_paths) == 7
 
 
+@pytest.mark.asyncio
+async def test_repository_signal_returns_when_redis_cache_write_stalls() -> None:
+    from app.services import admin_repository_cache as cache
+
+    cancelled = False
+
+    async def stalled_write(*_args, **_kwargs):
+        nonlocal cancelled
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    with patch.object(cache, "_SIGNAL_INVALIDATION_TIMEOUT", 0.01):
+        await asyncio.wait_for(
+            cache.signal_repository_change(SimpleNamespace(set=stalled_write), "acme/repo"), timeout=0.5
+        )
+    assert cancelled
+
+
 def test_pat_repo_list_without_limit_fetches_only_one_page_and_probes_presence() -> None:
     settings = _settings()
     pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
@@ -564,6 +585,7 @@ def test_mixed_spaces_keep_pat_available_when_app_enumeration_times_out() -> Non
     assert response.json() == {
         "items": [{"id": "pat:personal", "login": "personal", "type": "PAT"}],
         "warning": "GitHub App spaces are temporarily unavailable.",
+        "app_lookup_pending": True,
     }
     assert cancelled
 
@@ -586,7 +608,7 @@ def test_slow_app_does_not_hide_working_installation_or_block_its_repositories(s
             except asyncio.CancelledError:
                 slow_cancellations += 1
                 raise
-            return []
+            return [{"id": 8, "account": {"login": "slow", "type": "Organization"}}]
         return [{"id": 7, "account": {"login": "acme", "type": "Organization"}}]
 
     with (
@@ -606,12 +628,17 @@ def test_slow_app_does_not_hide_working_installation_or_block_its_repositories(s
         repos = client.get("/api/v1/admin/spaces/7/repos?limit=50")
         with patch.object(session, "execute", AsyncMock(return_value=FakeResult(scalar=0))):
             detail = client.get("/api/v1/admin/repos/acme/repo?installation_id=7&pr_limit=50")
+        slow_repos = client.get("/api/v1/admin/spaces/8/repos?limit=50")
+        complete_spaces = client.get("/api/v1/admin/repository-spaces?wait_for_apps=true")
 
     assert spaces.status_code == 200
     assert [item["id"] for item in spaces.json()["items"]] == [7, "pat:personal"]
     assert spaces.json()["warning"] == "Some GitHub App spaces are temporarily unavailable."
+    assert spaces.json()["app_lookup_pending"] is True
     assert repos.status_code == 200
     assert detail.status_code == 200
+    assert slow_repos.status_code == 200
+    assert {item["id"] for item in complete_spaces.json()["items"]} == {7, 8, "pat:personal"}
     assert slow_cancellations == 3
 
 

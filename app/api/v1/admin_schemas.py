@@ -193,6 +193,7 @@ class AdminRepositorySpaceListResponse(BaseModel):
 
     items: list[AdminSpaceItem | AdminPatSpaceItem]
     warning: str | None = None
+    app_lookup_pending: bool | None = None
 
 
 class AdminOpenFindings(BaseModel):

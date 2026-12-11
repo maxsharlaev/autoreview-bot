@@ -23,6 +23,7 @@ export type SpaceItem = {
 export type SpaceListResponse = {
   items: SpaceItem[];
   warning?: string;
+  app_lookup_pending?: boolean;
 };
 
 export type OpenFindings = {
@@ -129,8 +130,9 @@ export function logout(): Promise<void> {
   return apiPost<void>("/logout", {});
 }
 
-export function getSpaces(): Promise<SpaceListResponse> {
-  return apiGet<SpaceListResponse>("/repository-spaces");
+export function getSpaces(waitForApps = false, signal?: AbortSignal): Promise<SpaceListResponse> {
+  const path = waitForApps ? "/repository-spaces?wait_for_apps=true" : "/repository-spaces";
+  return apiGet<SpaceListResponse>(path, signal);
 }
 
 export function refreshRepositorySpaces(): Promise<void> {
