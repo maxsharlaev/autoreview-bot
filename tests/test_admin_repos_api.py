@@ -272,6 +272,35 @@ def test_pat_space_lists_allowed_repos_and_opens_details() -> None:
         enumerate_installations.assert_not_awaited()
 
 
+@pytest.mark.parametrize("query", ["", "?limit=50"])
+@pytest.mark.parametrize(
+    "github_response",
+    [
+        pytest.param(httpx.Response(200, text="<html>Proxy error</html>"), id="html"),
+        pytest.param(httpx.Response(200, json=[{"full_name": 123}]), id="invalid-full-name"),
+    ],
+)
+def test_pat_space_returns_bad_gateway_for_malformed_repo_list(github_response: httpx.Response, query: str) -> None:
+    settings = _settings()
+    pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
+    registry = FakeOwnerRegistry({pat.id: pat})
+
+    with (
+        patch("app.api.admin_auth.get_settings", return_value=settings),
+        patch.object(admin_api, "get_settings", return_value=settings),
+        patch.object(admin_api, "get_owner_registry", return_value=registry),
+        patch.object(admin_api.GitHubAppClient, "_request", AsyncMock(return_value=github_response)) as request,
+    ):
+        client = _client(FakeSession(), FakeRedis(), settings)
+        _login_as_root(client)
+        response = client.get(f"/api/v1/admin/spaces/pat%3Apersonal/repos{query}")
+
+    request.assert_awaited_once()
+    assert request.call_args.args[1].endswith("/user/repos")
+    assert response.status_code == 502
+    assert response.json() == {"detail": "github api error"}
+
+
 @pytest.mark.parametrize("app_available", [True, False])
 def test_mixed_spaces_keep_pat_available(app_available: bool) -> None:
     settings = _settings()

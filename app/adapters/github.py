@@ -750,8 +750,13 @@ class GitHubAppClient:
             token=token,
             params={"per_page": per_page, "page": page, "sort": "full_name", "direction": "asc"},
         )
-        repos = response.json()
-        if not isinstance(repos, list) or any(not isinstance(repo, dict) for repo in repos):
+        try:
+            repos = response.json()
+        except ValueError:
+            raise GitHubError("GET user/repos -> invalid JSON body") from None
+        if not isinstance(repos, list) or any(
+            not isinstance(repo, dict) or not isinstance(repo.get("full_name"), str) for repo in repos
+        ):
             raise GitHubError("GET user/repos -> unexpected body")
         return repos, "next" in response.links, None
 
