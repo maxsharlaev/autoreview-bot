@@ -227,9 +227,10 @@ async def _wait_invalidated(rec: JobTokenRecord, wait: float) -> bool:
 
 
 async def _aclose_httpx_response(resp: httpx.Response) -> None:
+    if resp.is_closed:
+        return
     try:
-        with CancelScope(shield=True):
-            await resp.aclose()
+        await _await_cleanup(asyncio.create_task(resp.aclose()))
     except Exception:  # noqa: BLE001
         pass
 
@@ -260,8 +261,8 @@ async def _race_primary_or_invalidated[T](
     Cancellation-safe: a ``finally`` always cancels and awaits unfinished tasks.
     If ``primary`` completed with a value that is not returned to the caller
     (timeout, invalidation, or cancellation), ``on_discard`` is awaited on that
-    value when provided (e.g. ``httpx.Response.aclose`` for a late upstream
-    response).
+    value when provided. The callback must finish cleanup before propagating
+    cancellation, as ``_aclose_httpx_response`` does for a late upstream response.
 
     Returns the primary result when it finishes first and the token is still
     valid. Raises ``TimeoutError("expired")`` on invalidation and
@@ -310,7 +311,7 @@ async def _race_primary_or_invalidated[T](
         finally:
             if not keep_result and on_discard is not None and not primary_task.cancelled():
                 if primary_task.exception() is None:
-                    await _await_cleanup(asyncio.ensure_future(on_discard(primary_task.result())))
+                    await on_discard(primary_task.result())
 
 
 async def _anext_or_invalidated(
