@@ -6,11 +6,13 @@ import asyncio
 import logging
 import re
 from datetime import UTC, datetime
+from hashlib import sha256
 from itertools import count
 from typing import Any, Literal
 
 from arq import Retry
-from sqlalchemy import select, text, update
+from arq.connections import ArqRedis
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.github import GitHubAppClient, GitHubError
@@ -20,10 +22,15 @@ from app.owners.registry import OwnerRegistry, get_owner_registry
 
 logger = logging.getLogger(__name__)
 SYNC_JOB = "sync_repository_catalog"
+SPACE_SYNC_JOB = "sync_space_membership"
+PR_SPACE_SYNC_JOB = "sync_space_pull_requests"
+PR_REPO_SYNC_JOB = "sync_repository_pull_requests"
+PR_RECONCILE_MINUTES = 5
 REFRESH_JOB_PREFIX = "repository-catalog:"
 _SYNC_LOCK = 622708512103101
 _DISCOVERY_TIMEOUT_SECONDS = 30
 _PR_SYNC_TIMEOUT_SECONDS = 30
+_PR_EVENT_BATCH_SECONDS = 10
 _REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 CatalogSyncResult = Literal["complete", "partial", "failed"]
 
@@ -75,7 +82,7 @@ async def _deactivate_spaces(session: AsyncSession, space_ids: list[str]) -> Non
     )
 
 
-async def _sync_space(
+async def _sync_space_membership(
     session: AsyncSession, registry: OwnerRegistry, space: RepositorySpace, context: OwnerContext
 ) -> CatalogSyncResult:
     installation_id = None if space.kind == "PAT" else int(space.id)
@@ -91,6 +98,7 @@ async def _sync_space(
             # A rejected PAT no longer grants access to any repository in its space.
             await _deactivate_spaces(session, [space.id])
             space.synced_at = None
+            return "partial"
         logger.warning("Repository catalog listing failed for space %s (HTTP %s)", space.id, error.status_code)
         return "failed"
 
@@ -122,32 +130,139 @@ async def _sync_space(
         if entry is None:
             entry = RepositoryCatalogEntry(space_id=space.id, full_name=name)
             session.add(entry)
-            entries[name] = entry
         entry.owner_id = owner_id
         entry.active = True
-    # Publish membership changes even when PR enrichment times out.
-    await session.commit()
+    space.synced_at = datetime.now(UTC)
+    return "complete"
 
+
+async def _try_space_lock(session: AsyncSession, space_id: str) -> bool:
+    return bool(
+        await session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:space_id, :seed))"),
+            {"space_id": space_id, "seed": _SYNC_LOCK},
+        )
+    )
+
+
+async def sync_space_membership(ctx: dict, space_id: str) -> CatalogSyncResult:
+    registry = get_owner_registry()
+    async with ctx["session_factory"]() as session, session.begin():
+        if not await _try_space_lock(session, space_id):
+            raise Retry(defer=10)
+        space = await session.get(RepositorySpace, space_id)
+        if space is None or not space.active:
+            return "failed"
+        owner = registry.get(space.owner_id)
+        if owner is None or registry.is_disabled(space.owner_id):
+            return "failed"
+        return await _sync_space_membership(session, registry, space, owner)
+
+
+async def _sync_space_pulls(
+    session: AsyncSession, registry: OwnerRegistry, space: RepositorySpace, *, repository: str | None = None
+) -> CatalogSyncResult:
+    owner = registry.get(space.owner_id)
+    if owner is None or registry.is_disabled(space.owner_id):
+        return "failed"
+
+    installation_id = None if space.kind == "PAT" else int(space.id)
+    query = (
+        select(RepositoryCatalogEntry.full_name, RepositoryCatalogEntry.owner_id)
+        .where(RepositoryCatalogEntry.space_id == space.id, RepositoryCatalogEntry.active.is_(True))
+        .order_by(RepositoryCatalogEntry.full_name)
+    )
+    if repository is not None:
+        query = query.where(func.lower(RepositoryCatalogEntry.full_name) == repository.lower())
+
+    names = []
+    for name, owner_id in await session.execute(query):
+        route = registry.resolve(
+            name, installation_id=installation_id, explicit_owner=space.owner_id if installation_id is None else None
+        )
+        if not route.rejected() and route.owner_id == owner_id:
+            names.append(name)
+
+    client = GitHubAppClient.from_credentials(owner.github, owner_id=space.owner_id, installation_id=installation_id)
     semaphore = asyncio.Semaphore(6)
+    results: dict[str, list[dict[str, Any]] | None] = {}
+
+    async def fetch(name: str) -> None:
+        snapshot, authoritative = await _open_pulls(client, name, semaphore)
+        if authoritative:
+            results[name] = snapshot
+
     try:
         async with asyncio.timeout(_PR_SYNC_TIMEOUT_SECONDS):
-            pulls = await asyncio.gather(*(_open_pulls(client, name, semaphore) for name in routes))
+            await asyncio.gather(*(fetch(name) for name in names))
     except TimeoutError:
         logger.warning("Repository catalog PR sync timed out for space %s", space.id)
-        return "partial"
 
-    complete = True
-    for name, (snapshot, authoritative) in zip(routes, pulls, strict=True):
-        if authoritative:
-            entry = entries[name]
-            entry.open_prs = snapshot
-            entry.open_pr_count = len(snapshot) if snapshot is not None else None
-        complete = complete and authoritative
-    if complete:
-        space.synced_at = datetime.now(UTC)
-    else:
-        logger.warning("Repository catalog has incomplete PR data for space %s", space.id)
-    return "complete" if complete else "partial"
+    # A completed denial clears its snapshot even if a different repository timed out.
+    for name, snapshot in results.items():
+        await session.execute(
+            update(RepositoryCatalogEntry)
+            .where(
+                RepositoryCatalogEntry.space_id == space.id,
+                RepositoryCatalogEntry.full_name == name,
+                RepositoryCatalogEntry.active.is_(True),
+                select(RepositorySpace.id)
+                .where(RepositorySpace.id == space.id, RepositorySpace.active.is_(True))
+                .exists(),
+            )
+            .values(open_prs=snapshot, open_pr_count=len(snapshot) if snapshot is not None else None)
+        )
+    return "complete" if len(results) == len(names) else "partial"
+
+
+async def enqueue_repository_pr_event(redis: ArqRedis, repository: str) -> None:
+    if not _REPO_NAME.fullmatch(repository) or {".", ".."}.intersection(repository.split("/")):
+        return
+    name = repository.lower()
+    bucket = int(datetime.now(UTC).timestamp()) // _PR_EVENT_BATCH_SECONDS
+    await redis.enqueue_job(
+        PR_REPO_SYNC_JOB,
+        name,
+        _job_id=f"catalog-pr:{sha256(name.encode()).hexdigest()}:{bucket}",
+        _defer_until=datetime.fromtimestamp((bucket + 1) * _PR_EVENT_BATCH_SECONDS, UTC),
+    )
+
+
+async def enqueue_pr_reconciliation(ctx: dict) -> None:
+    async with ctx["session_factory"]() as session:
+        space_ids = await session.scalars(select(RepositorySpace.id).where(RepositorySpace.active.is_(True)))
+        for space_id in space_ids:
+            await ctx["redis"].enqueue_job(PR_SPACE_SYNC_JOB, space_id, _job_id=f"catalog-pr-sweep:{space_id}")
+
+
+async def sync_space_pull_requests(ctx: dict, space_id: str, repository: str | None = None) -> None:
+    async with ctx["session_factory"]() as session, session.begin():
+        if not await _try_space_lock(session, space_id):
+            raise Retry(defer=10)
+        space = await session.get(RepositorySpace, space_id)
+        if space is not None and space.active:
+            await _sync_space_pulls(session, get_owner_registry(), space, repository=repository)
+
+
+async def sync_repository_pull_requests(ctx: dict, repository: str) -> None:
+    async with ctx["session_factory"]() as session:
+        space_ids = list(
+            await session.scalars(
+                select(RepositoryCatalogEntry.space_id)
+                .join(RepositorySpace, RepositoryCatalogEntry.space_id == RepositorySpace.id)
+                .where(
+                    RepositoryCatalogEntry.active.is_(True),
+                    RepositorySpace.active.is_(True),
+                    func.lower(RepositoryCatalogEntry.full_name) == repository.lower(),
+                )
+                .distinct()
+            )
+        )
+    for space_id in space_ids:
+        bucket = int(datetime.now(UTC).timestamp()) // _PR_EVENT_BATCH_SECONDS
+        await ctx["redis"].enqueue_job(
+            PR_SPACE_SYNC_JOB, space_id, repository, _job_id=f"catalog-pr-space:{space_id}:{repository}:{bucket}"
+        )
 
 
 async def _discover_spaces(
@@ -230,14 +345,21 @@ async def sync_repository_catalog(ctx: dict, space_ids: list[str] | None = None)
         targets = [space.id for space in spaces if not chosen or space.id in chosen]
         if not targets:
             return "failed"
+        if space_ids is None:
+            for space_id in targets:
+                await ctx["redis"].enqueue_job(SPACE_SYNC_JOB, space_id, _job_id=f"catalog-space:{space_id}")
+            return "complete" if complete else "partial"
         complete = complete and (not chosen or chosen == set(targets))
         updated = 0
         for space_id in targets:
-            async with sessions() as session:
-                space = await session.get(RepositorySpace, space_id)
-                assert space is not None
-                synced = await _sync_space(session, registry, space, owners[space.owner_id])
-                await session.commit()
+            synced = await sync_space_membership(ctx, space_id)
+            if synced == "complete":
+                async with sessions() as session, session.begin():
+                    if not await _try_space_lock(session, space_id):
+                        raise Retry(defer=10)
+                    space = await session.get(RepositorySpace, space_id)
+                    assert space is not None
+                    synced = await _sync_space_pulls(session, registry, space)
             complete = complete and synced == "complete"
             updated += int(synced != "failed")
         if complete:

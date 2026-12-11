@@ -155,8 +155,11 @@ function RepositoriesContent() {
   }, [router]);
 
   const spaceParam = searchParams.get("space");
-  const filterParams = searchParams.getAll("filter_space");
-  if (!selectedRepo && spaceParam && filterParams.length === 0) filterParams.push(spaceParam);
+  const requestedFilters = searchParams.getAll("filter_space");
+  if (!selectedRepo && spaceParam && requestedFilters.length === 0) requestedFilters.push(spaceParam);
+  const filterParams = spacesState === "loaded"
+    ? requestedFilters.filter((id) => spaces.some((space) => String(space.id) === id))
+    : requestedFilters;
   const filterKey = JSON.stringify(filterParams);
   const selectedSpace = spaceParam ? spaces.find((space) => String(space.id) === spaceParam) : undefined;
   const spaceId = selectedSpace?.id;
@@ -523,7 +526,7 @@ function RepositoriesContent() {
           timer = setTimeout(poll, 1500);
           return;
         }
-        if (result.status !== "failed") setRefreshVersion((version) => version + 1);
+        setRefreshVersion((version) => version + 1);
         if (result.status === "partial") setRefreshError("Some repository data could not be refreshed.");
         if (result.status === "failed") setRefreshError("Repository refresh failed.");
       } catch (err) {
@@ -590,7 +593,7 @@ function RepositoriesContent() {
         </div>
 
         <div className="toolbar repository-toolbar">
-          <span className="muted">{displaySpace?.login}{displaySpace?.synced_at && ` · Synced ${formatDate(displaySpace.synced_at)}`}</span>
+          <span className="muted">{displaySpace?.login}{displaySpace?.synced_at && ` · Catalog synced ${formatDate(displaySpace.synced_at)}`}</span>
           <div className="toolbar-right">{refreshControl}</div>
         </div>
         {refreshNotice}
@@ -848,7 +851,7 @@ function RepositoriesContent() {
             <input type="checkbox" checked={hideEmptyPrs} onChange={handleToggleHideEmpty} className="toggle-input" />
             <span className="toggle-text">Hide repos without open PRs</span>
           </label>
-          {lastSynced && <span className="muted" title="Oldest sync across selected spaces">Synced {formatDate(lastSynced)}</span>}
+          {lastSynced && <span className="muted" title="Oldest sync across selected spaces">Catalog synced {formatDate(lastSynced)}</span>}
         </div>
         <div className="toolbar-right">
           {spaces.length > 0 && <SpacePicker spaces={spaces} selected={filterParams} onChange={handleSpaceChange} />}

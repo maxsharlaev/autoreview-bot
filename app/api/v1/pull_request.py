@@ -28,7 +28,7 @@ from app.security.webhook_config import (
 )
 from app.services.constants import HANDLED_ACTIONS, SKIP_DRAFT, SKIP_FORK, SKIP_REPO
 from app.services.progress_status import report_webhook_skip, reporter_for_owner
-from app.services.repository_catalog import SYNC_JOB
+from app.services.repository_catalog import SYNC_JOB, enqueue_repository_pr_event
 from app.services.review_enqueue import QueueBusyError, queue_review
 from app.services.visibility import repository_visibility
 
@@ -49,12 +49,22 @@ def _full_name(payload: dict[str, Any]) -> str | None:
     return None
 
 
-async def _schedule_catalog_update(request: Request, event: str | None) -> None:
-    if event not in {"repository", "installation", "installation_repositories"} or not get_settings().admin_api_enabled:
+async def _schedule_catalog_update(request: Request, event: str | None, payload: dict[str, Any]) -> None:
+    if event not in {"pull_request", "repository", "installation", "installation_repositories"}:
+        return
+    if not get_settings().admin_api_enabled:
         return
     try:
         async with asyncio.timeout(0.25):
-            await get_redis(request).enqueue_job(SYNC_JOB, _job_id=f"catalog-access:{int(time.time()) // 60}")
+            redis = get_redis(request)
+            if event == "pull_request":
+                if payload.get("action") in ("opened", "reopened", "closed", "synchronize", "edited"):
+                    repository = payload.get("repository")
+                    full_name = repository.get("full_name") if isinstance(repository, dict) else None
+                    if isinstance(full_name, str):
+                        await enqueue_repository_pr_event(redis, full_name)
+            else:
+                await redis.enqueue_job(SYNC_JOB, _job_id=f"catalog-access:{int(time.time()) // 60}")
     except (RedisError, TimeoutError):
         logger.warning("Could not schedule repository catalog update")
 
@@ -171,7 +181,7 @@ async def pull_request_webhook(
         raise HTTPException(status_code=401, detail="invalid signature")
 
     payload = await request.json() if body else {}
-    await _schedule_catalog_update(request, x_github_event)
+    await _schedule_catalog_update(request, x_github_event, payload)
 
     # Early return for ping events (202 for Mode A backward compatibility)
     if x_github_event in {None, "ping"}:
@@ -333,7 +343,7 @@ async def pull_request_webhook_for_owner(
         raise HTTPException(status_code=401, detail="invalid signature")
 
     payload = await request.json() if body else {}
-    await _schedule_catalog_update(request, x_github_event)
+    await _schedule_catalog_update(request, x_github_event, payload)
 
     # Early return for ping events (202 for Mode A backward compatibility)
     if x_github_event in {None, "ping"}:

@@ -103,7 +103,32 @@ async def test_sync_and_read_catalog_without_github(factory, registry) -> None:
         "from_credentials",
         side_effect=lambda credentials, **_: app if credentials.kind == "app" else pat,
     ):
-        assert await catalog.sync_repository_catalog({"session_factory": factory}) == "complete"
+        redis = SimpleNamespace(enqueue_job=AsyncMock())
+        ctx = {"session_factory": factory, "redis": redis}
+        assert await catalog.sync_repository_catalog(ctx) == "complete"
+        assert {call.args for call in redis.enqueue_job.await_args_list} == {
+            (catalog.SPACE_SYNC_JOB, "9"),
+            (catalog.SPACE_SYNC_JOB, "pat:personal"),
+        }
+        assert await catalog.sync_space_membership(ctx, "9") == "complete"
+        assert await catalog.sync_space_membership(ctx, "pat:personal") == "complete"
+        app.list_open_pulls.assert_not_awaited()
+        pat.list_open_pulls.assert_not_awaited()
+        redis.enqueue_job.reset_mock()
+        await catalog.enqueue_pr_reconciliation(ctx)
+        assert {call.args for call in redis.enqueue_job.await_args_list} == {
+            (catalog.PR_SPACE_SYNC_JOB, "9"),
+            (catalog.PR_SPACE_SYNC_JOB, "pat:personal"),
+        }
+        await catalog.sync_space_pull_requests(ctx, "9")
+        await catalog.sync_space_pull_requests(ctx, "pat:personal")
+        redis.enqueue_job.reset_mock()
+        await catalog.sync_repository_pull_requests(ctx, "Acme/OTHER")
+        assert redis.enqueue_job.await_args.args == (catalog.PR_SPACE_SYNC_JOB, "pat:personal", "Acme/OTHER")
+        assert redis.enqueue_job.await_count == 1
+        pat.list_open_pulls.reset_mock()
+        await catalog.sync_space_pull_requests(ctx, "pat:personal", "Acme/OTHER")
+        pat.list_open_pulls.assert_awaited_once_with("acme", "other")
 
     api = _app(factory)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test") as client:
@@ -163,15 +188,15 @@ async def test_only_complete_scan_changes_memberships(factory, registry) -> None
     registry.owners.pop("bot")
     with patch.object(catalog.GitHubAppClient, "from_credentials", return_value=pat):
         ctx = {"session_factory": factory}
-        assert await catalog.sync_repository_catalog(ctx) == "complete"
+        assert await catalog.sync_repository_catalog(ctx, []) == "complete"
         pat.list_pat_repos_page.side_effect = [([], True, None), GitHubError("rate limit", status_code=403)]
-        assert await catalog.sync_repository_catalog(ctx) == "failed"
+        assert await catalog.sync_space_membership(ctx, "pat:personal") == "failed"
         async with factory() as session:
             entry = await session.scalar(select(RepositoryCatalogEntry))
             assert entry.active and entry.open_pr_count == 1
         pat.list_pat_repos_page.side_effect = None
         pat.list_pat_repos_page.return_value = ([], False, None)
-        assert await catalog.sync_repository_catalog(ctx) == "complete"
+        assert await catalog.sync_repository_catalog(ctx, []) == "complete"
         async with factory() as session:
             entry = await session.scalar(select(RepositoryCatalogEntry))
             assert not entry.active and entry.open_prs is None
@@ -181,12 +206,12 @@ async def test_only_complete_scan_changes_memberships(factory, registry) -> None
             response = await client.get("/api/v1/admin/repos/acme/repo?pat_owner_id=personal")
             assert response.status_code == 404
         pat.list_pat_repos_page.return_value = ([{"full_name": "acme/repo"}], False, None)
-        assert await catalog.sync_repository_catalog(ctx) == "complete"
+        assert await catalog.sync_repository_catalog(ctx, []) == "complete"
         async with factory() as session:
             entry = await session.scalar(select(RepositoryCatalogEntry))
             assert entry.active and entry.open_pr_count == 1
         pat.list_pat_repos_page.side_effect = GitHubError("Bad credentials", status_code=401)
-        assert await catalog.sync_repository_catalog(ctx) == "failed"
+        assert await catalog.sync_space_membership(ctx, "pat:personal") == "partial"
         async with factory() as session:
             entry = await session.scalar(select(RepositoryCatalogEntry))
             assert not entry.active and entry.open_prs is None
@@ -217,17 +242,28 @@ async def test_slow_pr_sync_keeps_memberships_and_other_space_updates(factory, r
     async with factory.begin() as session:
         session.add(RepositorySpace(id="pat:second", owner_id="second", login="second", kind="PAT"))
         await session.flush()
-        session.add(
-            RepositoryCatalogEntry(
-                space_id="pat:second",
-                full_name="acme/revoked",
-                owner_id="second",
-                open_pr_count=1,
-                open_prs=[{"number": 1}],
-            )
+        session.add_all(
+            [
+                RepositoryCatalogEntry(
+                    space_id="pat:second",
+                    full_name="acme/revoked",
+                    owner_id="second",
+                    open_pr_count=1,
+                    open_prs=[{"number": 1}],
+                ),
+                RepositoryCatalogEntry(
+                    space_id="pat:second",
+                    full_name="acme/denied",
+                    owner_id="second",
+                    open_pr_count=1,
+                    open_prs=[{"number": 2}],
+                ),
+            ]
         )
 
-    async def stall(*_args):
+    async def stall_or_deny(_owner, repo):
+        if repo == "denied":
+            raise GitHubError("Resource not accessible by personal access token", status_code=403)
         await asyncio.sleep(20)
 
     healthy = SimpleNamespace(
@@ -235,8 +271,10 @@ async def test_slow_pr_sync_keeps_memberships_and_other_space_updates(factory, r
         list_open_pulls=AsyncMock(return_value=[{"number": 7, "title": "Healthy PR"}]),
     )
     slow = SimpleNamespace(
-        list_pat_repos_page=AsyncMock(return_value=([{"full_name": "acme/slow"}], False, None)),
-        list_open_pulls=AsyncMock(side_effect=stall),
+        list_pat_repos_page=AsyncMock(
+            return_value=([{"full_name": "acme/slow"}, {"full_name": "acme/denied"}], False, None)
+        ),
+        list_open_pulls=AsyncMock(side_effect=stall_or_deny),
     )
     monkeypatch.setattr(catalog, "_PR_SYNC_TIMEOUT_SECONDS", 0.03)
     with patch.object(
@@ -244,12 +282,13 @@ async def test_slow_pr_sync_keeps_memberships_and_other_space_updates(factory, r
         "from_credentials",
         side_effect=lambda _, owner_id, **__: slow if owner_id == "second" else healthy,
     ):
-        assert await catalog.sync_repository_catalog({"session_factory": factory}) == "partial"
+        assert await catalog.sync_repository_catalog({"session_factory": factory}, []) == "partial"
     async with factory() as session:
         rows = {row.full_name: row for row in await session.scalars(select(RepositoryCatalogEntry))}
         assert rows["acme/healthy"].open_pr_count == 1
         assert rows["acme/slow"].active and rows["acme/slow"].open_prs is None
         assert not rows["acme/revoked"].active
+        assert rows["acme/denied"].active and rows["acme/denied"].open_prs is None
 
 
 @pytest.mark.parametrize(("role", "expected"), [("viewer", 403), ("admin", 202)])

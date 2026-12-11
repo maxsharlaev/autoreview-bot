@@ -138,11 +138,11 @@ async function renderPage() {
   return view;
 }
 
-it("waits for the worker before reloading the repository list", async () => {
+it.each(["complete", "failed"])("reloads the repository list after a %s refresh", async (status) => {
   nav.params = new URLSearchParams("space=1");
   let finishRefresh!: () => void;
   api.getRepositoryRefresh.mockImplementationOnce(() => new Promise((resolve) => {
-    finishRefresh = () => resolve({ id: "job-1", status: "complete" });
+    finishRefresh = () => resolve({ id: "job-1", status });
   }));
   render(<RepositoriesPage />);
   await waitFor(() => expect(api.getRepositories).toHaveBeenCalledTimes(1));
@@ -155,6 +155,7 @@ it("waits for the worker before reloading the repository list", async () => {
   await act(async () => finishRefresh());
   await waitFor(() => expect(api.getRepositories).toHaveBeenCalledTimes(2));
   expect(api.getSpaces).toHaveBeenCalledTimes(2);
+  if (status === "failed") expect(await screen.findByText("Repository refresh failed.")).toBeTruthy();
 });
 
 it("reloads the current repository details after a manual refresh", async () => {
