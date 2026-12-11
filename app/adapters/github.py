@@ -58,6 +58,18 @@ class GitHubError(RuntimeError):
         self.status_code = status_code
 
 
+def _open_pulls_batch(response: httpx.Response, owner: str, repo: str) -> list[dict[str, Any]]:
+    try:
+        batch = response.json()
+    except ValueError:
+        raise GitHubError(f"GET pulls -> invalid JSON body for {owner}/{repo}") from None
+    if not isinstance(batch, list) or any(
+        not isinstance(pull, dict) or type(pull.get("number")) is not int or pull["number"] < 1 for pull in batch
+    ):
+        raise GitHubError(f"GET pulls -> unexpected body for {owner}/{repo}")
+    return batch
+
+
 @dataclass
 class PullRequestInfo:
     number: int
@@ -631,9 +643,7 @@ class GitHubAppClient:
                 params={"state": "open", "per_page": 100, "page": page},
                 _evict_on_401=True,
             )
-            batch = response.json()
-            if not batch:
-                break
+            batch = _open_pulls_batch(response, owner, repo)
             pulls.extend(batch)
             if len(batch) < 100:
                 break
@@ -652,9 +662,7 @@ class GitHubAppClient:
             params={"state": "open", "per_page": per_page, "page": page},
             _evict_on_401=True,
         )
-        batch = response.json()
-        if not isinstance(batch, list):
-            raise GitHubError(f"GET pulls page -> unexpected body for {owner}/{repo}")
+        batch = _open_pulls_batch(response, owner, repo)
         link = response.headers.get("link") or ""
         return batch, 'rel="next"' in link
 
@@ -668,10 +676,7 @@ class GitHubAppClient:
             params={"state": "open", "per_page": 1, "page": 1},
             _evict_on_401=True,
         )
-        batch = response.json()
-        if not isinstance(batch, list):
-            raise GitHubError(f"GET pulls -> unexpected body for {owner}/{repo}")
-        return bool(batch)
+        return bool(_open_pulls_batch(response, owner, repo))
 
     async def list_app_installations(self) -> list[dict[str, Any]]:
         """List all installations accessible to the authenticated GitHub App.

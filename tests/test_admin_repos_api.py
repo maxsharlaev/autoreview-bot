@@ -301,6 +301,46 @@ def test_pat_space_returns_bad_gateway_for_malformed_repo_list(github_response: 
     assert response.json() == {"detail": "github api error"}
 
 
+@pytest.mark.parametrize("query", ["", "&limit=50"])
+@pytest.mark.parametrize(
+    "failed_probe",
+    [
+        pytest.param(httpx.Response(200, text="<html>Proxy error</html>"), id="html"),
+        pytest.param(httpx.Response(200, json=[{"number": "invalid"}]), id="invalid-pull"),
+    ],
+)
+def test_pat_space_keeps_repos_with_unknown_open_pull_status(failed_probe: httpx.Response, query: str) -> None:
+    settings = _settings()
+    pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
+    registry = FakeOwnerRegistry({pat.id: pat})
+
+    async def github_request(_method: str, url: str, **_kwargs: object) -> httpx.Response:
+        if url.endswith("/user/repos"):
+            return httpx.Response(200, json=[{"full_name": "acme/healthy"}, {"full_name": "acme/unknown"}])
+        if url.endswith("/repos/acme/unknown/pulls"):
+            return failed_probe
+        assert url.endswith("/repos/acme/healthy/pulls")
+        return httpx.Response(200, json=[{"number": 42}])
+
+    with (
+        patch("app.api.admin_auth.get_settings", return_value=settings),
+        patch.object(admin_api, "get_settings", return_value=settings),
+        patch.object(admin_api, "get_owner_registry", return_value=registry),
+        patch.object(admin_api.GitHubAppClient, "_request", AsyncMock(side_effect=github_request)),
+        patch.object(admin_api, "_get_open_findings_by_severity", AsyncMock(return_value=AdminOpenFindings())),
+        patch.object(admin_api, "_get_last_run_at", AsyncMock(return_value=None)),
+    ):
+        client = _client(FakeSession(), FakeRedis(), settings)
+        _login_as_root(client)
+        response = client.get(f"/api/v1/admin/spaces/pat%3Apersonal/repos?hide_empty_prs=true{query}")
+
+    assert response.status_code == 200
+    assert [(item["full_name"], item["has_open_prs"], item["open_pr_count"]) for item in response.json()["items"]] == [
+        ("acme/healthy", True, None if query else 1),
+        ("acme/unknown", None, None),
+    ]
+
+
 @pytest.mark.parametrize("app_available", [True, False])
 def test_mixed_spaces_keep_pat_available(app_available: bool) -> None:
     settings = _settings()
