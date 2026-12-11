@@ -1170,6 +1170,40 @@ def test_space_repos_without_limit_returns_the_whole_installation() -> None:
         listed.assert_awaited_once_with(1001)
 
 
+@pytest.mark.parametrize("query", ["", "&pr_limit=50"])
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        pytest.param({"head": None}, id="null-head"),
+        pytest.param({"head": {"sha": 123}}, id="invalid-sha"),
+        pytest.param({"title": 123}, id="invalid-title"),
+    ],
+)
+def test_pat_repo_detail_returns_bad_gateway_for_malformed_pull_metadata(metadata: dict, query: str) -> None:
+    settings = _settings()
+    pat = OwnerContext("default", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
+    registry = FakeOwnerRegistry({pat.id: pat})
+    session = FakeSession()
+    github_response = httpx.Response(200, json=[{"number": 42, **metadata}])
+
+    with (
+        patch("app.api.admin_auth.get_settings", return_value=settings),
+        patch.object(admin_api, "get_settings", return_value=settings),
+        patch.object(admin_api, "get_owner_registry", return_value=registry),
+        patch.object(admin_api.GitHubAppClient, "_request", AsyncMock(return_value=github_response)) as request,
+    ):
+        client = _client(session, FakeRedis(), settings)
+        _login_as_root(client)
+        query_result = SimpleNamespace(all=lambda: [], scalar_one=lambda: 0, scalars=lambda: SimpleNamespace(all=list))
+        with patch.object(session, "execute", AsyncMock(return_value=query_result)):
+            response = client.get(f"/api/v1/admin/repos/acme/repo?pat_owner_id=default{query}")
+
+    request.assert_awaited_once()
+    assert request.call_args.args[1].endswith("/repos/acme/repo/pulls")
+    assert response.status_code == 502
+    assert response.json() == {"detail": "github api error"}
+
+
 def test_repo_detail_lists_one_pull_page() -> None:
     session = FakeSession()
     redis = FakeRedis()

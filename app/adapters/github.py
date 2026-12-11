@@ -67,6 +67,14 @@ def _open_pulls_batch(response: httpx.Response, owner: str, repo: str) -> list[d
         not isinstance(pull, dict) or type(pull.get("number")) is not int or pull["number"] < 1 for pull in batch
     ):
         raise GitHubError(f"GET pulls -> unexpected body for {owner}/{repo}")
+    for pull in batch:
+        head = pull.get("head", {})
+        title = pull.get("title")
+        if not isinstance(head, dict):
+            raise GitHubError(f"GET pulls -> invalid head for {owner}/{repo}")
+        sha = head.get("sha")
+        if (sha is not None and not isinstance(sha, str)) or (title is not None and not isinstance(title, str)):
+            raise GitHubError(f"GET pulls -> invalid pull metadata for {owner}/{repo}")
     return batch
 
 
