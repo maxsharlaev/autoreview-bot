@@ -234,6 +234,20 @@ async def _aclose_httpx_response(resp: httpx.Response) -> None:
         pass
 
 
+async def _await_cleanup[T](cleanup: asyncio.Future[T]) -> None:
+    # AnyIO scopes and direct Task.cancel() deliver cancellation independently.
+    cancellation: asyncio.CancelledError | None = None
+    with CancelScope(shield=True):
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+    cleanup.result()
+    if cancellation is not None:
+        raise cancellation
+
+
 async def _race_primary_or_invalidated[T](
     primary: Coroutine[object, object, T],
     rec: JobTokenRecord,
@@ -279,21 +293,24 @@ async def _race_primary_or_invalidated[T](
             raise TimeoutError("expired")
 
         if primary_task in done and not primary_task.cancelled():
+            result = primary_task.result()
             keep_result = True
-            return primary_task.result()
-
+            return result
         raise TimeoutError("idle")
     finally:
-        # A disconnect keeps cancelling the ASGI task. Shield this join so a
-        # second cancellation cannot interrupt HTTPX's connection cleanup.
-        with CancelScope(shield=True):
-            for task in (primary_task, inv_task):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(primary_task, inv_task, return_exceptions=True)
+        for task in (primary_task, inv_task):
+            if not task.done():
+                task.cancel()
+        try:
+            await _await_cleanup(asyncio.gather(primary_task, inv_task, return_exceptions=True))
+        except asyncio.CancelledError:
+            # The caller never received the response if cancellation aborted the return.
+            keep_result = False
+            raise
+        finally:
             if not keep_result and on_discard is not None and not primary_task.cancelled():
                 if primary_task.exception() is None:
-                    await on_discard(primary_task.result())
+                    await _await_cleanup(asyncio.ensure_future(on_discard(primary_task.result())))
 
 
 async def _anext_or_invalidated(

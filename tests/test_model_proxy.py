@@ -95,11 +95,13 @@ async def test_next_request_uses_a_fresh_socket_when_keepalive_would_stall(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "disconnect_at", ["http.response.start", "http.response.body", "http.disconnect", "upstream_read"]
+    "disconnect_at",
+    ["http.response.start", "http.response.body", "http.disconnect", "upstream_read", "direct_cancel"],
 )
 async def test_sse_disconnect_releases_the_upstream_connection(
     proxy_env: dict[str, str], monkeypatch: pytest.MonkeyPatch, disconnect_at: str
 ) -> None:
+    from app.model_proxy import proxy
     from app.model_proxy.main import app
 
     connections = 0
@@ -107,6 +109,22 @@ async def test_sse_disconnect_releases_the_upstream_connection(
     disconnected: asyncio.Queue[None] = asyncio.Queue()
     reading_upstream = asyncio.Event()
     sent_body = asyncio.Event()
+    joining = asyncio.Event()
+    finish_join = asyncio.Event()
+    send_error = OSError("downstream disconnected")
+
+    if disconnect_at == "direct_cancel":
+        wait_invalidated = proxy._wait_invalidated
+
+        async def hold_first_join(rec: proxy.JobTokenRecord, wait: float) -> bool:
+            try:
+                return await wait_invalidated(rec, wait)
+            finally:
+                if connections == 1 and not joining.is_set():
+                    joining.set()
+                    await finish_join.wait()
+
+        monkeypatch.setattr(proxy, "_wait_invalidated", hold_first_join)
 
     if disconnect_at == "upstream_read":
         from httpcore._backends.anyio import AnyIOStream
@@ -179,7 +197,7 @@ async def test_sse_disconnect_releases_the_upstream_connection(
             if disconnect_at == "upstream_read" and body_chunk:
                 sent_body.set()
             if message["type"] == disconnect_at:
-                raise OSError("downstream disconnected")
+                raise send_error
             await send(message)
 
         await app(scope, receive_until_disconnect if disconnect_event else receive, disconnecting_send)
@@ -209,9 +227,25 @@ async def test_sse_disconnect_releases_the_upstream_connection(
                 if disconnect_at in {"http.disconnect", "upstream_read"}:
                     response = await client.post("/v1/responses", headers=headers, json={"model": "test"})
                     assert response.status_code == (200 if disconnect_at == "upstream_read" else 499), response.text
+                elif disconnect_at == "direct_cancel":
+                    request = asyncio.create_task(client.post("/v1/responses", headers=headers, json={"model": "test"}))
+                    try:
+                        await asyncio.wait_for(joining.wait(), timeout=2)
+                    finally:
+                        request.cancel()
+                        await asyncio.sleep(0)
+                        request.cancel()
+                        finish_join.set()
+                        with pytest.raises(asyncio.CancelledError):
+                            await request
                 else:
-                    with pytest.raises(ClientDisconnect):
+                    with pytest.raises((ClientDisconnect, OSError, ExceptionGroup)) as error:
                         await client.post("/v1/responses", headers=headers, json={"model": "test"})
+                    if isinstance(error.value, ExceptionGroup):
+                        matched, unexpected = error.value.split(lambda exc: exc is send_error)
+                        assert matched is not None and unexpected is None
+                    elif isinstance(error.value, OSError):
+                        assert error.value is send_error
         sent_body.clear()
         reading_upstream.clear()
 
