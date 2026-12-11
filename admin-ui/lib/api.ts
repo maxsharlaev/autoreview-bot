@@ -13,14 +13,18 @@ export type LoginResponse = {
   kind: string;
 };
 
+export type SpaceId = number | `pat:${string}`;
+
 export type SpaceItem = {
-  id: number;
+  id: SpaceId;
   login: string;
-  type: "User" | "Organization";
+  type: "User" | "Organization" | "PAT";
 };
 
 export type SpaceListResponse = {
   items: SpaceItem[];
+  warning?: string;
+  app_lookup_pending?: boolean;
 };
 
 export type OpenFindings = {
@@ -163,6 +167,18 @@ export function logout(): Promise<void> {
   return apiPost<void>("/logout", {});
 }
 
+export function getSpaces(waitForApps = false, signal?: AbortSignal, installationId?: string): Promise<SpaceListResponse> {
+  const params = new URLSearchParams();
+  if (waitForApps) params.set("wait_for_apps", "true");
+  if (installationId) params.set("installation_id", installationId);
+  const path = params.size ? `/repository-spaces?${params}` : "/repository-spaces";
+  return apiGet<SpaceListResponse>(path, signal);
+}
+
+export function refreshRepositorySpaces(): Promise<void> {
+  return apiPost<void>("/repository-spaces/refresh", {});
+}
+
 export function getFindings(query: string, signal?: AbortSignal): Promise<AdminFindingList> {
   return withRequestDeadline((deadline) => apiGet<AdminFindingList>(`/findings?${query}`, deadline), signal);
 }
@@ -226,12 +242,8 @@ export function unsuppressFinding(id: string, expectedUpdatedAt: string, session
   );
 }
 
-export function getSpaces(): Promise<SpaceListResponse> {
-  return apiGet<SpaceListResponse>("/spaces");
-}
-
 export function getSpaceRepos(
-  installationId: number,
+  spaceId: SpaceId,
   hideEmptyPrs = true,
   limit = 50,
   offset = 0,
@@ -241,13 +253,14 @@ export function getSpaceRepos(
   params.set("hide_empty_prs", String(hideEmptyPrs));
   params.set("limit", String(limit));
   params.set("offset", String(offset));
-  return apiGet<RepoListResponse>(`/spaces/${installationId}/repos?${params}`, signal);
+  const path = typeof spaceId === "number" ? "/spaces" : "/repository-spaces";
+  return apiGet<RepoListResponse>(`${path}/${encodeURIComponent(spaceId)}/repos?${params}`, signal);
 }
 
 export function getRepoDetail(
   owner: string,
   repo: string,
-  installationId?: number,
+  spaceId?: SpaceId,
   limit = 50,
   offset = 0,
   findingId?: string | null,
@@ -256,8 +269,10 @@ export function getRepoDetail(
   prOffset = 0
 ): Promise<RepoDetailResponse> {
   const params = new URLSearchParams();
-  if (installationId !== undefined) {
-    params.set("installation_id", String(installationId));
+  if (typeof spaceId === "number") {
+    params.set("installation_id", String(spaceId));
+  } else if (spaceId !== undefined) {
+    params.set("pat_owner_id", spaceId.slice("pat:".length));
   }
   params.set("limit", String(limit));
   params.set("offset", String(offset));

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -12,6 +13,9 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 import jwt
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from app.config import Settings, get_settings
 from app.services.visibility import Visibility, repository_visibility
@@ -53,6 +57,26 @@ class GitHubError(RuntimeError):
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+def _open_pulls_batch(response: httpx.Response, owner: str, repo: str) -> list[dict[str, Any]]:
+    try:
+        batch = response.json()
+    except ValueError:
+        raise GitHubError(f"GET pulls -> invalid JSON body for {owner}/{repo}") from None
+    if not isinstance(batch, list) or any(
+        not isinstance(pull, dict) or type(pull.get("number")) is not int or pull["number"] < 1 for pull in batch
+    ):
+        raise GitHubError(f"GET pulls -> unexpected body for {owner}/{repo}")
+    for pull in batch:
+        head = pull.get("head", {})
+        title = pull.get("title")
+        if not isinstance(head, dict):
+            raise GitHubError(f"GET pulls -> invalid head for {owner}/{repo}")
+        sha = head.get("sha")
+        if (sha is not None and not isinstance(sha, str)) or (title is not None and not isinstance(title, str)):
+            raise GitHubError(f"GET pulls -> invalid pull metadata for {owner}/{repo}")
+    return batch
 
 
 @dataclass
@@ -169,7 +193,13 @@ class GitHubAppClient:
     def _jwt(self) -> str:
         now = int(time.time())
         payload = {"iat": now - 60, "exp": now + 540, "iss": str(self._app_id())}
-        return jwt.encode(payload, self._private_key_pem(), algorithm="RS256")
+        try:
+            key = load_pem_private_key(self._private_key_pem().encode(), password=None)
+            if not isinstance(key, RSAPrivateKey):
+                raise ValueError("Expected an RSA private key")
+            return jwt.encode(payload, key, algorithm="RS256")
+        except (jwt.InvalidKeyError, TypeError, ValueError, UnsupportedAlgorithm):
+            raise GitHubError("Invalid GitHub App private key") from None
 
     async def _request(
         self,
@@ -192,7 +222,7 @@ class GitHubAppClient:
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
                 response = await client.request(method, url, headers=headers, json=json, params=params)
-        except httpx.TransportError as exc:
+        except (httpx.TransportError, httpx.DecodingError) as exc:
             # Message has no headers/body: never leaks the token.
             raise GitHubError(f"{method} {url} -> transport error: {type(exc).__name__}") from None
         if response.status_code >= 400:
@@ -622,9 +652,7 @@ class GitHubAppClient:
                 params={"state": "open", "per_page": 100, "page": page},
                 _evict_on_401=True,
             )
-            batch = response.json()
-            if not batch:
-                break
+            batch = _open_pulls_batch(response, owner, repo)
             pulls.extend(batch)
             if len(batch) < 100:
                 break
@@ -643,9 +671,7 @@ class GitHubAppClient:
             params={"state": "open", "per_page": per_page, "page": page},
             _evict_on_401=True,
         )
-        batch = response.json()
-        if not isinstance(batch, list):
-            raise GitHubError(f"GET pulls page -> unexpected body for {owner}/{repo}")
+        batch = _open_pulls_batch(response, owner, repo)
         link = response.headers.get("link") or ""
         return batch, 'rel="next"' in link
 
@@ -659,10 +685,7 @@ class GitHubAppClient:
             params={"state": "open", "per_page": 1, "page": 1},
             _evict_on_401=True,
         )
-        batch = response.json()
-        if not isinstance(batch, list):
-            raise GitHubError(f"GET pulls -> unexpected body for {owner}/{repo}")
-        return bool(batch)
+        return bool(_open_pulls_batch(response, owner, repo))
 
     async def list_app_installations(self) -> list[dict[str, Any]]:
         """List all installations accessible to the authenticated GitHub App.
@@ -681,9 +704,27 @@ class GitHubAppClient:
                 token=self._jwt(),
                 params={"per_page": 100, "page": page},
             )
-            batch = response.json()
-            if not batch:
-                break
+            try:
+                batch = response.json()
+            except ValueError:
+                raise GitHubError("GET app/installations -> invalid JSON body") from None
+            if not isinstance(batch, list):
+                raise GitHubError("GET app/installations -> expected a list")
+            for installation in batch:
+                if not isinstance(installation, dict):
+                    raise GitHubError("GET app/installations -> invalid installation")
+                installation_id = installation.get("id")
+                if type(installation_id) is not int or installation_id < 1:
+                    raise GitHubError("GET app/installations -> invalid installation ID")
+                account = installation.get("account")
+                if account is not None and (
+                    not isinstance(account, dict)
+                    or any(
+                        account.get(field) is not None and not isinstance(account[field], str)
+                        for field in ("login", "type")
+                    )
+                ):
+                    raise GitHubError("GET app/installations -> invalid installation account")
             installations.extend(batch)
             if len(batch) < 100:
                 break
@@ -711,6 +752,32 @@ class GitHubAppClient:
         token = data["token"]
         _INSTALLATION_TOKEN_CACHE[cache_key] = (token, time.time() + 3500)
         return token
+
+    async def list_pat_repos_page(self, *, page: int, per_page: int) -> tuple[list[dict[str, Any]], bool, None]:
+        """List one page of repositories accessible to this personal token."""
+        token = self._personal_token()
+        if not token:
+            raise GitHubError("list_pat_repos_page requires personal token authentication")
+        response = await self._request(
+            "GET",
+            f"{API}/user/repos",
+            token=token,
+            params={"per_page": per_page, "page": page, "sort": "full_name", "direction": "asc"},
+        )
+        try:
+            repos = response.json()
+        except ValueError:
+            raise GitHubError("GET user/repos -> invalid JSON body") from None
+        if not isinstance(repos, list):
+            raise GitHubError("GET user/repos -> unexpected body")
+        for repo in repos:
+            full_name = repo.get("full_name") if isinstance(repo, dict) else None
+            if not isinstance(full_name, str):
+                raise GitHubError("GET user/repos -> invalid repository name")
+            owner, _, name = full_name.partition("/")
+            if any(part in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in (owner, name)):
+                raise GitHubError("GET user/repos -> invalid repository name")
+        return repos, "next" in response.links, None
 
     async def list_installation_repos_page(
         self, installation_id: int, *, page: int, per_page: int

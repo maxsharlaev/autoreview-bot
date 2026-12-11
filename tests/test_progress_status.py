@@ -386,7 +386,7 @@ def _webhook_client():
     app = FastAPI()
     app.include_router(router)
     app.state.session_factory = MagicMock()
-    app.state.redis = MagicMock()
+    app.state.redis = MagicMock(set=AsyncMock())
     return TestClient(app)
 
 

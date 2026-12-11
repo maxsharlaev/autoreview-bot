@@ -293,7 +293,7 @@ def _post_webhook(registry: OwnerRegistry, path: str, body: bytes, secret: str, 
 
     app = FastAPI()
     app.include_router(webhook.router)
-    app.state.redis = MagicMock()
+    app.state.redis = MagicMock(set=AsyncMock())
     app.dependency_overrides[get_session] = no_session
     with (
         patch.object(webhook, "get_owner_registry", return_value=registry),

@@ -8,7 +8,9 @@ import {
   getSpaces,
   getSpaceRepos,
   getRepoDetail,
+  refreshRepositorySpaces,
   type AdminMe,
+  type SpaceId,
   type SpaceItem,
   type RepoItem,
   type RepoDetailResponse,
@@ -25,7 +27,7 @@ const PRS_LIMIT = 50;
 const REPOS_LIMIT = 50;
 
 function detailRequestKey(
-  spaceId: number,
+  spaceId: SpaceId,
   fullName: string,
   offset: number,
   prOffset: number
@@ -39,22 +41,22 @@ function openPrLabel(repo: RepoItem): string {
   return "—";
 }
 
-function pickSpace(items: SpaceItem[], spaceIdParam: string | null): SpaceItem | null {
-  if (items.length === 0) return null;
-  if (spaceIdParam) {
-    return items.find((space) => String(space.id) === spaceIdParam) ?? items[0];
-  }
-  return items[0];
+function pickSpace(items: SpaceItem[], spaceIdParam: string | null, isRepoLink: boolean): SpaceItem | null {
+  if (spaceIdParam) return items.find((space) => String(space.id) === spaceIdParam) ?? null;
+  // Links created before PAT support referred to the default App space.
+  return (isRepoLink ? items.find((space) => space.type !== "PAT") : items[0]) ?? null;
 }
 
 function SpacesNotice({
   state,
   error,
   count,
+  warning,
 }: {
   state: LoadState;
   error: string | null;
   count: number;
+  warning: string | null;
 }) {
   if (state === "loading") {
     return (
@@ -69,8 +71,7 @@ function SpacesNotice({
         <h2>Error loading spaces</h2>
         <p className="error">{error}</p>
         <p className="muted">
-          The GitHub App installation enumeration failed. Check that the bot has valid App
-          credentials and network access to GitHub.
+          Check the owner configuration, GitHub credentials and network access.
         </p>
       </div>
     );
@@ -80,13 +81,12 @@ function SpacesNotice({
       <div className="card">
         <h2>No spaces found</h2>
         <p className="muted">
-          No GitHub App installations are accessible to this bot. Install the GitHub App on at
-          least one organization or user account.
+          Configure a PAT owner or install the GitHub App on a user or organization.
         </p>
       </div>
     );
   }
-  return null;
+  return warning ? <p role="status" className="card">{warning}</p> : null;
 }
 
 function isAbortError(err: unknown): boolean {
@@ -106,12 +106,18 @@ function RepositoriesContent() {
   const [spaces, setSpaces] = useState<SpaceItem[]>([]);
   const [spacesState, setSpacesState] = useState<LoadState>("idle");
   const [spacesError, setSpacesError] = useState<string | null>(null);
+  const [spacesWarning, setSpacesWarning] = useState<string | null>(null);
+  const [appLookupPending, setAppLookupPending] = useState(false);
+  const [appSpacesComplete, setAppSpacesComplete] = useState(true);
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const [loadedRefreshVersion, setLoadedRefreshVersion] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
 
-  const [selectedSpace, setSelectedSpace] = useState<SpaceItem | null>(null);
   const [repos, setRepos] = useState<RepoItem[]>([]);
   const [reposState, setReposState] = useState<LoadState>("idle");
   const [reposError, setReposError] = useState<string | null>(null);
-  const [reposOffset, setReposOffset] = useState(0);
+  const [reposPage, setReposPage] = useState<{ spaceId?: SpaceId; offset: number }>({ offset: 0 });
   const [reposHasNext, setReposHasNext] = useState(false);
   const [reposTotal, setReposTotal] = useState<number | null>(null);
   const [hideEmptyPrs, setHideEmptyPrs] = useState(true);
@@ -157,16 +163,43 @@ function RepositoriesContent() {
   }, [router]);
 
   const spaceParam = searchParams.get("space");
+  const implicitAppLink = Boolean(selectedRepo) && !spaceParam;
+  const activeListSpace = !spaceParam && !selectedRepo
+    ? spaces.find((space) => space.id === reposPage.spaceId)
+    : undefined;
+  const selectedSpace = implicitAppLink && !appSpacesComplete
+    ? null
+    : activeListSpace ?? pickSpace(spaces, spaceParam, Boolean(selectedRepo));
+  const selectedSpaceId = selectedSpace?.id;
+  const reposOffset = reposPage.spaceId === selectedSpaceId ? reposPage.offset : 0;
+  const spaceMissing = spacesState === "loaded" && !appLookupPending && Boolean(spaceParam || selectedRepo) && !selectedSpace;
 
   useEffect(() => {
     if (!me) return;
     let cancelled = false;
     setSpacesState("loading");
     setSpacesError(null);
+    setAppLookupPending(false);
     getSpaces()
       .then((res) => {
         if (cancelled) return;
+        if (refreshVersion > 0) {
+          detailRequestGen.current += 1;
+          detailRequestKeyRef.current = null;
+          loadedDetailKeyRef.current = null;
+          repoDetailRef.current = null;
+          findingSearchGen.current += 1;
+          lookupResultRef.current = null;
+          setFindingSearchState("idle");
+          setFindingSearchError(null);
+          setLoadedDetailKey(null);
+          setRepoDetail(null);
+          setLoadedRefreshVersion(refreshVersion);
+        }
         setSpaces(res.items);
+        setSpacesWarning(res.warning ?? null);
+        setAppSpacesComplete(!res.warning);
+        setAppLookupPending(Boolean(res.app_lookup_pending));
         setSpacesState("loaded");
       })
       .catch((err) => {
@@ -177,23 +210,41 @@ function RepositoriesContent() {
     return () => {
       cancelled = true;
     };
-  }, [me]);
+  }, [me, refreshVersion, implicitAppLink]);
 
   useEffect(() => {
-    if (spacesState !== "loaded") return;
-    const next = pickSpace(spaces, spaceParam);
-    setSelectedSpace((prev) => (prev?.id === next?.id ? prev : next));
-  }, [spaces, spacesState, spaceParam]);
+    if (!appLookupPending) return;
+    const controller = new AbortController();
+    const target = !selectedSpaceId && spaceParam && /^\d+$/.test(spaceParam) ? spaceParam : undefined;
+    getSpaces(true, controller.signal, target)
+      .then((complete) => {
+        if (controller.signal.aborted) return;
+        setAppLookupPending(false);
+        if (target) {
+          const installation = complete.items.find((space) => String(space.id) === target);
+          if (installation) setSpaces((current) => [...current, installation]);
+        } else {
+          setSpaces(complete.items);
+          setSpacesWarning(complete.warning ?? null);
+          setAppSpacesComplete(!complete.warning);
+        }
+      })
+      .catch(() => {
+        // The first response already reported partial availability.
+        if (!controller.signal.aborted) setAppLookupPending(false);
+      });
+    return () => controller.abort();
+  }, [appLookupPending, spaceParam, selectedSpaceId]);
 
   useEffect(() => {
-    if (!selectedSpace || selectedRepo) return;
+    if (selectedSpaceId === undefined || selectedRepo || spacesState !== "loaded") return;
     const controller = new AbortController();
     reposRequestGen.current += 1;
     const currentGen = reposRequestGen.current;
-    const spaceId = selectedSpace.id;
+    setReposPage((current) => current.spaceId === selectedSpaceId ? current : { spaceId: selectedSpaceId, offset: 0 });
     setReposState("loading");
     setReposError(null);
-    getSpaceRepos(spaceId, hideEmptyPrs, REPOS_LIMIT, reposOffset, controller.signal)
+    getSpaceRepos(selectedSpaceId, hideEmptyPrs, REPOS_LIMIT, reposOffset, controller.signal)
       .then((res) => {
         if (currentGen !== reposRequestGen.current || controller.signal.aborted) return;
         setRepos(res.items);
@@ -211,7 +262,7 @@ function RepositoriesContent() {
       controller.abort();
       reposRequestGen.current += 1;
     };
-  }, [selectedSpace, hideEmptyPrs, reposOffset, selectedRepo]);
+  }, [selectedSpaceId, hideEmptyPrs, reposOffset, selectedRepo, spacesState]);
 
   const loadRepoDetail = useCallback(
     (fullName: string, offset: number, prOffset: number, requestGen: number) => {
@@ -323,7 +374,7 @@ function RepositoriesContent() {
     setFindingSearchError(null);
     setFindingSearchState("searching");
 
-    const installationId = spaceId;
+    const findingSpaceId = spaceId;
     const [owner, repo] = selectedRepo.split("/");
     const findingId = highlightFindingId;
     const repoName = selectedRepo;
@@ -335,7 +386,7 @@ function RepositoriesContent() {
         const res = await getRepoDetail(
           owner,
           repo,
-          installationId,
+          findingSpaceId,
           FINDINGS_LIMIT,
           0,
           findingId,
@@ -347,12 +398,12 @@ function RepositoriesContent() {
         const found = res.open_findings.some((finding) => finding.id === findingId);
         detailRequestGen.current += 1;
         detailRequestKeyRef.current = detailRequestKey(
-          installationId,
+          findingSpaceId,
           repoName,
           res.offset,
           res.pr_offset
         );
-        const key = `${installationId}:${repoName}`;
+        const key = `${findingSpaceId}:${repoName}`;
         loadedDetailKeyRef.current = key;
         repoDetailRef.current = res;
         lookupResultRef.current = { key: lookupKey, status: found ? "found" : "not_found" };
@@ -387,7 +438,7 @@ function RepositoriesContent() {
         lookupResultRef.current = null;
       }
     };
-  }, [userReady, spaceId, selectedRepo, highlightFindingId]);
+  }, [userReady, spaceId, selectedRepo, highlightFindingId, loadedRefreshVersion]);
 
   useEffect(() => {
     if (findingSearchState === "found" && highlightFindingId && repoDetail) {
@@ -416,11 +467,8 @@ function RepositoriesContent() {
   }, [selectedRepo]);
 
   function handleSpaceChange(event: React.ChangeEvent<HTMLSelectElement>) {
-    const id = Number(event.target.value);
-    const space = spaces.find((s) => s.id === id);
+    const space = spaces.find((s) => String(s.id) === event.target.value);
     if (space) {
-      setReposOffset(0);
-      setSelectedSpace(space);
       const params = new URLSearchParams();
       params.set("space", String(space.id));
       router.replace(`?${params.toString()}`);
@@ -428,16 +476,16 @@ function RepositoriesContent() {
   }
 
   function handleToggleHideEmpty() {
-    setReposOffset(0);
+    setReposPage({ spaceId: selectedSpaceId, offset: 0 });
     setHideEmptyPrs((prev) => !prev);
   }
 
   function handlePrevReposPage() {
-    setReposOffset((prev) => Math.max(0, prev - REPOS_LIMIT));
+    setReposPage({ spaceId: selectedSpaceId, offset: Math.max(0, reposOffset - REPOS_LIMIT) });
   }
 
   function handleNextReposPage() {
-    if (reposHasNext) setReposOffset((prev) => prev + REPOS_LIMIT);
+    if (reposHasNext) setReposPage({ spaceId: selectedSpaceId, offset: reposOffset + REPOS_LIMIT });
   }
 
   function formatDate(dateStr: string | null): string {
@@ -454,7 +502,9 @@ function RepositoriesContent() {
   }
 
   function handleRepoClick(fullName: string) {
+    if (!selectedSpace) return;
     const params = new URLSearchParams(searchParams.toString());
+    params.set("space", String(selectedSpace.id));
     params.set("repo", fullName);
     router.push(`?${params.toString()}`);
   }
@@ -511,6 +561,35 @@ function RepositoriesContent() {
     );
   }
 
+  async function handleRefresh() {
+    setRefreshing(true);
+    setRefreshError(null);
+    try {
+      await refreshRepositorySpaces();
+      setRefreshVersion((version) => version + 1);
+    } catch (err) {
+      setRefreshError(err instanceof Error ? err.message : "Failed to refresh repositories");
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
+  const refreshControl = me.role === "admin" && (
+    <div className="toolbar">
+      <button
+        type="button"
+        className="secondary"
+        disabled={refreshing || spacesState === "loading"}
+        onClick={handleRefresh}
+      >
+        {refreshing ? "Refreshing…" : "Refresh"}
+      </button>
+      {refreshError && (
+        <span role="alert" className="error">{refreshError}</span>
+      )}
+    </div>
+  );
+
   if (selectedRepo) {
     const isSearchingFinding = findingSearchState === "searching";
     const findingNotFound = findingSearchState === "not_found" && highlightFindingId;
@@ -526,7 +605,11 @@ function RepositoriesContent() {
           </button>
         </div>
 
-        <SpacesNotice state={spacesState} error={spacesError} count={spaces.length} />
+        {refreshControl}
+        <SpacesNotice state={spacesState} error={spacesError} count={spaces.length} warning={spacesWarning} />
+
+        {appLookupPending && !selectedSpace && <p className="muted">Loading GitHub App spaces…</p>}
+        {spaceMissing && <p role="alert" className="card card-error">The selected space is unavailable.</p>}
 
         {spacesState === "loaded" && selectedSpace && isSearchingFinding && (
           <div className="card">
@@ -772,7 +855,10 @@ function RepositoriesContent() {
 
   return (
     <Shell user={me} pageTitle="Repositories">
-      <SpacesNotice state={spacesState} error={spacesError} count={spaces.length} />
+      {refreshControl}
+      <SpacesNotice state={spacesState} error={spacesError} count={spaces.length} warning={spacesWarning} />
+
+      {spaceMissing && <p role="alert" className="card card-error">The selected space is unavailable.</p>}
 
       {spacesState === "loaded" && spaces.length > 0 && (
         <>
@@ -787,6 +873,7 @@ function RepositoriesContent() {
                 value={selectedSpace?.id ?? ""}
                 onChange={handleSpaceChange}
               >
+                {spaceMissing && <option value="" disabled>Select a space</option>}
                 {spaces.map((space) => (
                   <option key={space.id} value={space.id}>
                     {space.login} ({space.type})
@@ -807,20 +894,20 @@ function RepositoriesContent() {
             </div>
           </div>
 
-          {reposState === "loading" && (
+          {!spaceMissing && reposState === "loading" && (
             <div className="card">
               <p className="muted">Loading repositories…</p>
             </div>
           )}
 
-          {reposState === "error" && (
+          {!spaceMissing && reposState === "error" && (
             <div className="card card-error">
               <h2>Error loading repositories</h2>
               <p className="error">{reposError}</p>
             </div>
           )}
 
-          {reposState === "loaded" && repos.length === 0 && (
+          {!spaceMissing && reposState === "loaded" && repos.length === 0 && (
             <div className="card">
               <h2>No repositories</h2>
               <p className="muted">
@@ -831,7 +918,7 @@ function RepositoriesContent() {
             </div>
           )}
 
-          {reposState === "loaded" && repos.length > 0 && (
+          {!spaceMissing && reposState === "loaded" && repos.length > 0 && (
             <div className="table-container">
               <table className="table">
                 <thead>
@@ -895,7 +982,7 @@ function RepositoriesContent() {
             </div>
           )}
 
-          {reposState === "loaded" && (reposOffset > 0 || reposHasNext) && (
+          {!spaceMissing && reposState === "loaded" && (reposOffset > 0 || reposHasNext) && (
             <div className="pagination">
               <button
                 type="button"

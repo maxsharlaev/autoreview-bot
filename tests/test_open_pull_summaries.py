@@ -63,6 +63,28 @@ async def test_exact_full_page_without_link_has_no_next_page() -> None:
 
 
 @pytest.mark.asyncio
+async def test_pat_repo_page_uses_the_personal_token_and_reports_next_link(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _client()
+    calls = []
+
+    async def request(method: str, url: str, **kwargs: object) -> httpx.Response:
+        assert method == "GET"
+        assert url == "https://api.github.com/user/repos"
+        assert kwargs["token"] == "test-pat"
+        calls.append(kwargs["params"])
+        return httpx.Response(
+            200,
+            json=[{"full_name": "acme/repo-2"}],
+            headers={"link": '<https://api.github.com/user/repos?page=3>; rel="next"'},
+        )
+
+    monkeypatch.setattr(client, "_personal_token", lambda: "test-pat")
+    monkeypatch.setattr(client, "_request", request)
+    assert await client.list_pat_repos_page(page=2, per_page=50) == ([{"full_name": "acme/repo-2"}], True, None)
+    assert calls == [{"page": 2, "per_page": 50, "sort": "full_name", "direction": "asc"}]
+
+
+@pytest.mark.asyncio
 async def test_presence_probe_requests_a_single_pull() -> None:
     client = _client()
 

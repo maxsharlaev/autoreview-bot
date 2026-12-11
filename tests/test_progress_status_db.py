@@ -267,7 +267,7 @@ async def test_cleanup_marks_stale_rows_in_database(session_factory) -> None:
 
 
 def _redis(side_effect):
-    redis = MagicMock()
+    redis = MagicMock(set=AsyncMock())
     redis.enqueue_job = AsyncMock(side_effect=side_effect)
     return redis
 
@@ -477,7 +477,7 @@ async def _queue_trigger(session_factory, reporter, redis, *, trigger, force, re
 
 
 def _ok_redis():
-    redis = MagicMock()
+    redis = MagicMock(set=AsyncMock())
     redis.enqueue_job = AsyncMock(side_effect=lambda *_a, **_kw: MagicMock(job_id=f"job-{uuid.uuid4().hex[:6]}"))
     return redis
 

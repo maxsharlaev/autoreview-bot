@@ -198,6 +198,22 @@ class AdminSpaceListResponse(BaseModel):
     items: list[AdminSpaceItem]
 
 
+class AdminPatSpaceItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    login: str
+    type: Literal["PAT"]
+
+
+class AdminRepositorySpaceListResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[AdminSpaceItem | AdminPatSpaceItem]
+    warning: str | None = None
+    app_lookup_pending: bool | None = None
+
+
 class AdminOpenFindings(BaseModel):
     """Open findings aggregated by severity."""
 

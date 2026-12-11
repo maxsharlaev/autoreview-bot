@@ -18,6 +18,7 @@ from app.owners.registry import (
     REJECT_UNKNOWN_OWNER,
     get_owner_registry,
 )
+from app.services.admin_repository_cache import signal_repository_change
 from app.services.constants import SKIP_REPO
 from app.services.manual_review import ManualReviewRequest, pr_payload_from_request
 from app.services.progress_status import reporter_for_owner
@@ -158,6 +159,7 @@ async def start_review(
         raise HTTPException(status_code=503, detail={"code": "pr_queue_busy"}, headers={"Retry-After": "5"}) from exc
     except HeadCheckError as exc:
         raise HTTPException(status_code=502, detail=f"github: {exc}") from exc
+    await signal_repository_change(get_redis(request), full_name)
     return {
         "status": run.status,
         "review_run_id": str(run.id),

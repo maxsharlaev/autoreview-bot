@@ -463,7 +463,7 @@ def _post_disabled(path_owner: str, headers: dict[str, str], registry: OwnerRegi
     app = FastAPI()
     app.include_router(router)
     app.state.session_factory = MagicMock()
-    app.state.redis = MagicMock()
+    app.state.redis = MagicMock(set=AsyncMock())
     with patch("app.api.v1.pull_request.get_owner_registry", return_value=registry or build_registry()):
         return TestClient(app).post(
             f"/pull-request/{path_owner}", content=BODY, headers={"X-GitHub-Event": "ping", **headers}
@@ -581,7 +581,7 @@ def test_only_disabled_owners_api_selector_reports_disabled(selector, via) -> No
 
     app = FastAPI()
     app.include_router(router)
-    app.state.redis = MagicMock()
+    app.state.redis = MagicMock(set=AsyncMock())
 
     async def _no_session():
         yield MagicMock()
