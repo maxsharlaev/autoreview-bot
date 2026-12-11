@@ -1006,8 +1006,21 @@ async def _open_pull_counts(client: GitHubAppClient, full_names: list[str]) -> d
     return counts
 
 
-@router.get("/spaces/{space_id}/repos", response_model=AdminRepoListResponse)
+@router.get("/spaces/{installation_id}/repos", response_model=AdminRepoListResponse)
 async def list_space_repos(
+    installation_id: int,
+    session: SessionDep,
+    _: AdminPrincipalDep,
+    hide_empty_prs: Annotated[bool, Query()] = True,
+    limit: Annotated[int | None, Query(ge=1, le=_MAX_LIMIT)] = None,
+    offset: Annotated[int | None, Query(ge=0)] = None,
+) -> AdminRepoListResponse:
+    """List repositories in a GitHub App installation."""
+    return await _list_space_repositories(session, hide_empty_prs, limit, offset, installation_id=installation_id)
+
+
+@router.get("/repository-spaces/{space_id}/repos", response_model=AdminRepoListResponse)
+async def list_pat_space_repos(
     space_id: str,
     session: SessionDep,
     _: AdminPrincipalDep,
@@ -1015,34 +1028,34 @@ async def list_space_repos(
     limit: Annotated[int | None, Query(ge=1, le=_MAX_LIMIT)] = None,
     offset: Annotated[int | None, Query(ge=0)] = None,
 ) -> AdminRepoListResponse:
-    """List repositories in a space.
+    """List repositories in a PAT space such as pat:example."""
+    if not space_id.startswith("pat:"):
+        raise HTTPException(status_code=422, detail="invalid PAT space ID")
+    return await _list_space_repositories(
+        session, hide_empty_prs, limit, offset, pat_owner_id=space_id.removeprefix("pat:")
+    )
 
-    Omitting limit returns the whole installation and the exact open-PR count, matching
-    the original contract. Passing limit returns that one page and only checks presence.
-    The pull-request list is loaded, one page at a time, from the repository detail.
 
-    Args:
-        space_id: A numeric GitHub installation ID or a PAT space such as pat:example
-        hide_empty_prs: If True (default), drop repos in this response that have no open PRs
-        limit: GitHub repositories per page. Also the maximum number of presence probes.
-        offset: Must be a multiple of limit. Selects that page of the GitHub list.
-    """
+async def _list_space_repositories(
+    session: SessionDep,
+    hide_empty_prs: bool,
+    limit: int | None,
+    offset: int | None,
+    *,
+    installation_id: int | None = None,
+    pat_owner_id: str | None = None,
+) -> AdminRepoListResponse:
     registry = get_owner_registry()
     if not registry.owners:
         raise HTTPException(status_code=503, detail="no owner configured")
 
-    installation_id = None
-    pat_owner_id = None
-    if space_id.startswith("pat:"):
-        pat_owner_id = space_id.removeprefix("pat:")
+    if pat_owner_id is not None:
         space_owner_id = pat_owner_id
         space_owner_ctx = registry.get(space_owner_id)
         if space_owner_ctx is None or space_owner_ctx.github.kind != "pat":
             raise HTTPException(status_code=404, detail="space not found")
     else:
-        if len(space_id) > 20 or not space_id.isascii() or not space_id.isdecimal():
-            raise HTTPException(status_code=422, detail="invalid space ID")
-        installation_id = int(space_id)
+        assert installation_id is not None
         if not _has_app_backed_owners():
             raise HTTPException(status_code=503, detail="no app-backed owners configured")
         try:
@@ -1089,7 +1102,7 @@ async def list_space_repos(
             response_limit = limit
             response_offset = offset
     except GitHubError as exc:
-        logger.warning("Failed to list repos for space %s: %s", space_id, exc)
+        logger.warning("Failed to list repos for space %s: %s", installation_id or f"pat:{pat_owner_id}", exc)
         raise HTTPException(status_code=502, detail="github api error") from None
 
     candidates: list[tuple[str, str]] = []

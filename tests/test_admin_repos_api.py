@@ -143,6 +143,16 @@ def test_spaces_requires_auth() -> None:
         assert resp.status_code == 401
 
 
+def test_installation_repositories_keep_the_legacy_openapi_parameter() -> None:
+    schema = _app(FakeSession(), FakeRedis()).openapi()
+    operation = schema["paths"]["/api/v1/admin/spaces/{installation_id}/repos"]["get"]
+    assert operation["operationId"] == "list_space_repos_api_v1_admin_spaces__installation_id__repos_get"
+    path_parameters = [parameter for parameter in operation["parameters"] if parameter["in"] == "path"]
+    assert [
+        (parameter["name"], parameter["schema"]["type"], parameter["required"]) for parameter in path_parameters
+    ] == [("installation_id", "integer", True)]
+
+
 def test_spaces_lists_installations() -> None:
     session = FakeSession()
     redis = FakeRedis()
@@ -247,7 +257,7 @@ def test_pat_space_lists_allowed_repos_and_opens_details() -> None:
             ],
         }
 
-        response = client.get("/api/v1/admin/spaces/pat%3Apersonal/repos?limit=50&offset=50")
+        response = client.get("/api/v1/admin/repository-spaces/pat%3Apersonal/repos?limit=50&offset=50")
         assert response.status_code == 200
         assert [item["full_name"] for item in response.json()["items"]] == ["acme/allowed"]
         assert response.json()["has_next"] is True
@@ -267,7 +277,7 @@ def test_pat_space_lists_allowed_repos_and_opens_details() -> None:
         assert client.get("/api/v1/admin/repos/acme/claimed?pat_owner_id=personal").status_code == 404
         assert client.get("/api/v1/admin/repos/outside/repo?pat_owner_id=personal").status_code == 404
         assert client.get("/api/v1/admin/repos/acme/allowed?pat_owner_id=personal&installation_id=7").status_code == 422
-        assert client.get("/api/v1/admin/spaces/pat:missing/repos").status_code == 404
+        assert client.get("/api/v1/admin/repository-spaces/pat:missing/repos").status_code == 404
         assert from_credentials.call_count == 1
         enumerate_installations.assert_not_awaited()
 
@@ -300,7 +310,7 @@ def test_pat_space_returns_bad_gateway_for_malformed_repo_list(github_response: 
     ):
         client = _client(FakeSession(), FakeRedis(), settings)
         _login_as_root(client)
-        response = client.get(f"/api/v1/admin/spaces/pat%3Apersonal/repos{query}")
+        response = client.get(f"/api/v1/admin/repository-spaces/pat%3Apersonal/repos{query}")
 
     assert response.status_code == 502, response.json()
     assert response.json() == {"detail": "github api error"}
@@ -339,7 +349,7 @@ def test_pat_space_keeps_repos_with_unknown_open_pull_status(failed_probe: httpx
     ):
         client = _client(FakeSession(), FakeRedis(), settings)
         _login_as_root(client)
-        response = client.get(f"/api/v1/admin/spaces/pat%3Apersonal/repos?hide_empty_prs=true{query}")
+        response = client.get(f"/api/v1/admin/repository-spaces/pat%3Apersonal/repos?hide_empty_prs=true{query}")
 
     assert response.status_code == 200
     assert [(item["full_name"], item["has_open_prs"], item["open_pr_count"]) for item in response.json()["items"]] == [

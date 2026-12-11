@@ -144,7 +144,8 @@ export function getSpaceRepos(
   params.set("hide_empty_prs", String(hideEmptyPrs));
   params.set("limit", String(limit));
   params.set("offset", String(offset));
-  return apiGet<RepoListResponse>(`/spaces/${encodeURIComponent(spaceId)}/repos?${params}`, signal);
+  const path = typeof spaceId === "number" ? "/spaces" : "/repository-spaces";
+  return apiGet<RepoListResponse>(`${path}/${encodeURIComponent(spaceId)}/repos?${params}`, signal);
 }
 
 export function getRepoDetail(

@@ -55,7 +55,7 @@ describe("getRepoDetail", () => {
     await getRepoDetail("acme", "repo", "pat:personal");
 
     const [[listUrl], [detailUrl]] = fetchMock.mock.calls;
-    expect(listUrl).toContain("/spaces/pat%3Apersonal/repos?hide_empty_prs=false&limit=50&offset=50");
+    expect(listUrl).toContain("/repository-spaces/pat%3Apersonal/repos?hide_empty_prs=false&limit=50&offset=50");
     expect(detailUrl).toContain("/repos/acme/repo?pat_owner_id=personal");
     expect(detailUrl).not.toContain("installation_id");
   });
