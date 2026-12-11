@@ -779,16 +779,6 @@ class GitHubAppClient:
                 raise GitHubError("GET user/repos -> invalid repository name")
         return repos, "next" in response.links, None
 
-    async def list_pat_repos(self) -> list[dict[str, Any]]:
-        repos: list[dict[str, Any]] = []
-        page = 1
-        while True:
-            batch, has_next, _ = await self.list_pat_repos_page(page=page, per_page=100)
-            repos.extend(batch)
-            if not batch or not has_next:
-                return repos
-            page += 1
-
     async def list_installation_repos_page(
         self, installation_id: int, *, page: int, per_page: int
     ) -> tuple[list[dict[str, Any]], bool, int | None]:

@@ -95,6 +95,7 @@ def mount_admin_api(app: FastAPI) -> None:
 _MAX_LIMIT = 100
 _DEFAULT_LIMIT = 50
 _PRESENCE_CONCURRENCY = 8
+_APP_SPACE_ENUMERATION_TIMEOUT = 10.0
 _GENERIC_AUTH_ERROR = "invalid credentials"
 _DUMMY_HASH = "$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 _RATE_LIMIT_ERROR = "too many attempts"
@@ -897,14 +898,18 @@ async def list_repository_spaces(
         return AdminRepositorySpaceListResponse(items=pat_spaces)
 
     try:
-        app_spaces = await _list_app_spaces()
+        async with asyncio.timeout(_APP_SPACE_ENUMERATION_TIMEOUT if pat_spaces else None):
+            app_spaces = await _list_app_spaces()
+    except TimeoutError:
+        if not pat_spaces:
+            raise
+        logger.warning("GitHub App installation enumeration timed out")
     except HTTPException as exc:
         if exc.status_code != 502 or not pat_spaces:
             raise
-        return AdminRepositorySpaceListResponse(
-            items=pat_spaces, warning="GitHub App spaces are temporarily unavailable."
-        )
-    return AdminRepositorySpaceListResponse(items=[*app_spaces, *pat_spaces])
+    else:
+        return AdminRepositorySpaceListResponse(items=[*app_spaces, *pat_spaces])
+    return AdminRepositorySpaceListResponse(items=pat_spaces, warning="GitHub App spaces are temporarily unavailable.")
 
 
 def _owner_id_filter_set(owner_id: str) -> set[str]:
@@ -1025,7 +1030,7 @@ async def list_pat_space_repos(
     session: SessionDep,
     _: AdminPrincipalDep,
     hide_empty_prs: Annotated[bool, Query()] = True,
-    limit: Annotated[int | None, Query(ge=1, le=_MAX_LIMIT)] = None,
+    limit: Annotated[int, Query(ge=1, le=_MAX_LIMIT)] = _DEFAULT_LIMIT,
     offset: Annotated[int | None, Query(ge=0)] = None,
 ) -> AdminRepoListResponse:
     """List repositories in a PAT space such as pat:example."""
@@ -1083,10 +1088,8 @@ async def _list_space_repositories(
 
     try:
         if limit is None:
-            if installation_id is None:
-                repos = await gh_client.list_pat_repos()
-            else:
-                repos = await gh_client.list_installation_repos(installation_id)
+            assert installation_id is not None
+            repos = await gh_client.list_installation_repos(installation_id)
             has_next = False
             total_count: int | None = len(repos)
             response_limit = len(repos)

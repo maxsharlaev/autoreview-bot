@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
@@ -353,9 +354,40 @@ def test_pat_space_keeps_repos_with_unknown_open_pull_status(failed_probe: httpx
 
     assert response.status_code == 200
     assert [(item["full_name"], item["has_open_prs"], item["open_pr_count"]) for item in response.json()["items"]] == [
-        ("acme/healthy", True, None if query else 1),
+        ("acme/healthy", True, None),
         ("acme/unknown", None, None),
     ]
+
+
+def test_pat_repo_list_without_limit_fetches_only_one_page_and_probes_presence() -> None:
+    settings = _settings()
+    pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
+    registry = FakeOwnerRegistry({pat.id: pat})
+    requests = []
+
+    async def github_request(_method: str, url: str, *, params: dict, **_kwargs: object) -> httpx.Response:
+        requests.append((url, params))
+        if url.endswith("/user/repos"):
+            headers = {"link": '<https://api.github.com/user/repos?page=2>; rel="next"'} if params["page"] == 1 else {}
+            return httpx.Response(200, json=[{"full_name": f"acme/repo-{params['page']}"}], headers=headers)
+        return httpx.Response(200, json=[{"number": 42}])
+
+    with (
+        patch("app.api.admin_auth.get_settings", return_value=settings),
+        patch.object(admin_api, "get_settings", return_value=settings),
+        patch.object(admin_api, "get_owner_registry", return_value=registry),
+        patch.object(admin_api.GitHubAppClient, "_request", AsyncMock(side_effect=github_request)),
+        patch.object(admin_api, "_get_open_findings_by_severity", AsyncMock(return_value=AdminOpenFindings())),
+        patch.object(admin_api, "_get_last_run_at", AsyncMock(return_value=None)),
+    ):
+        client = _client(FakeSession(), FakeRedis(), settings)
+        _login_as_root(client)
+        response = client.get("/api/v1/admin/repository-spaces/pat%3Apersonal/repos")
+
+    assert response.status_code == 200
+    assert [(params["page"], params["per_page"]) for _, params in requests] == [(1, 50), (1, 1)]
+    assert response.json()["has_next"] is True
+    assert [item["full_name"] for item in response.json()["items"]] == ["acme/repo-1"]
 
 
 @pytest.mark.parametrize("app_available", [True, False])
@@ -390,6 +422,40 @@ def test_mixed_spaces_keep_pat_available(app_available: bool) -> None:
         assert response.json() == {"items": [{"id": 7, "login": "acme", "type": "Organization"}, pat_item]}
     else:
         assert response.json() == {"items": [pat_item], "warning": "GitHub App spaces are temporarily unavailable."}
+
+
+def test_mixed_spaces_keep_pat_available_when_app_enumeration_times_out() -> None:
+    settings = _settings()
+    pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
+    registry = FakeOwnerRegistry({pat.id: pat, "app-owner": FakeOwnerContext("app-owner")})
+    cancelled = False
+
+    async def slow_enumeration() -> tuple[list[_InstallationInfo], dict[int, str]]:
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(0.1)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        return _make_installations([(7, "acme", "Organization", "app-owner")])
+
+    with (
+        patch("app.api.admin_auth.get_settings", return_value=settings),
+        patch.object(admin_api, "get_settings", return_value=settings),
+        patch.object(admin_api, "get_owner_registry", return_value=registry),
+        patch.object(admin_api, "_APP_SPACE_ENUMERATION_TIMEOUT", 0.01),
+        patch.object(admin_api, "_enumerate_all_installations", slow_enumeration),
+    ):
+        client = _client(FakeSession(), FakeRedis(), settings)
+        _login_as_root(client)
+        response = client.get("/api/v1/admin/repository-spaces")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "items": [{"id": "pat:personal", "login": "personal", "type": "PAT"}],
+        "warning": "GitHub App spaces are temporarily unavailable.",
+    }
+    assert cancelled
 
 
 def test_mixed_spaces_keep_pat_available_with_a_malformed_app_key() -> None:
