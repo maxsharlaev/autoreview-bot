@@ -528,7 +528,7 @@ async def test_legacy_repo_counts_cache_only_the_exact_count() -> None:
     github = SimpleNamespace(list_open_pulls=list_pulls)
 
     for _ in range(2):
-        assert await admin_api._open_pull_counts(github, cache, ["acme/repo"]) == {"acme/repo": 2}
+        assert await admin_api._open_pull_counts(github, cache, ["acme/repo"]) == ({"acme/repo": 2}, set())
 
     list_pulls.assert_awaited_once_with("acme", "repo")
     assert [json.loads(value) for key, value in redis.store.items() if ":data:" in key] == [2]
@@ -562,6 +562,53 @@ def test_repo_detail_checks_github_access_on_each_request(query: str) -> None:
 
     assert upstream.await_count == 2
     assert not any(":data:" in key for key in redis.store)
+
+
+@pytest.mark.parametrize(
+    ("status", "message", "detail_status", "listed"),
+    [
+        (404, "Not Found", 404, False),
+        (403, "Resource not accessible by personal access token", 404, False),
+        (403, "API rate limit exceeded", 502, True),
+    ],
+)
+def test_repo_list_after_github_refuses_detail(status: int, message: str, detail_status: int, listed: bool) -> None:
+    settings = _settings()
+    pat = OwnerContext("default", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
+    registry = FakeOwnerRegistry({pat.id: pat})
+    access_error = None
+
+    async def github_request(_method: str, url: str, **_kwargs: object) -> httpx.Response:
+        if url.endswith("/user/repos"):
+            return httpx.Response(200, json=[{"full_name": "acme/repo"}])
+        assert url.endswith("/repos/acme/repo/pulls")
+        if access_error is not None:
+            raise access_error
+        return httpx.Response(200, json=[{"number": 42}])
+
+    with (
+        patch("app.api.admin_auth.get_settings", return_value=settings),
+        patch.object(admin_api, "get_settings", return_value=settings),
+        patch.object(admin_api, "get_owner_registry", return_value=registry),
+        patch.object(admin_api.GitHubAppClient, "_request", AsyncMock(side_effect=github_request)) as upstream,
+        patch.object(
+            admin_api, "_get_open_findings_by_severity", AsyncMock(return_value=AdminOpenFindings())
+        ) as load_findings,
+        patch.object(admin_api, "_get_last_run_at", AsyncMock(return_value=None)),
+    ):
+        client = _client(FakeSession(), FakeRedis(), settings)
+        _login_as_root(client)
+        list_url = "/api/v1/admin/repository-spaces/pat%3Adefault/repos?hide_empty_prs=false"
+        assert [item["full_name"] for item in client.get(list_url).json()["items"]] == ["acme/repo"]
+
+        access_error = admin_api.GitHubError(message, status_code=status)
+        assert client.get("/api/v1/admin/repos/acme/repo?pat_owner_id=default").status_code == detail_status
+        response = client.get(list_url)
+        assert response.status_code == 200
+        assert [item["full_name"] for item in response.json()["items"]] == (["acme/repo"] if listed else [])
+        assert load_findings.await_count == (2 if listed else 1)
+
+    assert sum(call.args[1].endswith("/user/repos") for call in upstream.await_args_list) == 1
 
 
 def test_pat_repo_list_without_limit_fetches_only_one_page_and_probes_presence() -> None:

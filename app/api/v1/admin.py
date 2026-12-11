@@ -63,7 +63,7 @@ from app.services.admin_passwords import (
     averify_password,
     password_too_short,
 )
-from app.services.admin_repository_cache import RepositoryCache, invalidate_repository_cache
+from app.services.admin_repository_cache import RepositoryCache, invalidate_repository_cache, signal_repository_change
 from app.services.admin_root_crypto import get_root_credentials
 from app.services.admin_sessions import (
     check_and_bump_rate_limit,
@@ -1137,12 +1137,19 @@ async def _get_last_run_at(session: Any, full_name: str, owner_id: str | None = 
     return result.scalar_one_or_none()
 
 
+def _repository_access_denied(error: GitHubError) -> bool:
+    if error.status_code == 404:
+        return True
+    return error.status_code == 403 and "resource not accessible by " in str(error).lower()
+
+
 async def _open_pull_presence(
     client: GitHubAppClient, cache: RepositoryCache, full_names: list[str], *, deadline: float | None = None
-) -> dict[str, bool | None]:
+) -> tuple[dict[str, bool | None], set[str]]:
     """Whether each repository has an open pull request. One REST call per name, no later pages."""
     semaphore = asyncio.Semaphore(_PRESENCE_CONCURRENCY)
     presence: dict[str, bool | None] = {}
+    denied: set[str] = set()
 
     async def probe(full_name: str) -> None:
         owner, repo = full_name.split("/", 1)
@@ -1151,7 +1158,10 @@ async def _open_pull_presence(
                 presence[full_name] = await cache.fetch(
                     ("has-open-pull",), lambda: client.has_open_pull(owner, repo), repository=full_name
                 )
-            except GitHubError:
+            except GitHubError as exc:
+                if _repository_access_denied(exc):
+                    denied.add(full_name)
+                    return
                 logger.warning("open PR presence probe failed for %s", full_name)
                 presence[full_name] = None
 
@@ -1161,16 +1171,21 @@ async def _open_pull_presence(
     except TimeoutError:
         if deadline is None:
             raise
-        logger.warning("Open PR presence probes timed out after %d of %d repositories", len(presence), len(full_names))
-    return presence
+        logger.warning(
+            "Open PR presence probes timed out after %d of %d repositories",
+            len(presence) + len(denied),
+            len(full_names),
+        )
+    return presence, denied
 
 
 async def _open_pull_counts(
     client: GitHubAppClient, cache: RepositoryCache, full_names: list[str]
-) -> dict[str, int | None]:
+) -> tuple[dict[str, int | None], set[str]]:
     """Exact open-pull counts. One full listing per repository, for the unpaged contract."""
     semaphore = asyncio.Semaphore(_PRESENCE_CONCURRENCY)
     counts: dict[str, int | None] = {}
+    denied: set[str] = set()
 
     async def fetch(full_name: str) -> None:
         owner, repo = full_name.split("/", 1)
@@ -1181,12 +1196,15 @@ async def _open_pull_counts(
         async with semaphore:
             try:
                 counts[full_name] = await cache.fetch(("open-pull-count",), count, repository=full_name)
-            except GitHubError:
+            except GitHubError as exc:
+                if _repository_access_denied(exc):
+                    denied.add(full_name)
+                    return
                 logger.warning("open PR count failed for %s", full_name)
                 counts[full_name] = None
 
     await asyncio.gather(*(fetch(full_name) for full_name in full_names))
-    return counts
+    return counts, denied
 
 
 @router.get("/spaces/{installation_id}/repos", response_model=AdminRepoListResponse)
@@ -1313,14 +1331,16 @@ async def _list_space_repositories(
 
     names = [full_name for full_name, _owner_id in candidates]
     if limit is None:
-        counts = await _open_pull_counts(gh_client, cache, names)
-        presence = {name: (None if counts.get(name) is None else counts[name] > 0) for name in names}
+        counts, denied = await _open_pull_counts(gh_client, cache, names)
+        presence = {name: (None if count is None else count > 0) for name, count in counts.items()}
     else:
         counts = {}
-        presence = await _open_pull_presence(gh_client, cache, names, deadline=deadline)
+        presence, denied = await _open_pull_presence(gh_client, cache, names, deadline=deadline)
 
     items: list[AdminRepoItem] = []
     for full_name, owner_id in candidates:
+        if full_name in denied:
+            continue
         has_open = presence.get(full_name)
         open_pr_count = counts.get(full_name) if limit is None else (0 if has_open is False else None)
         if hide_empty_prs and has_open is False:
@@ -1467,6 +1487,10 @@ async def get_repo_detail(
             response_pr_limit = pr_limit
             response_pr_offset = pr_offset
     except GitHubError as exc:
+        if _repository_access_denied(exc):
+            # The list may have cached a successful probe before the detail request was denied.
+            await signal_repository_change(get_redis(request), full_name)
+            raise HTTPException(status_code=404, detail="repository not found or not accessible") from None
         logger.warning("Failed to list open PRs for %s: %s", full_name, exc)
         raise HTTPException(status_code=502, detail="github api error") from None
 
