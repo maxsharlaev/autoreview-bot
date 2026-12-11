@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from datetime import UTC, datetime
 
 from arq.cron import cron
+from arq.worker import func
 
 from app.adapters.slack import SlackClient
 from app.config import get_app_config, get_settings
@@ -18,6 +20,14 @@ from app.services.container_runner_env import ensure_container_runner_env
 from app.services.digest import run_digest
 from app.services.job_deadline import JobDeadline
 from app.services.orchestrator import run_review
+from app.services.repository_catalog import (
+    PR_RECONCILE_MINUTES,
+    enqueue_pr_reconciliation,
+    sync_repository_catalog,
+    sync_repository_pull_requests,
+    sync_space_membership,
+    sync_space_pull_requests,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -221,11 +231,29 @@ def _cron_jobs() -> list:
     jobs = [cron(cleanup_progress_status, minute=set(range(0, 60, 10)))]
     if config.schedule.review_digest.enabled and _digest_enabled_for_any_owner(config):
         jobs.append(cron(digest_open_prs, **parse_cron(config.schedule.review_digest.cron)))
+    if get_settings().admin_api_enabled:
+        jobs.append(cron(scheduled_repository_catalog_sync, minute=set(range(60)), run_at_startup=True))
+        jobs.append(cron(enqueue_pr_reconciliation, minute=set(range(0, 60, PR_RECONCILE_MINUTES)), second=15))
     return jobs
 
 
+async def scheduled_repository_catalog_sync(ctx: dict) -> None:
+    interval = get_app_config().schedule.repository_sync_interval_minutes
+    minute = int(datetime.now(UTC).timestamp()) // 60
+    if minute % interval == 0:
+        await sync_repository_catalog(ctx)
+
+
 class WorkerSettings:
-    functions = [review_pull_request, digest_open_prs, cleanup_progress_status]
+    functions = [
+        review_pull_request,
+        digest_open_prs,
+        cleanup_progress_status,
+        func(sync_repository_catalog, max_tries=30),
+        func(sync_space_membership, max_tries=30, keep_result=0),
+        sync_repository_pull_requests,
+        func(sync_space_pull_requests, max_tries=30, keep_result=0),
+    ]
     cron_jobs = _cron_jobs()
     on_startup = startup
     on_shutdown = shutdown

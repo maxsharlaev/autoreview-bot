@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -126,6 +127,30 @@ def test_webhook_rejects_missing_signature() -> None:
         )
         assert response.status_code == 401
         assert "signature" in response.json()["detail"].lower()
+
+
+def test_signed_pr_close_queues_catalog_update_without_starting_review() -> None:
+    from app.services.repository_catalog import PR_REPO_SYNC_JOB
+
+    app, client = _create_test_app()
+    app.state.redis.enqueue_job = AsyncMock()
+    secret = "webhook-secret-16ch"
+    body = b'{"action":"closed","repository":{"full_name":"Org/Repo"}}'
+    with (
+        patch("app.api.v1.pull_request.is_webhook_enabled", return_value=True),
+        patch("app.api.v1.pull_request.get_normalized_secret", return_value=secret),
+        patch("app.api.v1.pull_request.get_owner_webhook_secrets", return_value={}),
+        patch("app.api.v1.pull_request.get_settings", return_value=SimpleNamespace(admin_api_enabled=True)),
+    ):
+        headers = {"X-GitHub-Event": "pull_request"}
+        rejected = client.post("/pull-request", content=body, headers=headers)
+        assert rejected.status_code == 401
+        app.state.redis.enqueue_job.assert_not_awaited()
+        headers["X-Hub-Signature-256"] = _make_signature(secret, body)
+        response = client.post("/pull-request", content=body, headers=headers)
+        assert response.json()["reason"] == "ignored_action"
+        app.state.redis.enqueue_job.assert_awaited_once()
+        assert app.state.redis.enqueue_job.await_args.args == (PR_REPO_SYNC_JOB, "org/repo")
 
 
 def test_webhook_rejects_wrong_signature() -> None:

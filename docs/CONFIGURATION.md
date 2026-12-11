@@ -52,6 +52,7 @@ Used only by the legacy owner; named owners use their own `owners.<id>.slack` bl
 | Key | Type | Default | Owner | Description |
 | --- | --- | --- | --- | --- |
 | `schedule.review_digest.enabled` | bool | `true` | — | Register the open-PR digest job in the worker. |
+| `schedule.repository_sync_interval_minutes` | int | `1` | 1–60 | Worker interval for refreshing GitHub spaces and repository membership. Requires `ADMIN_API_ENABLED=true`. Open PR snapshots refresh on pull request webhooks and reconcile every five minutes. |
 | `schedule.review_digest.cron` | string | `"0 * * * *"` | — | When the digest runs. **Only the minute and hour fields are used, and only plain numbers:** `"15 * * * *"` runs hourly at :15, `"0 9 * * *"` daily at 09:00. Any other form of a field (`*/15`, lists, ranges) falls back to minute `0` / every hour; day, month and weekday are ignored. Worker time zone. |
 
 The digest runs per owner and only for owners with `features.digest_enabled: true`.

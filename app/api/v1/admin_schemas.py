@@ -190,6 +190,7 @@ class AdminSpaceItem(BaseModel):
     id: int
     login: str
     type: Literal["User", "Organization"]
+    synced_at: datetime | None = None
 
 
 class AdminSpaceListResponse(BaseModel):
@@ -204,14 +205,22 @@ class AdminPatSpaceItem(BaseModel):
     id: str
     login: str
     type: Literal["PAT"]
+    synced_at: datetime | None = None
 
 
 class AdminRepositorySpaceListResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     items: list[AdminSpaceItem | AdminPatSpaceItem]
-    warning: str | None = None
-    app_lookup_pending: bool | None = None
+
+
+class AdminRepositoryRefreshRequest(BaseModel):
+    space_ids: list[str] = Field(default_factory=list, max_length=500)
+
+
+class AdminRepositoryRefreshResponse(BaseModel):
+    id: uuid.UUID
+    status: Literal["pending", "complete", "partial", "failed"]
 
 
 class AdminOpenFindings(BaseModel):
@@ -226,16 +235,12 @@ class AdminOpenFindings(BaseModel):
 
 
 class AdminRepoItem(BaseModel):
-    """A repository within a space.
-
-    open_pr_count is exact when the request lists every pull (limit omitted).
-    A paged request only checks presence: 0 when there are none, null when the
-    count was not computed. has_open_prs is that presence flag.
-    """
+    """A repository within a space."""
 
     model_config = ConfigDict(extra="forbid")
 
     full_name: str
+    space_id: int | str
     open_pr_count: int | None
     # True/False when presence is known. None when GitHub could not be asked.
     has_open_prs: bool | None = None
@@ -285,6 +290,8 @@ class AdminRepoDetailResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     full_name: str
+    space_id: int | str
+    prs_available: bool = True
     open_prs: list[AdminRepoPRItem]
     open_prs_count: int | None = None
     open_prs_has_next: bool = False

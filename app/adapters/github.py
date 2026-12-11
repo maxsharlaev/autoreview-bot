@@ -795,8 +795,11 @@ class GitHubAppClient:
             if exc.status_code == 401:
                 _INSTALLATION_TOKEN_CACHE.pop((self._app_id(), installation_id), None)
             raise
-        data = response.json()
-        batch = data.get("repositories", [])
+        try:
+            data = response.json()
+        except ValueError:
+            raise GitHubError(f"GET installation/repositories -> invalid JSON body for {installation_id}") from None
+        batch = data.get("repositories") if isinstance(data, dict) else None
         if not isinstance(batch, list):
             raise GitHubError(f"GET installation/repositories -> unexpected body for {installation_id}")
         total = data.get("total_count")

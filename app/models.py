@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, func
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -100,6 +100,29 @@ class Repository(TimestampMixin, Base):
     owner_id: Mapped[str] = mapped_column(String(64), default="default", nullable=False, index=True)
 
     pull_requests: Mapped[list[PullRequest]] = relationship(back_populates="repository")
+
+
+class RepositorySpace(Base):
+    __tablename__ = "repository_spaces"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    login: Mapped[str] = mapped_column(String(255), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    app_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class RepositoryCatalogEntry(Base):
+    __tablename__ = "repository_catalog_entries"
+
+    space_id: Mapped[str] = mapped_column(ForeignKey("repository_spaces.id", ondelete="CASCADE"), primary_key=True)
+    full_name: Mapped[str] = mapped_column(String(255), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    open_pr_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    open_prs: Mapped[list | None] = mapped_column(JSONB, nullable=True)
 
 
 class PullRequest(TimestampMixin, Base):

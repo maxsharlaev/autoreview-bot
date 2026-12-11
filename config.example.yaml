@@ -25,6 +25,7 @@ slack:
   channel: "#ai-review"
 
 schedule:
+  repository_sync_interval_minutes: 1 # admin spaces and repository membership
   review_digest:
     enabled: true
     cron: "0 * * * *" # only numeric minute/hour fields; see docs/CONFIGURATION.md#schedule
