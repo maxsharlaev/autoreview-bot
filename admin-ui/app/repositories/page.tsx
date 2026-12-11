@@ -8,6 +8,7 @@ import {
   getSpaces,
   getSpaceRepos,
   getRepoDetail,
+  refreshRepositorySpaces,
   type AdminMe,
   type SpaceId,
   type SpaceItem,
@@ -106,6 +107,9 @@ function RepositoriesContent() {
   const [spacesState, setSpacesState] = useState<LoadState>("idle");
   const [spacesError, setSpacesError] = useState<string | null>(null);
   const [spacesWarning, setSpacesWarning] = useState<string | null>(null);
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
 
   const [repos, setRepos] = useState<RepoItem[]>([]);
   const [reposState, setReposState] = useState<LoadState>("idle");
@@ -167,6 +171,13 @@ function RepositoriesContent() {
     getSpaces()
       .then((res) => {
         if (cancelled) return;
+        if (refreshVersion > 0) {
+          detailRequestGen.current += 1;
+          detailRequestKeyRef.current = null;
+          loadedDetailKeyRef.current = null;
+          setLoadedDetailKey(null);
+          setRepoDetail(null);
+        }
         setSpaces(res.items);
         setSpacesWarning(res.warning ?? null);
         setSpacesState("loaded");
@@ -179,10 +190,10 @@ function RepositoriesContent() {
     return () => {
       cancelled = true;
     };
-  }, [me]);
+  }, [me, refreshVersion]);
 
   useEffect(() => {
-    if (!selectedSpace || selectedRepo) return;
+    if (!selectedSpace || selectedRepo || spacesState !== "loaded") return;
     const controller = new AbortController();
     reposRequestGen.current += 1;
     const currentGen = reposRequestGen.current;
@@ -207,7 +218,7 @@ function RepositoriesContent() {
       controller.abort();
       reposRequestGen.current += 1;
     };
-  }, [selectedSpace, hideEmptyPrs, reposOffset, selectedRepo]);
+  }, [selectedSpace, hideEmptyPrs, reposOffset, selectedRepo, spacesState]);
 
   const loadRepoDetail = useCallback(
     (fullName: string, offset: number, prOffset: number, requestGen: number) => {
@@ -507,6 +518,35 @@ function RepositoriesContent() {
     );
   }
 
+  async function handleRefresh() {
+    setRefreshing(true);
+    setRefreshError(null);
+    try {
+      await refreshRepositorySpaces();
+      setRefreshVersion((version) => version + 1);
+    } catch (err) {
+      setRefreshError(err instanceof Error ? err.message : "Failed to refresh repositories");
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
+  const refreshControl = me.role === "admin" && (
+    <div className="toolbar">
+      <button
+        type="button"
+        className="secondary"
+        disabled={refreshing || spacesState === "loading"}
+        onClick={handleRefresh}
+      >
+        {refreshing ? "Refreshing…" : "Refresh"}
+      </button>
+      {refreshError && (
+        <span role="alert" className="error">{refreshError}</span>
+      )}
+    </div>
+  );
+
   if (selectedRepo) {
     const isSearchingFinding = findingSearchState === "searching";
     const findingNotFound = findingSearchState === "not_found" && highlightFindingId;
@@ -522,6 +562,7 @@ function RepositoriesContent() {
           </button>
         </div>
 
+        {refreshControl}
         <SpacesNotice state={spacesState} error={spacesError} count={spaces.length} warning={spacesWarning} />
 
         {spaceMissing && <p role="alert" className="card card-error">The selected space is unavailable.</p>}
@@ -760,6 +801,7 @@ function RepositoriesContent() {
 
   return (
     <Shell user={me} pageTitle="Repositories">
+      {refreshControl}
       <SpacesNotice state={spacesState} error={spacesError} count={spaces.length} warning={spacesWarning} />
 
       {spaceMissing && <p role="alert" className="card card-error">The selected space is unavailable.</p>}

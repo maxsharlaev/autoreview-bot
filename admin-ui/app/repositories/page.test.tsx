@@ -14,6 +14,7 @@ const api = vi.hoisted(() => ({
   getSpaces: vi.fn(),
   getSpaceRepos: vi.fn(),
   getRepoDetail: vi.fn(),
+  refreshRepositorySpaces: vi.fn(),
   logout: vi.fn(),
 }));
 
@@ -32,6 +33,7 @@ vi.mock("@/lib/api", () => ({
   getSpaces: api.getSpaces,
   getSpaceRepos: api.getSpaceRepos,
   getRepoDetail: api.getRepoDetail,
+  refreshRepositorySpaces: api.refreshRepositorySpaces,
   logout: api.logout,
 }));
 
@@ -114,6 +116,7 @@ beforeEach(() => {
     ],
   });
   api.getSpaceRepos.mockResolvedValue({ items: [] });
+  api.refreshRepositorySpaces.mockResolvedValue(undefined);
   api.logout.mockResolvedValue(undefined);
   installDetailMock();
 });
@@ -131,6 +134,38 @@ async function renderPage() {
   await screen.findByText("Searching for finding…");
   return view;
 }
+
+it("invalidates the cache before reloading the visible repository list", async () => {
+  nav.params = new URLSearchParams("space=1");
+  let finishRefresh!: () => void;
+  api.refreshRepositorySpaces.mockImplementationOnce(() => new Promise<void>((resolve) => {
+    finishRefresh = resolve;
+  }));
+  render(<RepositoriesPage />);
+  await waitFor(() => expect(api.getSpaceRepos).toHaveBeenCalledTimes(1));
+
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+  expect(api.refreshRepositorySpaces).toHaveBeenCalledOnce();
+  expect(api.getSpaceRepos).toHaveBeenCalledTimes(1);
+  await act(async () => finishRefresh());
+  await waitFor(() => expect(api.getSpaceRepos).toHaveBeenCalledTimes(2));
+  expect(api.getSpaces).toHaveBeenCalledTimes(2);
+});
+
+it("reloads the current repository details after a manual refresh", async () => {
+  nav.params = new URLSearchParams("space=1&repo=acme/repo");
+  render(<RepositoriesPage />);
+  await waitFor(() => expect(calls).toHaveLength(1));
+  await act(async () => calls[0].resolve(detail()));
+  await screen.findByText("No open pull requests in this repository.");
+
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+  await waitFor(() => expect(calls).toHaveLength(2));
+  expect(calls[1].repo).toBe("repo");
+  expect(api.refreshRepositorySpaces).toHaveBeenCalledOnce();
+});
 
 describe("finding deep link", () => {
   it("requests repo detail once after the searching re-render", async () => {

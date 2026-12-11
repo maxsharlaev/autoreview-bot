@@ -14,12 +14,14 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import selectinload
 
 from app.adapters.github import GitHubAppClient, GitHubError
 from app.api.admin_auth import ADMIN_SESSION_COOKIE, AdminPrincipal, AdminPrincipalDep, require_admin_role
-from app.api.deps import SessionDep
+from app.api.deps import SessionDep, get_redis
 from app.api.v1.admin_schemas import (
     AdminCommentCleanupRequest,
     AdminFindingDetail,
@@ -58,6 +60,7 @@ from app.services.admin_passwords import (
     averify_password,
     password_too_short,
 )
+from app.services.admin_repository_cache import RepositoryCache, invalidate_repository_cache
 from app.services.admin_root_crypto import get_root_credentials
 from app.services.admin_sessions import (
     check_and_bump_rate_limit,
@@ -798,7 +801,7 @@ class _EnumerationError(Exception):
         super().__init__(f"Failed to enumerate installations for app {app_id} (owner {owner_id})")
 
 
-async def _enumerate_all_installations() -> tuple[list[_InstallationInfo], dict[int, str]]:
+async def _enumerate_all_installations(redis: Redis) -> tuple[list[_InstallationInfo], dict[int, str]]:
     """Enumerate installations from all App-backed owners, deduped by installation ID.
 
     Returns:
@@ -825,8 +828,9 @@ async def _enumerate_all_installations() -> tuple[list[_InstallationInfo], dict[
         seen_app_ids.add(app_id)
 
         gh_client = GitHubAppClient.from_credentials(ctx.github, owner_id=owner_id)
+        cache = RepositoryCache(redis, ctx.github, owner_id)
         try:
-            app_installations = await gh_client.list_app_installations()
+            app_installations = await cache.fetch(("installations",), gh_client.list_app_installations)
         except GitHubError as exc:
             raise _EnumerationError(app_id, owner_id, exc) from exc
 
@@ -860,9 +864,9 @@ def _has_app_backed_owners() -> bool:
     return False
 
 
-async def _list_app_spaces() -> list[AdminSpaceItem]:
+async def _list_app_spaces(redis: Redis) -> list[AdminSpaceItem]:
     try:
-        installations, _ = await _enumerate_all_installations()
+        installations, _ = await _enumerate_all_installations(redis)
     except _EnumerationError as exc:
         logger.warning("Failed to enumerate installations: %s", exc)
         raise HTTPException(status_code=502, detail="github api error") from None
@@ -871,6 +875,7 @@ async def _list_app_spaces() -> list[AdminSpaceItem]:
 
 @router.get("/spaces", response_model=AdminSpaceListResponse)
 async def list_spaces(
+    request: Request,
     _: AdminPrincipalDep,
 ) -> AdminSpaceListResponse:
     """List GitHub installations accessible to the bot across all App-backed owners."""
@@ -878,11 +883,12 @@ async def list_spaces(
         raise HTTPException(status_code=503, detail="no owner configured")
     if not _has_app_backed_owners():
         raise HTTPException(status_code=503, detail="no app-backed owners configured")
-    return AdminSpaceListResponse(items=await _list_app_spaces())
+    return AdminSpaceListResponse(items=await _list_app_spaces(get_redis(request)))
 
 
 @router.get("/repository-spaces", response_model=AdminRepositorySpaceListResponse, response_model_exclude_none=True)
 async def list_repository_spaces(
+    request: Request,
     _: AdminPrincipalDep,
 ) -> AdminRepositorySpaceListResponse:
     """List GitHub installations and configured PAT owners."""
@@ -900,7 +906,7 @@ async def list_repository_spaces(
 
     try:
         async with asyncio.timeout(_APP_SPACE_ENUMERATION_TIMEOUT if pat_spaces else None):
-            app_spaces = await _list_app_spaces()
+            app_spaces = await _list_app_spaces(get_redis(request))
     except TimeoutError:
         if not pat_spaces:
             raise
@@ -911,6 +917,16 @@ async def list_repository_spaces(
     else:
         return AdminRepositorySpaceListResponse(items=[*app_spaces, *pat_spaces])
     return AdminRepositorySpaceListResponse(items=pat_spaces, warning="GitHub App spaces are temporarily unavailable.")
+
+
+@router.post("/repository-spaces/refresh", status_code=204)
+async def refresh_repository_spaces(request: Request, principal: AdminPrincipalDep, _: JsonContentType) -> Response:
+    _admin_only(principal)
+    try:
+        await invalidate_repository_cache(get_redis(request))
+    except RedisError:
+        raise HTTPException(status_code=503, detail="repository cache unavailable") from None
+    return Response(status_code=204)
 
 
 def _owner_id_filter_set(owner_id: str) -> set[str]:
@@ -977,7 +993,7 @@ async def _get_last_run_at(session: Any, full_name: str, owner_id: str | None = 
 
 
 async def _open_pull_presence(
-    client: GitHubAppClient, full_names: list[str], *, deadline: float | None = None
+    client: GitHubAppClient, cache: RepositoryCache, full_names: list[str], *, deadline: float | None = None
 ) -> dict[str, bool | None]:
     """Whether each repository has an open pull request. One REST call per name, no later pages."""
     semaphore = asyncio.Semaphore(_PRESENCE_CONCURRENCY)
@@ -987,7 +1003,9 @@ async def _open_pull_presence(
         owner, repo = full_name.split("/", 1)
         async with semaphore:
             try:
-                presence[full_name] = await client.has_open_pull(owner, repo)
+                presence[full_name] = await cache.fetch(
+                    ("has-open-pull",), lambda: client.has_open_pull(owner, repo), repository=full_name
+                )
             except GitHubError:
                 logger.warning("open PR presence probe failed for %s", full_name)
                 presence[full_name] = None
@@ -1002,7 +1020,9 @@ async def _open_pull_presence(
     return presence
 
 
-async def _open_pull_counts(client: GitHubAppClient, full_names: list[str]) -> dict[str, int | None]:
+async def _open_pull_counts(
+    client: GitHubAppClient, cache: RepositoryCache, full_names: list[str]
+) -> dict[str, int | None]:
     """Exact open-pull counts. One full listing per repository, for the unpaged contract."""
     semaphore = asyncio.Semaphore(_PRESENCE_CONCURRENCY)
     counts: dict[str, int | None] = {}
@@ -1011,7 +1031,10 @@ async def _open_pull_counts(client: GitHubAppClient, full_names: list[str]) -> d
         owner, repo = full_name.split("/", 1)
         async with semaphore:
             try:
-                counts[full_name] = len(await client.list_open_pulls(owner, repo))
+                pulls = await cache.fetch(
+                    ("open-pulls",), lambda: client.list_open_pulls(owner, repo), repository=full_name
+                )
+                counts[full_name] = len(pulls)
             except GitHubError:
                 logger.warning("open PR count failed for %s", full_name)
                 counts[full_name] = None
@@ -1023,6 +1046,7 @@ async def _open_pull_counts(client: GitHubAppClient, full_names: list[str]) -> d
 @router.get("/spaces/{installation_id}/repos", response_model=AdminRepoListResponse)
 async def list_space_repos(
     installation_id: int,
+    request: Request,
     session: SessionDep,
     _: AdminPrincipalDep,
     hide_empty_prs: Annotated[bool, Query()] = True,
@@ -1030,12 +1054,15 @@ async def list_space_repos(
     offset: Annotated[int | None, Query(ge=0)] = None,
 ) -> AdminRepoListResponse:
     """List repositories in a GitHub App installation."""
-    return await _list_space_repositories(session, hide_empty_prs, limit, offset, installation_id=installation_id)
+    return await _list_space_repositories(
+        get_redis(request), session, hide_empty_prs, limit, offset, installation_id=installation_id
+    )
 
 
 @router.get("/repository-spaces/{space_id}/repos", response_model=AdminRepoListResponse)
 async def list_pat_space_repos(
     space_id: str,
+    request: Request,
     session: SessionDep,
     _: AdminPrincipalDep,
     hide_empty_prs: Annotated[bool, Query()] = True,
@@ -1046,11 +1073,12 @@ async def list_pat_space_repos(
     if not space_id.startswith("pat:"):
         raise HTTPException(status_code=422, detail="invalid PAT space ID")
     return await _list_space_repositories(
-        session, hide_empty_prs, limit, offset, pat_owner_id=space_id.removeprefix("pat:")
+        get_redis(request), session, hide_empty_prs, limit, offset, pat_owner_id=space_id.removeprefix("pat:")
     )
 
 
 async def _list_space_repositories(
+    redis: Redis,
     session: SessionDep,
     hide_empty_prs: bool,
     limit: int | None,
@@ -1073,7 +1101,7 @@ async def _list_space_repositories(
         if not _has_app_backed_owners():
             raise HTTPException(status_code=503, detail="no app-backed owners configured")
         try:
-            _, installation_to_owner = await _enumerate_all_installations()
+            _, installation_to_owner = await _enumerate_all_installations(redis)
         except _EnumerationError as exc:
             logger.warning("Failed to enumerate installations: %s", exc)
             raise HTTPException(status_code=502, detail="github api error") from None
@@ -1087,6 +1115,7 @@ async def _list_space_repositories(
     gh_client = GitHubAppClient.from_credentials(
         space_owner_ctx.github, owner_id=space_owner_id, installation_id=installation_id
     )
+    cache = RepositoryCache(redis, space_owner_ctx.github, space_owner_id, installation_id)
     if limit is None:
         if offset not in (None, 0):
             raise HTTPException(status_code=422, detail="limit is required when offset is set")
@@ -1099,7 +1128,7 @@ async def _list_space_repositories(
     try:
         if limit is None:
             assert installation_id is not None
-            repos = await gh_client.list_installation_repos(installation_id)
+            repos = await cache.fetch(("repositories",), lambda: gh_client.list_installation_repos(installation_id))
             has_next = False
             total_count: int | None = len(repos)
             response_limit = len(repos)
@@ -1108,10 +1137,13 @@ async def _list_space_repositories(
             page = (offset // limit) + 1
             if installation_id is None:
                 async with asyncio.timeout_at(deadline):
-                    repos, has_next, total_count = await gh_client.list_pat_repos_page(page=page, per_page=limit)
+                    repos, has_next, total_count = await cache.fetch(
+                        ("repositories", page, limit), lambda: gh_client.list_pat_repos_page(page=page, per_page=limit)
+                    )
             else:
-                repos, has_next, total_count = await gh_client.list_installation_repos_page(
-                    installation_id, page=page, per_page=limit
+                repos, has_next, total_count = await cache.fetch(
+                    ("repositories", page, limit),
+                    lambda: gh_client.list_installation_repos_page(installation_id, page=page, per_page=limit),
                 )
             response_limit = limit
             response_offset = offset
@@ -1135,11 +1167,11 @@ async def _list_space_repositories(
 
     names = [full_name for full_name, _owner_id in candidates]
     if limit is None:
-        counts = await _open_pull_counts(gh_client, names)
+        counts = await _open_pull_counts(gh_client, cache, names)
         presence = {name: (None if counts.get(name) is None else counts[name] > 0) for name in names}
     else:
         counts = {}
-        presence = await _open_pull_presence(gh_client, names, deadline=deadline)
+        presence = await _open_pull_presence(gh_client, cache, names, deadline=deadline)
 
     items: list[AdminRepoItem] = []
     for full_name, owner_id in candidates:
@@ -1205,6 +1237,7 @@ async def _open_finding_page_offset(
 async def get_repo_detail(
     owner: str,
     repo: str,
+    request: Request,
     session: SessionDep,
     _: AdminPrincipalDep,
     installation_id: Annotated[int | None, Query(description="GitHub installation ID for routing")] = None,
@@ -1240,7 +1273,7 @@ async def get_repo_detail(
 
     if installation_id is not None:
         try:
-            installations, _ = await _enumerate_all_installations()
+            installations, _ = await _enumerate_all_installations(get_redis(request))
         except _EnumerationError as exc:
             logger.warning("Failed to enumerate installations: %s", exc)
             raise HTTPException(status_code=502, detail="github api error") from None
@@ -1261,8 +1294,10 @@ async def get_repo_detail(
         gh_client = GitHubAppClient.from_credentials(
             inst_owner_ctx.github, owner_id=inst_info.owner_id, installation_id=installation_id
         )
+        cache = RepositoryCache(get_redis(request), inst_owner_ctx.github, inst_info.owner_id, installation_id)
     else:
         gh_client = GitHubAppClient.from_credentials(owner_ctx.github, owner_id=route.owner_id)
+        cache = RepositoryCache(get_redis(request), owner_ctx.github, route.owner_id)
 
     if pr_limit is None:
         if pr_offset not in (None, 0):
@@ -1274,14 +1309,19 @@ async def get_repo_detail(
 
     try:
         if pr_limit is None:
-            open_prs_data = await gh_client.list_open_pulls(owner, repo)
+            open_prs_data = await cache.fetch(
+                ("open-pulls",), lambda: gh_client.list_open_pulls(owner, repo), repository=full_name
+            )
             open_prs_has_next = False
             open_prs_count: int | None = len(open_prs_data)
             response_pr_limit = len(open_prs_data)
             response_pr_offset = 0
         else:
-            open_prs_data, open_prs_has_next = await gh_client.list_open_pulls_page(
-                owner, repo, page=(pr_offset // pr_limit) + 1, per_page=pr_limit
+            page = (pr_offset // pr_limit) + 1
+            open_prs_data, open_prs_has_next = await cache.fetch(
+                ("open-pulls", page, pr_limit),
+                lambda: gh_client.list_open_pulls_page(owner, repo, page=page, per_page=pr_limit),
+                repository=full_name,
             )
             open_prs_count = None
             response_pr_limit = pr_limit

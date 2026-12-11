@@ -4,7 +4,7 @@ import base64
 import hashlib
 import hmac
 import logging
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from app.security.access import extract_presented_key, verify_api_key
@@ -83,7 +83,7 @@ def _create_test_app():
     app = FastAPI()
     app.include_router(router)
     app.state.session_factory = MagicMock()
-    app.state.redis = MagicMock()
+    app.state.redis = MagicMock(set=AsyncMock())
     return app, TestClient(app)
 
 
@@ -529,7 +529,7 @@ def test_reviews_endpoint_requires_api_key() -> None:
     app = FastAPI()
     app.include_router(router)
     app.state.session_factory = MagicMock()
-    app.state.redis = MagicMock()
+    app.state.redis = MagicMock(set=AsyncMock())
 
     client = TestClient(app)
     response = client.post(

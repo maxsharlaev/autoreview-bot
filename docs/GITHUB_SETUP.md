@@ -43,6 +43,8 @@ Leave the App fields (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`) empty; with a P
 
 With the admin UI enabled, **Repositories** shows each configured PAT owner as a space. It lists repositories returned by GitHub for that token and permitted by the owner's `allowed_repos`. Clear **Hide repos without open PRs on this page** to see repositories with no open pull requests.
 
+The repository screen caches GitHub data for up to 60 seconds. Delivered pull-request events invalidate the affected repository. Repository and installation events invalidate the lists. An administrator can use **Refresh** to clear this cache and reload the current view from GitHub.
+
 <!-- section: option-b-github-app -->
 ## Option B: GitHub App
 

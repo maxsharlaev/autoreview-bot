@@ -156,7 +156,7 @@ async def test_webhook_passes_repository_visibility_to_queue(monkeypatch) -> Non
     monkeypatch.setattr("app.api.v1.pull_request.get_owner_webhook_secrets", lambda: {})
     monkeypatch.setattr("app.api.v1.pull_request.verify_github_signature", lambda **_kwargs: True)
     monkeypatch.setattr("app.api.v1.pull_request.get_owner_registry", lambda: mock_registry)
-    monkeypatch.setattr("app.api.v1.pull_request.get_redis", lambda _request: None)
+    monkeypatch.setattr("app.api.v1.pull_request.get_redis", lambda _request: SimpleNamespace(set=AsyncMock()))
     monkeypatch.setattr("app.api.v1.pull_request.queue_review", queue)
     await pull_request_webhook(
         request, SimpleNamespace(), x_hub_signature_256="sha256=test", x_github_event="pull_request"

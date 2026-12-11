@@ -133,6 +133,10 @@ export function getSpaces(): Promise<SpaceListResponse> {
   return apiGet<SpaceListResponse>("/repository-spaces");
 }
 
+export function refreshRepositorySpaces(): Promise<void> {
+  return apiPost<void>("/repository-spaces/refresh", {});
+}
+
 export function getSpaceRepos(
   spaceId: SpaceId,
   hideEmptyPrs = true,

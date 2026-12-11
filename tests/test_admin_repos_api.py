@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import json
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
@@ -12,6 +15,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from app.api.v1 import admin as admin_api
+from app.api.v1 import pull_request as webhook_api
 from app.api.v1.admin import _InstallationInfo
 from app.api.v1.admin_schemas import AdminOpenFindings
 from app.config import AppConfig, RoutingYaml, Settings, get_settings
@@ -398,6 +402,73 @@ def test_pat_repo_page_keeps_completed_probes_when_a_probe_stalls() -> None:
     assert cancelled
 
 
+def test_repository_cache_reuses_github_data_until_a_signal_or_manual_refresh() -> None:
+    settings = _settings()
+    pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
+    registry = FakeOwnerRegistry({pat.id: pat})
+    redis = FakeRedis()
+    repo_list = "/api/v1/admin/repository-spaces/pat%3Apersonal/repos"
+    secret = "test-repository-webhook-secret"
+    body = json.dumps({"action": "closed", "repository": {"full_name": "ACME/first"}}).encode()
+    signature = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    upstream_paths = []
+    first_open = True
+
+    async def github_request(_method: str, url: str, **_kwargs: object) -> httpx.Response:
+        path = url.removeprefix("https://api.github.com")
+        upstream_paths.append(path)
+        if path == "/user/repos":
+            return httpx.Response(200, json=[{"full_name": "acme/first"}, {"full_name": "acme/second"}])
+        return httpx.Response(200, json=[{"number": 42}] if path.endswith("/second/pulls") or first_open else [])
+
+    with (
+        patch("app.api.admin_auth.get_settings", return_value=settings),
+        patch.object(admin_api, "get_settings", return_value=settings),
+        patch.object(admin_api, "get_owner_registry", return_value=registry),
+        patch.object(admin_api.GitHubAppClient, "_request", AsyncMock(side_effect=github_request)),
+        patch.object(admin_api, "_get_open_findings_by_severity", AsyncMock(return_value=AdminOpenFindings())),
+        patch.object(admin_api, "_get_last_run_at", AsyncMock(return_value=None)),
+        patch.object(webhook_api, "is_webhook_enabled", return_value=True),
+        patch.object(webhook_api, "get_owner_webhook_secrets", return_value={}),
+        patch.object(webhook_api, "get_normalized_secret", return_value=secret),
+    ):
+        app = _app(FakeSession(), redis)
+        app.include_router(webhook_api.router)
+        with TestClient(app) as client:
+            assert client.post("/api/v1/admin/repository-spaces/refresh", json={}).status_code == 401
+            _login_as_root(client)
+            original = client.get(repo_list)
+            assert original.status_code == 200
+            assert len(original.json()["items"]) == 2
+            initial_paths = upstream_paths.copy()
+            assert initial_paths == ["/user/repos", "/repos/acme/first/pulls", "/repos/acme/second/pulls"]
+            assert client.get(repo_list).json() == original.json()
+            assert upstream_paths == initial_paths
+
+            first_open = False
+            event = client.post(
+                "/pull-request",
+                content=body,
+                headers={"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": "sha256=invalid"},
+            )
+            assert event.status_code == 401
+            assert client.get(repo_list).json() == original.json()
+            assert upstream_paths == initial_paths
+            event = client.post(
+                "/pull-request",
+                content=body,
+                headers={"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": signature},
+            )
+            assert event.json() == {"status": "skipped", "reason": "ignored_action"}
+            assert [item["full_name"] for item in client.get(repo_list).json()["items"]] == ["acme/second"]
+            assert upstream_paths == [*initial_paths, "/repos/acme/first/pulls"]
+
+            assert client.post("/api/v1/admin/repository-spaces/refresh", json={}).status_code == 204
+            assert client.get(repo_list).status_code == 200
+            assert upstream_paths[-3:] == initial_paths
+            assert len(upstream_paths) == 7
+
+
 def test_pat_repo_list_without_limit_fetches_only_one_page_and_probes_presence() -> None:
     settings = _settings()
     pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
@@ -469,7 +540,7 @@ def test_mixed_spaces_keep_pat_available_when_app_enumeration_times_out() -> Non
     registry = FakeOwnerRegistry({pat.id: pat, "app-owner": FakeOwnerContext("app-owner")})
     cancelled = False
 
-    async def slow_enumeration() -> tuple[list[_InstallationInfo], dict[int, str]]:
+    async def slow_enumeration(_redis: FakeRedis) -> tuple[list[_InstallationInfo], dict[int, str]]:
         nonlocal cancelled
         try:
             await asyncio.sleep(0.1)

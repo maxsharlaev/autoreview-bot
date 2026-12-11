@@ -190,7 +190,7 @@ class TestWebhookModeAResponses:
         app = FastAPI()
         app.include_router(router)
         app.state.session_factory = MagicMock()
-        app.state.redis = MagicMock()
+        app.state.redis = MagicMock(set=AsyncMock())
         return app, TestClient(app)
 
     def test_ping_event_returns_202(self):
@@ -351,7 +351,7 @@ class TestLegacy503Detail:
         app = FastAPI()
         app.include_router(router)
         app.state.session_factory = MagicMock()
-        app.state.redis = MagicMock()
+        app.state.redis = MagicMock(set=AsyncMock())
         return app, TestClient(app)
 
     def test_legacy_503_detail_for_single_owner(self):
@@ -798,7 +798,7 @@ class TestWebhookDisabledOwnerPath:
         app = FastAPI()
         app.include_router(router)
         app.state.session_factory = MagicMock()
-        app.state.redis = MagicMock()
+        app.state.redis = MagicMock(set=AsyncMock())
         return app, TestClient(app)
 
     def test_disabled_owner_path_rejects_invalid_signature(self):
@@ -959,7 +959,7 @@ class TestModeAParityLabelAndAction:
         app = FastAPI()
         app.include_router(router)
         app.state.session_factory = MagicMock()
-        app.state.redis = MagicMock()
+        app.state.redis = MagicMock(set=AsyncMock())
         return app, TestClient(app)
 
     def test_ignored_action_for_closed_with_no_repository(self):
