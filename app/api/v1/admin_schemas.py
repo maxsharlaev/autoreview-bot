@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.services.admin_passwords import MAX_ADMIN_LOGIN_LENGTH, MAX_ADMIN_PASSWORD_LENGTH
 
@@ -24,6 +24,7 @@ class AdminMeResponse(BaseModel):
     login: str
     role: Literal["admin", "viewer"]
     kind: Literal["root", "user"]
+    session_ref: str
 
 
 class AdminUserPublic(BaseModel):
@@ -145,6 +146,11 @@ class AdminFindingListResponse(BaseModel):
     limit: int
     offset: int
     count: int
+    previous_cursor: str | None = None
+    next_cursor: str | None = None
+
+
+_AdminSessionRef = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
 class AdminFindingSuppressRequest(BaseModel):
@@ -152,10 +158,22 @@ class AdminFindingSuppressRequest(BaseModel):
 
     status: Literal["accepted", "false_positive"]
     reason: str | None = Field(default=None, max_length=MAX_FINDING_REASON_LENGTH)
+    expected_updated_at: AwareDatetime | None = None
+    expected_session_ref: _AdminSessionRef | None = None
 
 
 class AdminFindingUnsuppressRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    expected_updated_at: AwareDatetime | None = None
+    expected_session_ref: _AdminSessionRef | None = None
+
+
+class AdminFindingReconcileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_updated_at: AwareDatetime
+    expected_session_ref: _AdminSessionRef | None = None
 
 
 class AdminCommentCleanupRequest(BaseModel):
@@ -252,6 +270,7 @@ class AdminRepoFindingItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: uuid.UUID
+    owner_id: str
     stable_id: str
     severity: str
     title: str

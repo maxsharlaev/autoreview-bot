@@ -4,6 +4,7 @@ export type AdminMe = {
   login: string;
   role: "admin" | "viewer";
   kind: string;
+  session_ref?: string;
 };
 
 export type LoginResponse = {
@@ -58,6 +59,7 @@ export type RepoPRItem = {
 
 export type RepoFindingItem = {
   id: string;
+  owner_id?: string;
   stable_id: string;
   severity: string;
   title: string;
@@ -65,6 +67,39 @@ export type RepoFindingItem = {
   line: number | null;
   pull_request_number: number;
 };
+
+export type AdminFindingItem = RepoFindingItem & {
+  owner_id: string;
+  repository: string;
+  current_status: string;
+  status_changed_by: string | null;
+  status_changed_at: string | null;
+  status_reason: string | null;
+  updated_at: string;
+};
+
+export type AdminFindingDetail = AdminFindingItem & {
+  scenario: string;
+  evidence: string;
+  recommendation: string;
+};
+
+export type AdminFindingList = {
+  items: AdminFindingItem[];
+  limit: number;
+  offset: number;
+  count: number;
+  previous_cursor?: string | null;
+  next_cursor?: string | null;
+};
+
+export type FindingSuppression = "accepted" | "false_positive";
+
+export class AdminApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
 
 export type RepoDetailResponse = {
   full_name: string;
@@ -97,11 +132,11 @@ export async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> 
     cache: "no-store",
     signal,
   });
-  if (!res.ok) throw new Error(await parseError(res));
+  if (!res.ok) throw new AdminApiError(await parseError(res), res.status);
   return res.json() as Promise<T>;
 }
 
-export async function apiPost<T>(path: string, body: unknown = {}): Promise<T> {
+export async function apiPost<T>(path: string, body: unknown = {}, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     method: "POST",
     credentials: "include",
@@ -111,15 +146,17 @@ export async function apiPost<T>(path: string, body: unknown = {}): Promise<T> {
     },
     body: JSON.stringify(body ?? {}),
     cache: "no-store",
+    signal,
   });
-  if (!res.ok) throw new Error(await parseError(res));
+  if (!res.ok) throw new AdminApiError(await parseError(res), res.status);
   if (res.status === 204) return undefined as T;
   const text = await res.text();
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
-export function getMe(): Promise<AdminMe> {
-  return apiGet<AdminMe>("/me");
+export function getMe(signal?: AbortSignal): Promise<AdminMe> {
+  if (!signal) return apiGet<AdminMe>("/me");
+  return withRequestDeadline((deadline) => apiGet<AdminMe>("/me", deadline), signal);
 }
 
 export function login(loginName: string, password: string): Promise<LoginResponse> {
@@ -140,6 +177,69 @@ export function getSpaces(waitForApps = false, signal?: AbortSignal, installatio
 
 export function refreshRepositorySpaces(): Promise<void> {
   return apiPost<void>("/repository-spaces/refresh", {});
+}
+
+export function getFindings(query: string, signal?: AbortSignal): Promise<AdminFindingList> {
+  return withRequestDeadline((deadline) => apiGet<AdminFindingList>(`/findings?${query}`, deadline), signal);
+}
+
+async function withRequestDeadline<T>(request: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort(signal?.reason);
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener("abort", cancel, { once: true });
+  const timeout = new Error("Request timed out.");
+  const timer = setTimeout(() => controller.abort(timeout), 15_000);
+  try {
+    return await request(controller.signal);
+  } catch (error) {
+    if (controller.signal.reason === timeout) throw timeout;
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+
+export function getFinding(id: string, ownerId: string, signal?: AbortSignal): Promise<AdminFindingDetail> {
+  const query = ownerId ? `?${new URLSearchParams({ owner_id: ownerId })}` : "";
+  const path = `/findings/${encodeURIComponent(id)}${query}`;
+  return withRequestDeadline((deadline) => apiGet<AdminFindingDetail>(path, deadline), signal);
+}
+
+export function reconcileFinding(id: string, expectedUpdatedAt: string, sessionRef: string): Promise<AdminFindingDetail> {
+  return withRequestDeadline((signal) =>
+    apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/reconcile`, {
+      expected_updated_at: expectedUpdatedAt,
+      expected_session_ref: sessionRef,
+    }, signal)
+  );
+}
+
+export function suppressFinding(
+  id: string,
+  status: FindingSuppression,
+  reason: string,
+  expectedUpdatedAt: string,
+  sessionRef: string
+): Promise<AdminFindingDetail> {
+  return withRequestDeadline((signal) =>
+    apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/suppress`, {
+      status,
+      reason,
+      expected_updated_at: expectedUpdatedAt,
+      expected_session_ref: sessionRef,
+    }, signal)
+  );
+}
+
+export function unsuppressFinding(id: string, expectedUpdatedAt: string, sessionRef: string): Promise<AdminFindingDetail> {
+  return withRequestDeadline((signal) =>
+    apiPost<AdminFindingDetail>(`/findings/${encodeURIComponent(id)}/unsuppress`, {
+      expected_updated_at: expectedUpdatedAt,
+      expected_session_ref: sessionRef,
+    }, signal)
+  );
 }
 
 export function getSpaceRepos(

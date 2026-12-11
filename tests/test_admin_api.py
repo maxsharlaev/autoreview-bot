@@ -365,6 +365,14 @@ def test_root_login_and_me() -> None:
         me = client.get("/api/v1/admin/me")
         assert me.status_code == 200
         assert me.json()["kind"] == "root"
+        session_ref = me.json()["session_ref"]
+        assert client.get("/api/v1/admin/me").json()["session_ref"] == session_ref
+        assert session_ref not in ok.headers["set-cookie"]
+        assert client.post("/api/v1/admin/logout", json={}).status_code == 200
+        assert (
+            client.post("/api/v1/admin/login", json={"login": ROOT_LOGIN, "password": ROOT_PASSWORD}).status_code == 200
+        )
+        assert client.get("/api/v1/admin/me").json()["session_ref"] != session_ref
 
 
 def test_root_session_rejected_after_password_change() -> None:
@@ -1038,6 +1046,15 @@ def test_findings_suppress_validation_and_not_found() -> None:
         assert client.post(url, json={"status": "open"}).status_code == 422
         assert client.post(url, json={"status": "accepted", "reason": "x" * 1001}).status_code == 422
         assert client.post(url, json={"status": "accepted", "extra": 1}).status_code == 422
+        for action, fields in (
+            ("suppress", {"status": "accepted"}),
+            ("unsuppress", {}),
+            ("reconcile", {"expected_updated_at": "2026-01-01T00:00:00Z"}),
+        ):
+            invalid_ref = client.post(
+                f"/api/v1/admin/findings/{fid}/{action}", json={**fields, "expected_session_ref": "я" * 64}
+            )
+            assert invalid_ref.status_code == 422
         assert client.post(url, json={"status": "accepted", "reason": "ok"}).status_code == 404
         assert client.post(f"/api/v1/admin/findings/{fid}/unsuppress", json={}).status_code == 404
         assert client.get(f"/api/v1/admin/findings/{fid}").status_code == 404
