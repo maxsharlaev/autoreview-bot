@@ -292,6 +292,80 @@ async def test_sse_disconnect_releases_the_upstream_connection(
             await asyncio.wait_for(disconnected.get(), timeout=1)
 
 
+@pytest.mark.asyncio
+async def test_cleanup_error_preserves_direct_cancellation() -> None:
+    from app.model_proxy.proxy import _await_cleanup
+
+    finish_close = asyncio.Event()
+
+    async def fail_close() -> None:
+        await finish_close.wait()
+        raise OSError("upstream close failed")
+
+    close = asyncio.create_task(fail_close())
+    waiter = asyncio.create_task(_await_cleanup(close))
+    await asyncio.sleep(0)
+    waiter.cancel()
+    await asyncio.sleep(0)
+    finish_close.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+
+@pytest.mark.asyncio
+async def test_byte_limit_releases_upstream_before_terminal_send(
+    proxy_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.model_proxy.main import app
+
+    body = b'{"model":"test"}'
+    chunk = b"data: {}\n\n"
+    terminal_send = asyncio.Event()
+    finish_send = asyncio.Event()
+    upstream_closed = asyncio.Event()
+
+    class UpstreamStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield chunk
+            yield chunk
+            await asyncio.Future()
+
+        async def aclose(self) -> None:
+            upstream_closed.set()
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=UpstreamStream())
+
+    async def pause_terminal(scope: Scope, receive: Receive, send: Send) -> None:
+        async def paused_send(message: Message) -> None:
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                terminal_send.set()
+                await finish_send.wait()
+            await send(message)
+
+        await app(scope, receive, paused_send)
+
+    monkeypatch.setenv("PROXY_MAX_BYTES_PER_JOB", str(len(body) + len(chunk)))
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.MockTransport(respond)) as upstream,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=pause_terminal), base_url="http://test") as client,
+    ):
+        app.state.http = upstream
+        issued = app.state.store.issue(job_id="sse-terminal-send", timeout_seconds=60)
+        headers = {"Authorization": f"Bearer {issued.token}", "Content-Type": "application/json"}
+        request = asyncio.create_task(client.post("/v1/responses", headers=headers, content=body))
+        try:
+            await asyncio.wait_for(terminal_send.wait(), timeout=2)
+            assert upstream_closed.is_set()
+        finally:
+            finish_send.set()
+            response = await request
+        assert response.status_code == 200
+        assert response.content == chunk
+
+
 def test_issue_token_returns_first_use_ttl(proxy_client: TestClient) -> None:
     jid = "a" * 32
     r = proxy_client.post(

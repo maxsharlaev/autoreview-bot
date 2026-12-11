@@ -238,15 +238,17 @@ async def _aclose_httpx_response(resp: httpx.Response) -> None:
 async def _await_cleanup[T](cleanup: asyncio.Future[T]) -> None:
     # AnyIO scopes and direct Task.cancel() deliver cancellation independently.
     cancellation: asyncio.CancelledError | None = None
-    with CancelScope(shield=True):
-        while not cleanup.done():
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError as exc:
-                cancellation = exc
-    cleanup.result()
-    if cancellation is not None:
-        raise cancellation
+    try:
+        with CancelScope(shield=True):
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as exc:
+                    cancellation = exc
+        cleanup.result()
+    finally:
+        if cancellation is not None:
+            raise cancellation
 
 
 class _CleanupSafeStream(httpx.AsyncByteStream):
@@ -504,39 +506,42 @@ async def forward_responses(
     async def stream_body() -> AsyncGenerator[bytes, None]:
         nonlocal result_label
         aiter = response.aiter_bytes()
-        while True:
-            try:
-                chunk = await _next_chunk(aiter)
-            except TimeoutError as exc:
-                kind = str(exc) or "timeout"
-                if kind == "idle":
-                    metrics.UPSTREAM_ERRORS.labels(kind="idle_timeout").inc()
-                    result_label = "idle_timeout"
-                elif kind == "expired":
-                    result_label = "expired"
-                else:
-                    metrics.UPSTREAM_ERRORS.labels(kind="timeout").inc()
-                    result_label = "upstream_timeout"
-                return
-            if chunk is None:
-                if not store.still_valid(rec):
-                    result_label = "expired"
-                else:
-                    result_label = "ok" if response.status_code < 400 else "upstream_status"
-                return
-            if not chunk:
-                continue
-            accepted = store.consume_bytes_out(rec, len(chunk))
-            if accepted <= 0:
-                result_label = "byte_limit"
-                return
-            metrics.BYTES.labels(direction="out").inc(accepted)
-            if accepted < len(chunk):
-                result_label = "byte_limit"
-                await _aclose_httpx_response(response)
-                yield chunk[:accepted]
-                return
-            yield chunk
+        try:
+            while True:
+                try:
+                    chunk = await _next_chunk(aiter)
+                except TimeoutError as exc:
+                    kind = str(exc) or "timeout"
+                    if kind == "idle":
+                        metrics.UPSTREAM_ERRORS.labels(kind="idle_timeout").inc()
+                        result_label = "idle_timeout"
+                    elif kind == "expired":
+                        result_label = "expired"
+                    else:
+                        metrics.UPSTREAM_ERRORS.labels(kind="timeout").inc()
+                        result_label = "upstream_timeout"
+                    return
+                if chunk is None:
+                    if not store.still_valid(rec):
+                        result_label = "expired"
+                    else:
+                        result_label = "ok" if response.status_code < 400 else "upstream_status"
+                    return
+                if not chunk:
+                    continue
+                accepted = store.consume_bytes_out(rec, len(chunk))
+                if accepted <= 0:
+                    result_label = "byte_limit"
+                    return
+                metrics.BYTES.labels(direction="out").inc(accepted)
+                if accepted < len(chunk):
+                    result_label = "byte_limit"
+                    await _aclose_httpx_response(response)
+                    yield chunk[:accepted]
+                    return
+                yield chunk
+        finally:
+            await _aclose_httpx_response(response)
 
     async def finalize_stream() -> None:
         try:
