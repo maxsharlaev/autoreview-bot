@@ -102,6 +102,7 @@ async def test_next_request_uses_a_fresh_socket_when_keepalive_would_stall(
         "http.response.body",
         "http.disconnect",
         "upstream_read",
+        "upstream_eof",
         "direct_cancel",
         "direct_cancel_during_close",
     ],
@@ -134,7 +135,7 @@ async def test_sse_disconnect_releases_the_upstream_connection(
 
         monkeypatch.setattr(proxy, "_wait_invalidated", hold_first_join)
 
-    if disconnect_at == "direct_cancel_during_close":
+    if disconnect_at in {"direct_cancel_during_close", "upstream_eof"}:
         from httpcore._async.http11 import AsyncHTTP11Connection
 
         response_closed = AsyncHTTP11Connection._response_closed
@@ -142,8 +143,13 @@ async def test_sse_disconnect_releases_the_upstream_connection(
         async def hold_first_close(connection: AsyncHTTP11Connection) -> None:
             if connections == 1:
                 # Pause before the connection state lock is acquired during close.
-                joining.set()
-                await finish_join.wait()
+                if disconnect_at == "upstream_eof":
+                    assert sent_body.is_set()
+                    reading_upstream.set()
+                    await asyncio.sleep(0.02)
+                else:
+                    joining.set()
+                    await finish_join.wait()
             await response_closed(connection)
 
         monkeypatch.setattr(AsyncHTTP11Connection, "_response_closed", hold_first_close)
@@ -178,7 +184,7 @@ async def test_sse_disconnect_releases_the_upstream_connection(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                 b"Transfer-Encoding: chunked\r\n\r\na\r\ndata: {}\n\n\r\n"
             )
-            if not interrupted:
+            if not interrupted or disconnect_at == "upstream_eof":
                 writer.write(b"0\r\n\r\n")
             await writer.drain()
             if interrupted:
@@ -194,11 +200,13 @@ async def test_sse_disconnect_releases_the_upstream_connection(
     port = server.sockets[0].getsockname()[1]
     monkeypatch.setenv("PROXY_UPSTREAM_HOST", f"127.0.0.1:{port}")
     monkeypatch.setenv("PROXY_UPSTREAM_SCHEME", "http")
-    monkeypatch.setenv("PROXY_UPSTREAM_TIMEOUT_SECONDS", "12" if disconnect_at == "upstream_read" else "0.5")
+    monkeypatch.setenv(
+        "PROXY_UPSTREAM_TIMEOUT_SECONDS", "12" if disconnect_at in {"upstream_read", "upstream_eof"} else "0.5"
+    )
     monkeypatch.setenv("PROXY_MAX_REQUESTS_PER_JOB", str(disconnects + 1))
 
     async def disconnect(scope: Scope, receive: Receive, send: Send) -> None:
-        disconnect_event = disconnect_at in {"http.disconnect", "upstream_read"}
+        disconnect_event = disconnect_at in {"http.disconnect", "upstream_read", "upstream_eof"}
         scope["asgi"]["spec_version"] = "2.3" if disconnect_event else "2.4"
         headers_started = asyncio.Event()
         request_complete = False
@@ -206,7 +214,7 @@ async def test_sse_disconnect_releases_the_upstream_connection(
         async def receive_until_disconnect() -> Message:
             nonlocal request_complete
             if request_complete:
-                await (reading_upstream if disconnect_at == "upstream_read" else headers_started).wait()
+                await (headers_started if disconnect_at == "http.disconnect" else reading_upstream).wait()
                 return {"type": "http.disconnect"}
             message = await receive()
             request_complete = not message.get("more_body", False)
@@ -217,7 +225,7 @@ async def test_sse_disconnect_releases_the_upstream_connection(
                 headers_started.set()
                 await asyncio.Event().wait()
             body_chunk = message["type"] == "http.response.body" and message.get("more_body")
-            if disconnect_at == "upstream_read" and body_chunk:
+            if disconnect_at in {"upstream_read", "upstream_eof"} and body_chunk:
                 sent_body.set()
             if message["type"] == disconnect_at or (
                 disconnect_at == "direct_cancel_during_close" and message["type"] == "http.response.start"
@@ -249,9 +257,9 @@ async def test_sse_disconnect_releases_the_upstream_connection(
             for _ in range(disconnects):
                 sent_body.clear()
                 reading_upstream.clear()
-                if disconnect_at in {"http.disconnect", "upstream_read"}:
+                if disconnect_at in {"http.disconnect", "upstream_read", "upstream_eof"}:
                     response = await client.post("/v1/responses", headers=headers, json={"model": "test"})
-                    assert response.status_code == (200 if disconnect_at == "upstream_read" else 499), response.text
+                    assert response.status_code == (499 if disconnect_at == "http.disconnect" else 200), response.text
                 elif disconnect_at in {"direct_cancel", "direct_cancel_during_close"}:
                     request = asyncio.create_task(client.post("/v1/responses", headers=headers, json={"model": "test"}))
                     try:

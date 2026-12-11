@@ -249,6 +249,18 @@ async def _await_cleanup[T](cleanup: asyncio.Future[T]) -> None:
         raise cancellation
 
 
+class _CleanupSafeStream(httpx.AsyncByteStream):
+    # HTTPX can close the stream at EOF inside a cancellable read.
+    def __init__(self, stream: httpx.AsyncByteStream) -> None:
+        self._stream = stream
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self._stream.__aiter__()
+
+    async def aclose(self) -> None:
+        await _await_cleanup(asyncio.create_task(self._stream.aclose()))
+
+
 async def _race_primary_or_invalidated[T](
     primary: Coroutine[object, object, T],
     rec: JobTokenRecord,
@@ -453,6 +465,8 @@ async def forward_responses(
         return Response(status_code=502, content='{"error":"upstream_error"}', media_type="application/json")
 
     assert response is not None
+    assert isinstance(response.stream, httpx.AsyncByteStream)
+    response.stream = _CleanupSafeStream(response.stream)
     metrics.BYTES.labels(direction="in").inc(len(body))
     content_type = response.headers.get("content-type", "application/json")
     is_stream = "text/event-stream" in content_type.lower()
