@@ -359,6 +359,45 @@ def test_pat_space_keeps_repos_with_unknown_open_pull_status(failed_probe: httpx
     ]
 
 
+def test_pat_repo_page_keeps_completed_probes_when_a_probe_stalls() -> None:
+    settings = _settings()
+    pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())
+    registry = FakeOwnerRegistry({pat.id: pat})
+    cancelled = False
+
+    async def github_request(_method: str, url: str, **_kwargs: object) -> httpx.Response:
+        nonlocal cancelled
+        if url.endswith("/user/repos"):
+            return httpx.Response(200, json=[{"full_name": "acme/healthy"}, {"full_name": "acme/slow"}])
+        if url.endswith("/repos/acme/slow/pulls"):
+            try:
+                await asyncio.sleep(0.2)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+        return httpx.Response(200, json=[{"number": 42}])
+
+    with (
+        patch("app.api.admin_auth.get_settings", return_value=settings),
+        patch.object(admin_api, "get_settings", return_value=settings),
+        patch.object(admin_api, "get_owner_registry", return_value=registry),
+        patch.object(admin_api, "_PAT_REPOSITORY_PAGE_TIMEOUT", 0.05),
+        patch.object(admin_api.GitHubAppClient, "_request", AsyncMock(side_effect=github_request)),
+        patch.object(admin_api, "_get_open_findings_by_severity", AsyncMock(return_value=AdminOpenFindings())),
+        patch.object(admin_api, "_get_last_run_at", AsyncMock(return_value=None)),
+    ):
+        client = _client(FakeSession(), FakeRedis(), settings)
+        _login_as_root(client)
+        response = client.get("/api/v1/admin/repository-spaces/pat%3Apersonal/repos")
+
+    assert response.status_code == 200
+    assert [(item["full_name"], item["has_open_prs"]) for item in response.json()["items"]] == [
+        ("acme/healthy", True),
+        ("acme/slow", None),
+    ]
+    assert cancelled
+
+
 def test_pat_repo_list_without_limit_fetches_only_one_page_and_probes_presence() -> None:
     settings = _settings()
     pat = OwnerContext("personal", True, GitHubCredentials(kind="pat", token="test-pat"), AppConfig())

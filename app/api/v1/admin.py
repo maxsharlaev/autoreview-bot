@@ -96,6 +96,7 @@ _MAX_LIMIT = 100
 _DEFAULT_LIMIT = 50
 _PRESENCE_CONCURRENCY = 8
 _APP_SPACE_ENUMERATION_TIMEOUT = 10.0
+_PAT_REPOSITORY_PAGE_TIMEOUT = 10.0
 _GENERIC_AUTH_ERROR = "invalid credentials"
 _DUMMY_HASH = "$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 _RATE_LIMIT_ERROR = "too many attempts"
@@ -975,7 +976,9 @@ async def _get_last_run_at(session: Any, full_name: str, owner_id: str | None = 
     return result.scalar_one_or_none()
 
 
-async def _open_pull_presence(client: GitHubAppClient, full_names: list[str]) -> dict[str, bool | None]:
+async def _open_pull_presence(
+    client: GitHubAppClient, full_names: list[str], *, deadline: float | None = None
+) -> dict[str, bool | None]:
     """Whether each repository has an open pull request. One REST call per name, no later pages."""
     semaphore = asyncio.Semaphore(_PRESENCE_CONCURRENCY)
     presence: dict[str, bool | None] = {}
@@ -989,7 +992,13 @@ async def _open_pull_presence(client: GitHubAppClient, full_names: list[str]) ->
                 logger.warning("open PR presence probe failed for %s", full_name)
                 presence[full_name] = None
 
-    await asyncio.gather(*(probe(full_name) for full_name in full_names))
+    try:
+        async with asyncio.timeout_at(deadline):
+            await asyncio.gather(*(probe(full_name) for full_name in full_names))
+    except TimeoutError:
+        if deadline is None:
+            raise
+        logger.warning("Open PR presence probes timed out after %d of %d repositories", len(presence), len(full_names))
     return presence
 
 
@@ -1086,6 +1095,7 @@ async def _list_space_repositories(
         if offset % limit != 0:
             raise HTTPException(status_code=422, detail="offset must be a multiple of limit")
 
+    deadline = asyncio.get_running_loop().time() + _PAT_REPOSITORY_PAGE_TIMEOUT if pat_owner_id is not None else None
     try:
         if limit is None:
             assert installation_id is not None
@@ -1097,13 +1107,17 @@ async def _list_space_repositories(
         else:
             page = (offset // limit) + 1
             if installation_id is None:
-                repos, has_next, total_count = await gh_client.list_pat_repos_page(page=page, per_page=limit)
+                async with asyncio.timeout_at(deadline):
+                    repos, has_next, total_count = await gh_client.list_pat_repos_page(page=page, per_page=limit)
             else:
                 repos, has_next, total_count = await gh_client.list_installation_repos_page(
                     installation_id, page=page, per_page=limit
                 )
             response_limit = limit
             response_offset = offset
+    except TimeoutError:
+        logger.warning("PAT repository page timed out for %s", pat_owner_id)
+        raise HTTPException(status_code=502, detail="github api error") from None
     except GitHubError as exc:
         logger.warning("Failed to list repos for space %s: %s", installation_id or f"pat:{pat_owner_id}", exc)
         raise HTTPException(status_code=502, detail="github api error") from None
@@ -1125,7 +1139,7 @@ async def _list_space_repositories(
         presence = {name: (None if counts.get(name) is None else counts[name] > 0) for name in names}
     else:
         counts = {}
-        presence = await _open_pull_presence(gh_client, names)
+        presence = await _open_pull_presence(gh_client, names, deadline=deadline)
 
     items: list[AdminRepoItem] = []
     for full_name, owner_id in candidates:
