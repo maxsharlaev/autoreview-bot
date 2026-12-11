@@ -7,8 +7,9 @@ import logging
 import re
 from datetime import UTC, datetime
 from itertools import count
-from typing import Any
+from typing import Any, Literal
 
+from arq import Retry
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,7 +22,10 @@ logger = logging.getLogger(__name__)
 SYNC_JOB = "sync_repository_catalog"
 REFRESH_JOB_PREFIX = "repository-catalog:"
 _SYNC_LOCK = 622708512103101
+_DISCOVERY_TIMEOUT_SECONDS = 30
+_PR_SYNC_TIMEOUT_SECONDS = 30
 _REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+CatalogSyncResult = Literal["complete", "partial", "failed"]
 
 
 async def _repository_names(client: GitHubAppClient, installation_id: int | None) -> set[str]:
@@ -73,18 +77,22 @@ async def _deactivate_spaces(session: AsyncSession, space_ids: list[str]) -> Non
 
 async def _sync_space(
     session: AsyncSession, registry: OwnerRegistry, space: RepositorySpace, context: OwnerContext
-) -> bool:
+) -> CatalogSyncResult:
     installation_id = None if space.kind == "PAT" else int(space.id)
     client = GitHubAppClient.from_credentials(context.github, owner_id=space.owner_id, installation_id=installation_id)
     try:
-        names = await _repository_names(client, installation_id)
+        async with asyncio.timeout(_DISCOVERY_TIMEOUT_SECONDS):
+            names = await _repository_names(client, installation_id)
+    except TimeoutError:
+        logger.warning("Repository catalog listing timed out for space %s", space.id)
+        return "failed"
     except GitHubError as error:
         if installation_id is None and error.status_code == 401:
             # A rejected PAT no longer grants access to any repository in its space.
             await _deactivate_spaces(session, [space.id])
             space.synced_at = None
         logger.warning("Repository catalog listing failed for space %s (HTTP %s)", space.id, error.status_code)
-        return False
+        return "failed"
 
     routes = {
         name: route.owner_id
@@ -109,17 +117,29 @@ async def _sync_space(
             entry.open_pr_count = None
             entry.open_prs = None
 
-    semaphore = asyncio.Semaphore(6)
-    pulls = await asyncio.gather(*(_open_pulls(client, name, semaphore) for name in routes))
-    complete = True
-    for (name, owner_id), (snapshot, authoritative) in zip(routes.items(), pulls, strict=True):
+    for name, owner_id in routes.items():
         entry = entries.get(name)
         if entry is None:
             entry = RepositoryCatalogEntry(space_id=space.id, full_name=name)
             session.add(entry)
+            entries[name] = entry
         entry.owner_id = owner_id
         entry.active = True
+    # Publish membership changes even when PR enrichment times out.
+    await session.commit()
+
+    semaphore = asyncio.Semaphore(6)
+    try:
+        async with asyncio.timeout(_PR_SYNC_TIMEOUT_SECONDS):
+            pulls = await asyncio.gather(*(_open_pulls(client, name, semaphore) for name in routes))
+    except TimeoutError:
+        logger.warning("Repository catalog PR sync timed out for space %s", space.id)
+        return "partial"
+
+    complete = True
+    for name, (snapshot, authoritative) in zip(routes, pulls, strict=True):
         if authoritative:
+            entry = entries[name]
             entry.open_prs = snapshot
             entry.open_pr_count = len(snapshot) if snapshot is not None else None
         complete = complete and authoritative
@@ -127,79 +147,99 @@ async def _sync_space(
         space.synced_at = datetime.now(UTC)
     else:
         logger.warning("Repository catalog has incomplete PR data for space %s", space.id)
-    return complete
+    return "complete" if complete else "partial"
 
 
-async def sync_repository_catalog(ctx: dict, space_ids: list[str] | None = None) -> bool:
-    """A complete GitHub listing is required before entries are marked inactive."""
-    registry = get_owner_registry()
-    owners = {key: value for key, value in registry.owners.items() if not registry.is_disabled(key)}
+async def _discover_spaces(
+    session: AsyncSession, owners: dict[str, OwnerContext], *, discover_apps: bool
+) -> tuple[list[RepositorySpace], bool]:
     apps = {}
     for owner_id, owner in owners.items():
         if owner.github.kind == "app" and owner.github.app_id:
             apps.setdefault(owner.github.app_id, owner_id)
 
-    async with ctx["session_factory"]() as session, session.begin():
-        if space_ids is None:
-            locked = await session.scalar(text("SELECT pg_try_advisory_xact_lock(:lock)"), {"lock": _SYNC_LOCK})
-            if not locked:
-                return True
+    spaces = {space.id: space for space in await session.scalars(select(RepositorySpace))}
+    for space in spaces.values():
+        if space.app_id is not None:
+            space.active = space.active and space.app_id in apps
         else:
-            await session.execute(text("SELECT pg_advisory_xact_lock(:lock)"), {"lock": _SYNC_LOCK})
-        spaces = {space.id: space for space in await session.scalars(select(RepositorySpace))}
-        chosen = None if not space_ids else set(space_ids)
-        for space in spaces.values():
-            if space.app_id is not None:
-                space.active = space.active and space.app_id in apps
-            else:
-                owner = owners.get(space.owner_id)
-                space.active = bool(owner and owner.github.kind == "pat")
+            owner = owners.get(space.owner_id)
+            space.active = bool(owner and owner.github.kind == "pat")
 
-        for owner_id, owner in owners.items():
-            if owner.github.kind == "pat":
-                space_id = f"pat:{owner_id}"
-                if space_id not in spaces:
-                    space = RepositorySpace(id=space_id, owner_id=owner_id, login=owner_id, kind="PAT", active=True)
-                    spaces[space_id] = space
-                    session.add(space)
+    for owner_id, owner in owners.items():
+        if owner.github.kind == "pat":
+            space_id = f"pat:{owner_id}"
+            if space_id not in spaces:
+                space = RepositorySpace(id=space_id, owner_id=owner_id, login=owner_id, kind="PAT", active=True)
+                spaces[space_id] = space
+                session.add(space)
 
-        complete = True
-        for app_id, owner_id in apps.items():
-            try:
-                client = GitHubAppClient.from_credentials(owners[owner_id].github, owner_id=owner_id)
+    complete = True
+    for app_id, owner_id in apps.items() if discover_apps else ():
+        try:
+            client = GitHubAppClient.from_credentials(owners[owner_id].github, owner_id=owner_id)
+            async with asyncio.timeout(_DISCOVERY_TIMEOUT_SECONDS):
                 installations = await client.list_app_installations()
-            except GitHubError as error:
-                logger.warning("Repository catalog App discovery failed for %s (HTTP %s)", owner_id, error.status_code)
-                complete = False
-                continue
-            active_ids = {str(item["id"]) for item in installations}
-            for space in spaces.values():
-                if space.app_id == app_id and space.id not in active_ids:
-                    space.active = False
-            for item in installations:
-                account = item.get("account") or {}
-                space_id = str(item["id"])
-                space = spaces.get(space_id)
-                if space is None:
-                    space = RepositorySpace(id=space_id)
-                    spaces[space_id] = space
-                    session.add(space)
-                space.owner_id = owner_id
-                space.login = account.get("login") or space_id
-                space.kind = "Organization" if account.get("type") == "Organization" else "User"
-                space.app_id = app_id
-                space.active = not item.get("suspended_at")
-
-        inactive = [space.id for space in spaces.values() if not space.active]
-        if inactive:
-            for space_id in inactive:
-                spaces[space_id].synced_at = None
-            await _deactivate_spaces(session, inactive)
-
+        except (GitHubError, TimeoutError):
+            logger.warning("Repository catalog App discovery failed for %s", owner_id)
+            complete = False
+            continue
+        active_ids = {str(item["id"]) for item in installations}
         for space in spaces.values():
-            if space.active and (chosen is None or space.id in chosen):
-                owner = owners.get(space.owner_id)
-                if owner is not None:
-                    space_complete = await _sync_space(session, registry, space, owner)
-                    complete = complete and space_complete
-        return complete
+            if space.app_id == app_id and space.id not in active_ids:
+                space.active = False
+        for item in installations:
+            account = item.get("account") or {}
+            space_id = str(item["id"])
+            space = spaces.get(space_id)
+            if space is None:
+                space = RepositorySpace(id=space_id)
+                spaces[space_id] = space
+                session.add(space)
+            space.owner_id = owner_id
+            space.login = account.get("login") or space_id
+            space.kind = "Organization" if account.get("type") == "Organization" else "User"
+            space.app_id = app_id
+            space.active = not item.get("suspended_at")
+
+    inactive = [space.id for space in spaces.values() if not space.active]
+    if inactive:
+        for space_id in inactive:
+            spaces[space_id].synced_at = None
+        await _deactivate_spaces(session, inactive)
+    return [space for space in spaces.values() if space.active and space.owner_id in owners], complete
+
+
+async def sync_repository_catalog(ctx: dict, space_ids: list[str] | None = None) -> CatalogSyncResult | None:
+    """Keep the job lock separate from transactions that update the catalog."""
+    registry = get_owner_registry()
+    owners = {key: value for key, value in registry.owners.items() if not registry.is_disabled(key)}
+    sessions = ctx["session_factory"]
+    chosen = set(space_ids or [])
+    async with sessions() as guard, guard.begin():
+        locked = await guard.scalar(text("SELECT pg_try_advisory_xact_lock(:lock)"), {"lock": _SYNC_LOCK})
+        if not locked:
+            if space_ids is not None:
+                raise Retry(defer=10)
+            return None
+
+        async with sessions() as session, session.begin():
+            spaces, complete = await _discover_spaces(
+                session, owners, discover_apps=not chosen or any(not key.startswith("pat:") for key in chosen)
+            )
+        targets = [space.id for space in spaces if not chosen or space.id in chosen]
+        if not targets:
+            return "failed"
+        complete = complete and (not chosen or chosen == set(targets))
+        updated = 0
+        for space_id in targets:
+            async with sessions() as session:
+                space = await session.get(RepositorySpace, space_id)
+                assert space is not None
+                synced = await _sync_space(session, registry, space, owners[space.owner_id])
+                await session.commit()
+            complete = complete and synced == "complete"
+            updated += int(synced != "failed")
+        if complete:
+            return "complete"
+        return "partial" if updated else "failed"

@@ -16,7 +16,7 @@ from arq.jobs import Job, JobStatus
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from redis.exceptions import RedisError
-from sqlalchemy import func, or_, select, tuple_, update
+from sqlalchemy import case, func, or_, select, tuple_, update
 from sqlalchemy.orm import selectinload
 
 from app.adapters.github import GitHubAppClient, GitHubError
@@ -64,6 +64,7 @@ from app.models import (
     RepositoryCatalogEntry,
     RepositorySpace,
     ReviewRun,
+    effective_owner_id,
 )
 from app.owners.registry import get_owner_registry
 from app.services.admin_passwords import (
@@ -958,7 +959,7 @@ async def repository_refresh_status(
         async with asyncio.timeout(2):
             result = await job.result_info()
             if result is not None:
-                status = ("complete" if result.result else "partial") if result.success else "failed"
+                status = result.result if result.success and result.result in ("complete", "partial") else "failed"
             elif await job.status() == JobStatus.not_found:
                 raise HTTPException(status_code=404, detail="repository refresh not found")
             else:
@@ -1175,18 +1176,30 @@ async def get_repo_detail(
         spaces = spaces.where(RepositorySpace.id == str(installation_id))
     elif pat_owner_id is not None:
         spaces = spaces.where(RepositorySpace.id == f"pat:{pat_owner_id}")
-    else:
-        spaces = spaces.where(RepositorySpace.app_id.is_not(None))
-    entry = await session.scalar(
-        select(RepositoryCatalogEntry)
-        .where(
-            RepositoryCatalogEntry.space_id.in_(spaces),
-            func.lower(RepositoryCatalogEntry.full_name) == full_name.lower(),
-            RepositoryCatalogEntry.active.is_(True),
-        )
-        .order_by(RepositoryCatalogEntry.space_id)
-        .limit(1)
+    query = select(RepositoryCatalogEntry).where(
+        RepositoryCatalogEntry.space_id.in_(spaces),
+        func.lower(RepositoryCatalogEntry.full_name) == full_name.lower(),
+        RepositoryCatalogEntry.active.is_(True),
     )
+    if installation_id is None and pat_owner_id is None:
+        registry = get_owner_registry()
+        finding_owner = None
+        if finding_id is not None:
+            finding_owner = await session.scalar(
+                select(Finding.owner_id)
+                .join(PullRequest, Finding.pull_request_id == PullRequest.id)
+                .join(Repository, PullRequest.repository_id == Repository.id)
+                .where(Finding.id == finding_id, func.lower(Repository.full_name) == full_name.lower())
+            )
+        if finding_owner is not None:
+            query = query.where(
+                RepositoryCatalogEntry.owner_id == effective_owner_id(finding_owner, registry.legacy_default_alias())
+            )
+        else:
+            route = registry.resolve(full_name)
+            if not route.rejected():
+                query = query.order_by(case((RepositoryCatalogEntry.owner_id == route.owner_id, 0), else_=1))
+    entry = await session.scalar(query.order_by(RepositoryCatalogEntry.space_id).limit(1))
     if entry is None:
         raise HTTPException(status_code=404, detail="repository not found or not accessible")
     full_name = entry.full_name
@@ -1313,6 +1326,7 @@ async def get_repo_detail(
 
     return AdminRepoDetailResponse(
         full_name=full_name,
+        space_id=int(entry.space_id) if entry.space_id.isdecimal() else entry.space_id,
         open_prs=open_prs,
         prs_available=entry.open_pr_count is not None,
         open_prs_count=open_prs_count,

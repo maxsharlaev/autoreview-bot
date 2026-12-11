@@ -29,7 +29,7 @@ const PRS_LIMIT = 50;
 const REPOS_LIMIT = 50;
 
 function detailRequestKey(
-  spaceId: SpaceId,
+  spaceId: SpaceId | undefined,
   fullName: string,
   offset: number,
   prOffset: number
@@ -41,12 +41,6 @@ function openPrLabel(repo: RepoItem): string {
   if (repo.has_open_prs === true) return "Yes";
   if (repo.has_open_prs === false) return "No";
   return "—";
-}
-
-function pickSpace(items: SpaceItem[], spaceIdParam: string | null, isRepoLink: boolean): SpaceItem | null {
-  if (spaceIdParam) return items.find((space) => String(space.id) === spaceIdParam) ?? null;
-  // Links created before PAT support referred to the default App space.
-  return (isRepoLink ? items.find((space) => space.type !== "PAT") : items[0]) ?? null;
 }
 
 function SpacesNotice({
@@ -164,9 +158,11 @@ function RepositoriesContent() {
   const filterParams = searchParams.getAll("filter_space");
   if (!selectedRepo && spaceParam && filterParams.length === 0) filterParams.push(spaceParam);
   const filterKey = JSON.stringify(filterParams);
-  const selectedSpace = selectedRepo ? pickSpace(spaces, spaceParam, true) : null;
+  const selectedSpace = spaceParam ? spaces.find((space) => String(space.id) === spaceParam) : undefined;
+  const spaceId = selectedSpace?.id;
+  const canLoadDetail = spacesState === "loaded" && (!spaceParam || Boolean(selectedSpace));
   const reposOffset = reposPage.filter === filterKey ? reposPage.offset : 0;
-  const spaceMissing = spacesState === "loaded" && Boolean(selectedRepo) && !selectedSpace;
+  const spaceMissing = spacesState === "loaded" && Boolean(spaceParam) && !selectedSpace;
 
   useEffect(() => {
     if (!me) return;
@@ -231,15 +227,17 @@ function RepositoriesContent() {
 
   const loadRepoDetail = useCallback(
     (fullName: string, offset: number, prOffset: number, requestGen: number) => {
-      if (!selectedSpace) return;
-      detailRequestKeyRef.current = detailRequestKey(selectedSpace.id, fullName, offset, prOffset);
+      if (!canLoadDetail) return;
+      const key = `${spaceId}:${fullName}`;
+      const resolvedSpace = loadedDetailKeyRef.current === key ? repoDetailRef.current?.space_id : undefined;
+      detailRequestKeyRef.current = detailRequestKey(spaceId, fullName, offset, prOffset);
       setDetailState("loading");
       setDetailError(null);
       const [owner, repo] = fullName.split("/");
       getRepoDetail(
         owner,
         repo,
-        selectedSpace.id,
+        spaceId ?? resolvedSpace,
         FINDINGS_LIMIT,
         offset,
         null,
@@ -249,7 +247,6 @@ function RepositoriesContent() {
       )
         .then((res) => {
           if (requestGen !== detailRequestGen.current) return;
-          const key = `${selectedSpace.id}:${fullName}`;
           loadedDetailKeyRef.current = key;
           repoDetailRef.current = res;
           setLoadedDetailKey(key);
@@ -262,24 +259,24 @@ function RepositoriesContent() {
           setDetailState("error");
         });
     },
-    [selectedSpace]
+    [canLoadDetail, spaceId]
   );
   loadRepoDetailRef.current = loadRepoDetail;
 
   useEffect(() => {
-    if (!me || !selectedSpace || !selectedRepo) return;
+    if (!me || !canLoadDetail || !selectedRepo) return;
     if (findingSearchState === "searching") return;
     if (highlightFindingId && findingSearchState === "idle") return;
     if (
       repoDetail &&
-      loadedDetailKey === `${selectedSpace.id}:${selectedRepo}` &&
+      loadedDetailKey === `${spaceId}:${selectedRepo}` &&
       repoDetail.full_name === selectedRepo &&
       repoDetail.offset === findingsOffset &&
       repoDetail.pr_offset === prsOffset
     ) {
       return;
     }
-    const wantedKey = detailRequestKey(selectedSpace.id, selectedRepo, findingsOffset, prsOffset);
+    const wantedKey = detailRequestKey(spaceId, selectedRepo, findingsOffset, prsOffset);
     if (detailRequestKeyRef.current === wantedKey) return;
     detailRequestKeyRef.current = wantedKey;
     detailRequestGen.current += 1;
@@ -287,7 +284,8 @@ function RepositoriesContent() {
     loadRepoDetail(selectedRepo, findingsOffset, prsOffset, currentGen);
   }, [
     me,
-    selectedSpace,
+    canLoadDetail,
+    spaceId,
     selectedRepo,
     findingsOffset,
     prsOffset,
@@ -299,7 +297,6 @@ function RepositoriesContent() {
   ]);
 
   const userReady = me !== null;
-  const spaceId = selectedSpace?.id;
 
   // Keyed by user / space / repo / finding. Own output (search state, loaded
   // detail) must not retrigger the request (AR-49-008).
@@ -310,7 +307,7 @@ function RepositoriesContent() {
       lookupResultRef.current = null;
       return;
     }
-    if (!userReady || spaceId == null || !selectedRepo) {
+    if (!userReady || !canLoadDetail || !selectedRepo) {
       return;
     }
 
@@ -403,7 +400,7 @@ function RepositoriesContent() {
         lookupResultRef.current = null;
       }
     };
-  }, [userReady, spaceId, selectedRepo, highlightFindingId, loadedRefreshVersion]);
+  }, [userReady, canLoadDetail, spaceId, selectedRepo, highlightFindingId, loadedRefreshVersion]);
 
   useEffect(() => {
     if (findingSearchState === "found" && highlightFindingId && repoDetail) {
@@ -555,7 +552,8 @@ function RepositoriesContent() {
     setRefreshing(true);
     setRefreshError(null);
     try {
-      const ids = selectedRepo && selectedSpace ? [String(selectedSpace.id)] : filterParams;
+      const detailSpaceId = spaceId ?? repoDetail?.space_id;
+      const ids = selectedRepo && detailSpaceId !== undefined ? [String(detailSpaceId)] : filterParams;
       const result = await refreshRepositorySpaces(ids);
       setRefreshId(result.id);
     } catch (err) {
@@ -578,8 +576,10 @@ function RepositoriesContent() {
     const isSearchingFinding = findingSearchState === "searching";
     const findingNotFound = findingSearchState === "not_found" && highlightFindingId;
     const findingSearchFailed = findingSearchState === "error" && highlightFindingId;
-    const detailIsCurrent =
-      selectedSpace != null && loadedDetailKey === `${selectedSpace.id}:${selectedRepo}`;
+    const detailIsCurrent = loadedDetailKey === `${spaceId}:${selectedRepo}`;
+    const displaySpace = selectedSpace ?? (detailIsCurrent
+      ? spaces.find((space) => space.id === repoDetail?.space_id)
+      : undefined);
 
     return (
       <Shell user={me} pageTitle={selectedRepo}>
@@ -590,7 +590,7 @@ function RepositoriesContent() {
         </div>
 
         <div className="toolbar repository-toolbar">
-          <span className="muted">{selectedSpace?.login}{selectedSpace?.synced_at && ` · Synced ${formatDate(selectedSpace.synced_at)}`}</span>
+          <span className="muted">{displaySpace?.login}{displaySpace?.synced_at && ` · Synced ${formatDate(displaySpace.synced_at)}`}</span>
           <div className="toolbar-right">{refreshControl}</div>
         </div>
         {refreshNotice}
@@ -598,14 +598,13 @@ function RepositoriesContent() {
 
         {spaceMissing && <p role="alert" className="card card-error">The selected space is unavailable.</p>}
 
-        {spacesState === "loaded" && selectedSpace && isSearchingFinding && (
+        {canLoadDetail && isSearchingFinding && (
           <div className="card">
             <p className="muted">Searching for finding…</p>
           </div>
         )}
 
-        {spacesState === "loaded" &&
-          selectedSpace &&
+        {canLoadDetail &&
           !isSearchingFinding &&
           detailState !== "error" &&
           !(detailState === "loaded" && detailIsCurrent && repoDetail) && (
@@ -614,15 +613,14 @@ function RepositoriesContent() {
           </div>
         )}
 
-        {spacesState === "loaded" && selectedSpace && detailState === "error" && (
+        {canLoadDetail && detailState === "error" && (
           <div className="card card-error">
             <h2>Error loading repository</h2>
             <p className="error">{detailError}</p>
           </div>
         )}
 
-        {spacesState === "loaded" &&
-          selectedSpace &&
+        {canLoadDetail &&
           detailState === "loaded" &&
           detailIsCurrent &&
           repoDetail && (

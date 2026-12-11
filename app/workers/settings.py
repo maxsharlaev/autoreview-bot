@@ -6,6 +6,7 @@ import uuid
 from datetime import UTC, datetime
 
 from arq.cron import cron
+from arq.worker import func
 
 from app.adapters.slack import SlackClient
 from app.config import get_app_config, get_settings
@@ -236,7 +237,12 @@ async def scheduled_repository_catalog_sync(ctx: dict) -> None:
 
 
 class WorkerSettings:
-    functions = [review_pull_request, digest_open_prs, cleanup_progress_status, sync_repository_catalog]
+    functions = [
+        review_pull_request,
+        digest_open_prs,
+        cleanup_progress_status,
+        func(sync_repository_catalog, max_tries=30),
+    ]
     cron_jobs = _cron_jobs()
     on_startup = startup
     on_shutdown = shutdown

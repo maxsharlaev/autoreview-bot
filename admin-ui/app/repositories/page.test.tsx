@@ -566,8 +566,8 @@ describe("repository detail follows the space", () => {
     expect(api.getRepoDetail).not.toHaveBeenCalled();
   });
 
-  it.each(["space=1&repo=acme/repo", "repo=acme/repo"])("does not switch an App link to a PAT when App spaces are unavailable (%s)", async (params) => {
-    nav.params = new URLSearchParams(params);
+  it("does not switch a link pinned to an unavailable App space", async () => {
+    nav.params = new URLSearchParams("space=1&repo=acme/repo");
     api.getSpaces.mockResolvedValue({
       items: [{ id: "pat:personal", login: "personal", type: "PAT" }],
       warning: "GitHub App spaces are temporarily unavailable.",
@@ -577,6 +577,19 @@ describe("repository detail follows the space", () => {
 
     expect((await screen.findByRole("alert")).textContent).toBe("The selected space is unavailable.");
     expect(api.getRepoDetail).not.toHaveBeenCalled();
+  });
+
+  it("lets the catalog resolve a legacy repository link without a space", async () => {
+    nav.params = new URLSearchParams("repo=acme/repo");
+    api.getSpaces.mockResolvedValue({ items: [
+      { id: 1, login: "Alphabetically first", type: "Organization" },
+      { id: "pat:personal", login: "Personal", type: "PAT" },
+    ] });
+    render(<RepositoriesPage />);
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].installationId).toBeUndefined();
+    await act(async () => calls[0].resolve(detail({ space_id: "pat:personal" })));
+    expect(await screen.findByText("Personal")).toBeTruthy();
   });
 
   it("reloads the same repository when the space changes", async () => {

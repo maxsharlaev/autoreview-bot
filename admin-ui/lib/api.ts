@@ -103,6 +103,7 @@ export class AdminApiError extends Error {
 
 export type RepoDetailResponse = {
   full_name: string;
+  space_id?: SpaceId;
   prs_available?: boolean;
   open_prs: RepoPRItem[];
   open_prs_count: number | null;

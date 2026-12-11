@@ -290,6 +290,7 @@ class AdminRepoDetailResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     full_name: str
+    space_id: int | str
     prs_available: bool = True
     open_prs: list[AdminRepoPRItem]
     open_prs_count: int | None = None
