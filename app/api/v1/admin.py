@@ -915,6 +915,7 @@ async def list_repository_spaces(
     request: Request,
     _: AdminPrincipalDep,
     wait_for_apps: bool = False,
+    installation_id: Annotated[int | None, Query(ge=1)] = None,
 ) -> AdminRepositorySpaceListResponse:
     """List GitHub installations and configured PAT owners."""
     registry = get_owner_registry()
@@ -932,7 +933,10 @@ async def list_repository_spaces(
     try:
         installations, _ = await _enumerate_all_installations(
             get_redis(request),
-            timeout=_APP_SPACE_ENUMERATION_TIMEOUT if pat_spaces and not wait_for_apps else None,
+            timeout=_APP_SPACE_ENUMERATION_TIMEOUT
+            if pat_spaces and not wait_for_apps and installation_id is None
+            else None,
+            installation_id=installation_id,
             partial=bool(pat_spaces),
         )
     except _EnumerationError as exc:
@@ -957,7 +961,7 @@ async def refresh_repository_spaces(request: Request, principal: AdminPrincipalD
     _admin_only(principal)
     try:
         await invalidate_repository_cache(get_redis(request))
-    except RedisError:
+    except (RedisError, TimeoutError):
         raise HTTPException(status_code=503, detail="repository cache unavailable") from None
     return Response(status_code=204)
 

@@ -130,8 +130,11 @@ export function logout(): Promise<void> {
   return apiPost<void>("/logout", {});
 }
 
-export function getSpaces(waitForApps = false, signal?: AbortSignal): Promise<SpaceListResponse> {
-  const path = waitForApps ? "/repository-spaces?wait_for_apps=true" : "/repository-spaces";
+export function getSpaces(waitForApps = false, signal?: AbortSignal, installationId?: string): Promise<SpaceListResponse> {
+  const params = new URLSearchParams();
+  if (waitForApps) params.set("wait_for_apps", "true");
+  if (installationId) params.set("installation_id", installationId);
+  const path = params.size ? `/repository-spaces?${params}` : "/repository-spaces";
   return apiGet<SpaceListResponse>(path, signal);
 }
 

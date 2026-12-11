@@ -206,6 +206,27 @@ describe("finding deep link", () => {
     await act(async () => finishLookup());
     await waitFor(() => expect(findingCalls("find-9")).toHaveLength(1));
     expect(api.getSpaces.mock.calls[1][0]).toBe(true);
+    expect(api.getSpaces.mock.calls[1][2]).toBe("1");
+  });
+
+  it("does not bind a legacy repository link to a secondary App while discovery is partial", async () => {
+    nav.params = new URLSearchParams("repo=acme/repo&finding=find-9");
+    const original = { id: 1, login: "acme", type: "Organization" };
+    const secondary = { id: 2, login: "other", type: "Organization" };
+    const pat = { id: "pat:personal", login: "personal", type: "PAT" };
+    let finishLookup!: () => void;
+    api.getSpaces
+      .mockResolvedValueOnce({ items: [secondary, pat], warning: "Partial", app_lookup_pending: true })
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        finishLookup = () => resolve({ items: [original, secondary, pat] });
+      }));
+    render(<RepositoriesPage />);
+    await screen.findByText("Loading GitHub App spaces…");
+    expect(calls).toHaveLength(0);
+
+    await act(async () => finishLookup());
+    await waitFor(() => expect(findingCalls("find-9")).toHaveLength(1));
+    expect(calls[0].installationId).toBe(1);
   });
 
   it("requests repo detail once after the searching re-render", async () => {

@@ -108,6 +108,7 @@ function RepositoriesContent() {
   const [spacesError, setSpacesError] = useState<string | null>(null);
   const [spacesWarning, setSpacesWarning] = useState<string | null>(null);
   const [appLookupPending, setAppLookupPending] = useState(false);
+  const [appSpacesComplete, setAppSpacesComplete] = useState(true);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [loadedRefreshVersion, setLoadedRefreshVersion] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
@@ -162,13 +163,16 @@ function RepositoriesContent() {
   }, [router]);
 
   const spaceParam = searchParams.get("space");
-  const selectedSpace = pickSpace(spaces, spaceParam, Boolean(selectedRepo));
+  const implicitAppLink = Boolean(selectedRepo) && !spaceParam;
+  const selectedSpace = implicitAppLink && !appSpacesComplete
+    ? null
+    : pickSpace(spaces, spaceParam, Boolean(selectedRepo));
+  const selectedSpaceId = selectedSpace?.id;
   const spaceMissing = spacesState === "loaded" && !appLookupPending && Boolean(spaceParam || selectedRepo) && !selectedSpace;
 
   useEffect(() => {
     if (!me) return;
     let cancelled = false;
-    const controller = new AbortController();
     setSpacesState("loading");
     setSpacesError(null);
     setAppLookupPending(false);
@@ -190,22 +194,9 @@ function RepositoriesContent() {
         }
         setSpaces(res.items);
         setSpacesWarning(res.warning ?? null);
+        setAppSpacesComplete(!res.warning);
+        setAppLookupPending(Boolean(res.app_lookup_pending));
         setSpacesState("loaded");
-        if (res.app_lookup_pending) {
-          setAppLookupPending(true);
-          getSpaces(true, controller.signal)
-            .then((complete) => {
-              if (cancelled) return;
-              setSpaces(complete.items);
-              setSpacesWarning(complete.warning ?? null);
-            })
-            .catch(() => {
-              // The first response already reported partial availability.
-            })
-            .finally(() => {
-              if (!cancelled) setAppLookupPending(false);
-            });
-        }
       })
       .catch((err) => {
         if (cancelled) return;
@@ -214,9 +205,32 @@ function RepositoriesContent() {
       });
     return () => {
       cancelled = true;
-      controller.abort();
     };
-  }, [me, refreshVersion]);
+  }, [me, refreshVersion, implicitAppLink]);
+
+  useEffect(() => {
+    if (!appLookupPending) return;
+    const controller = new AbortController();
+    const target = !selectedSpaceId && spaceParam && /^\d+$/.test(spaceParam) ? spaceParam : undefined;
+    getSpaces(true, controller.signal, target)
+      .then((complete) => {
+        if (controller.signal.aborted) return;
+        setAppLookupPending(false);
+        if (target) {
+          const installation = complete.items.find((space) => String(space.id) === target);
+          if (installation) setSpaces((current) => [...current, installation]);
+        } else {
+          setSpaces(complete.items);
+          setSpacesWarning(complete.warning ?? null);
+          setAppSpacesComplete(!complete.warning);
+        }
+      })
+      .catch(() => {
+        // The first response already reported partial availability.
+        if (!controller.signal.aborted) setAppLookupPending(false);
+      });
+    return () => controller.abort();
+  }, [appLookupPending, spaceParam, selectedSpaceId]);
 
   useEffect(() => {
     if (!selectedSpace || selectedRepo || spacesState !== "loaded") return;

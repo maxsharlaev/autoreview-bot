@@ -20,7 +20,7 @@ _PREFIX = "admin:repository-cache:v1"
 _GLOBAL_GENERATION = f"{_PREFIX}:generation"
 _CACHE_TTL = 60
 _REPOSITORY_GENERATION_TTL = 600
-_SIGNAL_INVALIDATION_TIMEOUT = 0.25
+_CACHE_OPERATION_TIMEOUT = 0.25
 
 
 def _digest(value: object) -> str:
@@ -32,17 +32,17 @@ def _repository_generation(repository: str) -> str:
 
 
 async def invalidate_repository_cache(redis: Redis, repository: str | None = None) -> None:
-    if repository is None:
-        await redis.set(_GLOBAL_GENERATION, uuid4().hex)
-    else:
-        await redis.set(_repository_generation(repository), uuid4().hex, ex=_REPOSITORY_GENERATION_TTL)
+    async with asyncio.timeout(_CACHE_OPERATION_TIMEOUT):
+        if repository is None:
+            await redis.set(_GLOBAL_GENERATION, uuid4().hex)
+        else:
+            await redis.set(_repository_generation(repository), uuid4().hex, ex=_REPOSITORY_GENERATION_TTL)
 
 
 async def signal_repository_change(redis: Redis, repository: str | None = None) -> None:
     """Keep webhook and review processing available if Redis rejects a cache update."""
     try:
-        async with asyncio.timeout(_SIGNAL_INVALIDATION_TIMEOUT):
-            await invalidate_repository_cache(redis, repository)
+        await invalidate_repository_cache(redis, repository)
     except (RedisError, TimeoutError):
         logger.warning("Could not invalidate admin repository cache")
 
@@ -73,11 +73,12 @@ class RepositoryCache:
         repo_key = _repository_generation(repository) if repository is not None else None
         try:
             # Take the generation before loading. A concurrent refresh makes any late write unreachable.
-            generation = await self._generation(_GLOBAL_GENERATION)
-            repo_generation = await self._generation(repo_key) if repo_key is not None else ""
-            key = f"{_PREFIX}:data:{_digest((self._scope, generation, repo_key, repo_generation, parts))}"
-            cached = await self._redis.get(key)
-        except RedisError:
+            async with asyncio.timeout(_CACHE_OPERATION_TIMEOUT):
+                generation = await self._generation(_GLOBAL_GENERATION)
+                repo_generation = await self._generation(repo_key) if repo_key is not None else ""
+                key = f"{_PREFIX}:data:{_digest((self._scope, generation, repo_key, repo_generation, parts))}"
+                cached = await self._redis.get(key)
+        except (RedisError, TimeoutError):
             return await load()
         if cached is not None:
             try:
@@ -87,7 +88,8 @@ class RepositoryCache:
 
         result = await load()
         try:
-            await self._redis.set(key, json.dumps(result, separators=(",", ":")), ex=_CACHE_TTL)
-        except RedisError:
+            async with asyncio.timeout(_CACHE_OPERATION_TIMEOUT):
+                await self._redis.set(key, json.dumps(result, separators=(",", ":")), ex=_CACHE_TTL)
+        except (RedisError, TimeoutError):
             logger.warning("Could not write admin repository cache")
         return result

@@ -483,11 +483,39 @@ async def test_repository_signal_returns_when_redis_cache_write_stalls() -> None
             cancelled = True
             raise
 
-    with patch.object(cache, "_SIGNAL_INVALIDATION_TIMEOUT", 0.01):
+    with patch.object(cache, "_CACHE_OPERATION_TIMEOUT", 0.01):
         await asyncio.wait_for(
             cache.signal_repository_change(SimpleNamespace(set=stalled_write), "acme/repo"), timeout=0.5
         )
     assert cancelled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["get", "set"])
+async def test_repository_cache_returns_github_data_when_redis_stalls(operation: str) -> None:
+    from app.services import admin_repository_cache as cache
+
+    redis = FakeRedis()
+    credentials = GitHubCredentials(kind="pat", token="test-pat")
+    github_page = [{"full_name": "acme/repo"}]
+    load = AsyncMock(return_value=github_page)
+    cancelled = False
+
+    async def stalled_operation(*_args, **_kwargs):
+        nonlocal cancelled
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    with patch.object(cache, "_CACHE_OPERATION_TIMEOUT", 0.01), patch.object(redis, operation, stalled_operation):
+        result = await asyncio.wait_for(
+            cache.RepositoryCache(redis, credentials, "personal").fetch(("repositories",), load), timeout=0.5
+        )
+    assert result == github_page
+    assert cancelled
+    load.assert_awaited_once()
 
 
 def test_pat_repo_list_without_limit_fetches_only_one_page_and_probes_presence() -> None:
@@ -628,6 +656,7 @@ def test_slow_app_does_not_hide_working_installation_or_block_its_repositories(s
         repos = client.get("/api/v1/admin/spaces/7/repos?limit=50")
         with patch.object(session, "execute", AsyncMock(return_value=FakeResult(scalar=0))):
             detail = client.get("/api/v1/admin/repos/acme/repo?installation_id=7&pr_limit=50")
+        selected = client.get("/api/v1/admin/repository-spaces?installation_id=8")
         slow_repos = client.get("/api/v1/admin/spaces/8/repos?limit=50")
         complete_spaces = client.get("/api/v1/admin/repository-spaces?wait_for_apps=true")
 
@@ -637,6 +666,7 @@ def test_slow_app_does_not_hide_working_installation_or_block_its_repositories(s
     assert spaces.json()["app_lookup_pending"] is True
     assert repos.status_code == 200
     assert detail.status_code == 200
+    assert [item["id"] for item in selected.json()["items"]] == [8, "pat:personal"]
     assert slow_repos.status_code == 200
     assert {item["id"] for item in complete_spaces.json()["items"]} == {7, 8, "pat:personal"}
     assert slow_cancellations == 3
